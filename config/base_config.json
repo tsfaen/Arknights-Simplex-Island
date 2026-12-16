@@ -1,0 +1,153 @@
+{
+  "layout_name": "2-5-2 Max Right",
+  "description": "Arknights 2-5-2 Max Right base layout (TP [3, 3], Gold [2, 2, 1], EXP [3, 3]; 540/540 power with maxed Workshop/Reception/Office/Training and 4x Lv.1 Dormitories) focusing exclusively on Trading Posts and Factories. Control Center and all other facilities (plus any external buffs from them) are ignored.",
+  "ignore_external_facility_buffs": true,
+  "morale": {
+    "max_morale": 24.0,
+    "base_drain_per_hour": {
+      "1": 1.0,
+      "2": 0.95,
+      "3": 0.9
+    },
+    "min_drain_per_hour": 0.05,
+    "dorm_recovery_per_hour": 2.0,
+    "dorm_recovery_notes": "Default 2.0/hr corresponds to Lv.1 Dormitories (1.6 base + 0.4 at 1000 ambience) in a 2-5-2 Max Right base; use 3.5/hr for Lv.5 Dormitories (2.0 base + 1.5 at 5000 ambience)."
+  },
+  "economics": {
+    "lmd_per_gold_bar": 500.0,
+    "gold_factory_base_bars_per_hour": 0.8333333333333334,
+    "exp_factory_base_exp_per_hour": {
+      "1": 266.6666666666667,
+      "2": 300.0,
+      "3": 333.3333333333333
+    },
+    "trading_post_base": {
+      "1": {
+        "order_probs": { "2": 1.0 },
+        "base_hours": { "2": 2.4 }
+      },
+      "2": {
+        "order_probs": { "2": 0.6, "3": 0.4 },
+        "base_hours": { "2": 2.4, "3": 3.5 }
+      },
+      "3": {
+        "order_probs": { "2": 0.3, "3": 0.5, "4": 0.2 },
+        "base_hours": { "2": 2.4, "3": 3.5, "4": 4.6 }
+      }
+    },
+    "weights": {
+      "trading_lmd": 1.0,
+      "factory_gold_lmd_equiv": 1.0,
+      "factory_exp": 1.0
+    },
+    "focus_presets": {
+      "parity": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 1.0,
+        "factory_exp": 1.0
+      },
+      "gold": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 4.0,
+        "factory_exp": 1.0
+      },
+      "exp": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 1.0,
+        "factory_exp": 4.0
+      }
+    }
+  },
+  "ignored_facilities": [
+    "CONTROL",
+    "POWER",
+    "DORMITORY",
+    "WORKSHOP",
+    "MEETING",
+    "HIRE",
+    "TRAINING"
+  ],
+  "facilities": {
+    "trading_posts": [
+      {
+        "id": "tp_1",
+        "name": "Trading Post 1",
+        "room_type": "TRADING",
+        "level": 3,
+        "max_operators": 3,
+        "order_limit": 10,
+        "max_order_rarity": 3,
+        "order_type": "LMD"
+      },
+      {
+        "id": "tp_2",
+        "name": "Trading Post 2",
+        "room_type": "TRADING",
+        "level": 3,
+        "max_operators": 3,
+        "order_limit": 10,
+        "max_order_rarity": 3,
+        "order_type": "LMD"
+      }
+    ],
+    "factories": [
+      {
+        "id": "fac_1",
+        "name": "Factory 1 (LMD / Pure Gold)",
+        "room_type": "MANUFACTURE",
+        "level": 2,
+        "max_operators": 2,
+        "output_capacity": 36,
+        "product": "F_GOLD",
+        "product_label": "Pure Gold"
+      },
+      {
+        "id": "fac_2",
+        "name": "Factory 2 (LMD / Pure Gold)",
+        "room_type": "MANUFACTURE",
+        "level": 2,
+        "max_operators": 2,
+        "output_capacity": 36,
+        "product": "F_GOLD",
+        "product_label": "Pure Gold"
+      },
+      {
+        "id": "fac_3",
+        "name": "Factory 3 (LMD / Pure Gold)",
+        "room_type": "MANUFACTURE",
+        "level": 1,
+        "max_operators": 1,
+        "output_capacity": 24,
+        "product": "F_GOLD",
+        "product_label": "Pure Gold"
+      },
+      {
+        "id": "fac_4",
+        "name": "Factory 4 (EXP)",
+        "room_type": "MANUFACTURE",
+        "level": 3,
+        "max_operators": 3,
+        "output_capacity": 54,
+        "product": "F_EXP",
+        "product_label": "Battle Records (EXP)"
+      },
+      {
+        "id": "fac_5",
+        "name": "Factory 5 (EXP)",
+        "room_type": "MANUFACTURE",
+        "level": 3,
+        "max_operators": 3,
+        "output_capacity": 54,
+        "product": "F_EXP",
+        "product_label": "Battle Records (EXP)"
+      }
+    ]
+  },
+  "summary": {
+    "total_trading_posts": 2,
+    "total_trading_slots": 6,
+    "total_factories": 5,
+    "total_factory_slots": 11,
+    "total_active_slots": 17
+  }
+}

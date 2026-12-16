@@ -1,0 +1,12 @@
+{
+    "generated_at_utc":  "2026-12-15T20:46:59Z",
+    "source_server":  "en",
+    "total_operators":  418,
+    "total_skill_tiers":  899,
+    "operators_with_trading_skill":  76,
+    "operators_with_factory_skill":  90,
+    "operators_with_gold_skill":  68,
+    "operators_with_exp_skill":  74,
+    "operators_trading_or_factory":  155,
+    "trading_factory_skill_tiers":  262
+}

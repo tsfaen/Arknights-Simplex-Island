@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+output/
+build/
+dist/
+*.spec
+*.exe
+config/my_roster.csv
+config/*_krooster.json
+config/*_roster.csv
+!config/roster_template.csv
+!config/roster_sample_all_e2.csv
