@@ -1,0 +1,303 @@
+"""Unit and integration tests for Simplex Island."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+
+from src.evaluator import (
+    build_base_context,
+    evaluate_factory,
+    evaluate_trading_post,
+    evaluate_two_shift_schedule,
+)
+from src.layout import apply_layout_preset, build_layout_config, extract_layout_levels
+from src.optimizer import optimize_two_shifts
+from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = PROJECT_ROOT / "config" / "base_config.json"
+DB_PATH = PROJECT_ROOT / "data" / "operators_base_skills.json"
+
+
+def _make_op(
+    db: dict[str, dict],
+    name: str,
+    elite: int = 2,
+    level: int = 30,
+) -> OwnedOperator:
+    for cid, o in db.items():
+        if o["name"] == name:
+            rarity = int(o["rarity"])
+            max_elite = 0 if rarity <= 2 else (1 if rarity == 3 else 2)
+            eff_elite = min(elite, max_elite)
+            skills = resolve_active_skills(o["base_skills"], elite=eff_elite, level=level)
+            return OwnedOperator(
+                char_id=cid,
+                name=o["name"],
+                rarity=rarity,
+                profession=o["profession"],
+                nation_id=o.get("nation_id", ""),
+                group_id=o.get("group_id", ""),
+                team_id=o.get("team_id", ""),
+                elite=eff_elite,
+                level=level,
+                max_morale=float(o.get("max_morale", 24.0)),
+                active_skills=skills,
+            )
+    raise KeyError(name)
+
+
+class BaseOptimizerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        with CONFIG_PATH.open("r", encoding="utf-8") as f:
+            cls.config = json.load(f)
+        cls.db = load_operator_db(DB_PATH)
+        cls.tp3 = cls.config["facilities"]["trading_posts"][0]
+        cls.tp2 = build_layout_config(cls.config, [2], [3], [3])["facilities"]["trading_posts"][0]
+        cls.fac_gold = build_layout_config(cls.config, [3], [3], [3])["facilities"]["factories"][0]
+        cls.fac_exp = build_layout_config(cls.config, [3], [3], [3])["facilities"]["factories"][1]
+
+    def test_elite_skill_unlocking(self) -> None:
+        exusiai_e0 = _make_op(self.db, "Exusiai", elite=0, level=1)
+        exusiai_e2 = _make_op(self.db, "Exusiai", elite=2, level=1)
+        self.assertEqual(exusiai_e0.trading_skills[0].base_efficiency, 20.0)
+        self.assertEqual(exusiai_e2.trading_skills[0].base_efficiency, 35.0)
+
+        yato_lv1 = _make_op(self.db, "Yato", elite=0, level=1)
+        yato_lv30 = _make_op(self.db, "Yato", elite=0, level=30)
+        self.assertEqual(len(yato_lv1.factory_skills), 0)
+        self.assertEqual(yato_lv30.factory_skills[0].base_efficiency, 15.0)
+
+    def test_vermeil_and_bubble_override(self) -> None:
+        vermeil = _make_op(self.db, "Vermeil", elite=2)
+        cuora = _make_op(self.db, "Cuora", elite=2)
+        noir = _make_op(self.db, "Noir Corne", elite=0, level=30)
+        bubble = _make_op(self.db, "Bubble", elite=2)
+        vulcan = _make_op(self.db, "Vulcan", elite=2)
+
+        ctx = build_base_context({}, self.config)
+
+        # Vermeil (+8 cap) + Cuora (+10% +10 cap) + Noir Corne (+10% +10 cap) => 28*2% + 20% = 76%
+        ev_v = evaluate_factory(self.fac_exp, (vermeil, cuora, noir), ctx, self.config)
+        self.assertAlmostEqual(ev_v.efficiency_pct, 76.0)
+
+        # Bubble (+10 cap -> 10%) + Vulcan (-5% + 19*3%=57%) + Cuora (+10% prod + 10 cap -> 20%) => 82%
+        ev_b = evaluate_factory(self.fac_exp, (bubble, vulcan, cuora), ctx, self.config)
+        self.assertAlmostEqual(ev_b.efficiency_pct, 82.0)
+
+        # Bubble + Vermeil + Vulcan: Bubble overrides Vermeil!
+        ev_bv = evaluate_factory(self.fac_exp, (bubble, vermeil, vulcan), ctx, self.config)
+        # Bubble (+10->10), Vermeil (+8->8), Vulcan (-5 + 19*3=57) => 70%
+        self.assertAlmostEqual(ev_bv.efficiency_pct, 70.0)
+
+    def test_waai_fu_cap(self) -> None:
+        waai_fu = _make_op(self.db, "Waai Fu", elite=2)
+        castle = _make_op(self.db, "Castle-3", elite=0, level=30)  # +30% EXP
+        spot = _make_op(self.db, "Spot", elite=1)  # +30% Gold
+        ctx = build_base_context({}, self.config)
+
+        # In EXP factory, only Castle-3 (+30%) gives productivity -> Waai Fu adds +30% -> 60%
+        ev_one = evaluate_factory(self.fac_exp, (waai_fu, castle, spot), ctx, self.config)
+        self.assertAlmostEqual(ev_one.efficiency_pct, 60.0)
+
+        # Two +30% EXP operators -> other_prod=60% -> Waai Fu capped at +40% -> 100%
+        frostleaf = _make_op(self.db, "Frostleaf", elite=1)  # +30% EXP
+        ev_cap = evaluate_factory(self.fac_exp, (waai_fu, castle, frostleaf), ctx, self.config)
+        self.assertAlmostEqual(ev_cap.efficiency_pct, 100.0)
+
+    def test_purestream_and_weedy_ignore_power(self) -> None:
+        purestream = _make_op(self.db, "Purestream", elite=2)
+        weedy = _make_op(self.db, "Weedy", elite=2)
+        gravel = _make_op(self.db, "Gravel", elite=1)  # +35% Gold
+        ctx = build_base_context({}, self.config)
+
+        # Purestream (+40% from 2 TPs) + Gravel (+35%) = +75% Gold
+        ev_pg = evaluate_factory(self.fac_gold, (purestream, gravel), ctx, self.config)
+        self.assertAlmostEqual(ev_pg.efficiency_pct, 75.0)
+
+        # Weedy zeroes Gravel (+35%->0%), ignores Power Plants (0%), keeps Purestream's facility bonus (+40%)
+        ev_wp = evaluate_factory(self.fac_gold, (weedy, purestream, gravel), ctx, self.config)
+        self.assertAlmostEqual(ev_wp.efficiency_pct, 40.0)
+
+    def test_shamare_proviso_tequila_and_degenbrecher(self) -> None:
+        shamare = _make_op(self.db, "Shamare", elite=2)
+        proviso = _make_op(self.db, "Proviso", elite=2)
+        tequila = _make_op(self.db, "Tequila", elite=2)
+        degen = _make_op(self.db, "Degenbrecher", elite=2)
+        silverash = _make_op(self.db, "SilverAsh", elite=2)
+
+        ctx = build_base_context({}, self.config)
+        ev_spt = evaluate_trading_post(self.tp3, (shamare, proviso, tequila), ctx, self.config)
+        self.assertAlmostEqual(ev_spt.efficiency_pct, 90.0)
+        # Shamare (+0.25) - Shamare (-0.25) - Tequila (-0.25) -> Shamare=0.90, Tequila=0.90, Proviso=1.15
+        self.assertAlmostEqual(ev_spt.max_drain_per_hour, 1.15)
+        # Proviso + Tequila at Lv3 TP: Tequila's +500 only applies to natural 4-bar orders (20%), not Proviso's defaulted orders
+        expected_lmd_hr = (1.90 / 3.39) * 2350.0
+        self.assertAlmostEqual(ev_spt.lmd_per_hour, expected_lmd_hr, places=4)
+
+        # At Lv2 TP (0% natural 4-bar orders), Tequila adds 0 bonus on top of Proviso
+        tp2 = self.tp2
+        filler = _make_op(self.db, "12F", elite=0)  # no trading skill
+        ev_pt_lv2 = evaluate_trading_post(tp2, (proviso, tequila), ctx, self.config)
+        ev_pf_lv2 = evaluate_trading_post(tp2, (proviso, filler), ctx, self.config)
+        self.assertAlmostEqual(ev_pt_lv2.lmd_per_hour, ev_pf_lv2.lmd_per_hour, places=4)
+
+        # SilverAsh (+20%, +4 limit) + Noir Corne (+10%, +2 limit) + Degenbrecher (+25%, +25% for >=5 limit) => 80%
+        noir = _make_op(self.db, "Noir Corne", elite=0, level=30)
+        ev_deg2 = evaluate_trading_post(self.tp3, (degen, silverash, noir), ctx, self.config)
+        self.assertAlmostEqual(ev_deg2.efficiency_pct, 80.0)
+
+    def test_two_shift_cycle_and_optimizer_end_to_end(self) -> None:
+        # Build full max-elite roster of all operators with Trading/Factory skills
+        all_tf_ops = []
+        for cid, o in self.db.items():
+            if o["has_trading_skill"] or o["has_factory_skill"]:
+                all_tf_ops.append(_make_op(self.db, o["name"], elite=2, level=30))
+
+        ev_cycle = optimize_two_shifts(all_tf_ops, self.config, mode="cycle_avg", gold_mode="uncapped")
+        ev_greedy = optimize_two_shifts(all_tf_ops, self.config, mode="greedy_shift_a", gold_mode="uncapped")
+
+        # Verify disjointness and full 17+17 slot occupancy for 2-5-2 Max Right default
+        expected_slots = self.config["summary"]["total_active_slots"]
+        ids_a = [op.char_id for r in ev_cycle.shift_a.rooms.values() for op in r.operators]
+        ids_b = [op.char_id for r in ev_cycle.shift_b.rooms.values() for op in r.operators]
+        self.assertEqual(len(ids_a), expected_slots)
+        self.assertEqual(len(ids_b), expected_slots)
+        self.assertEqual(len(set(ids_a)), expected_slots)
+        self.assertEqual(len(set(ids_b)), expected_slots)
+        self.assertTrue(set(ids_a).isdisjoint(set(ids_b)))
+        self.assertTrue(ev_cycle.steady_state_feasible)
+        self.assertGreaterEqual(ev_cycle.objective_per_hour, ev_greedy.objective_per_hour - 1e-6)
+
+        # Verify Shift A duration and Shift B recovery duration math
+        expected_t_b = 24.0 / float(self.config["morale"]["dorm_recovery_per_hour"])
+        self.assertAlmostEqual(ev_cycle.shift_b_hours, expected_t_b)
+        self.assertAlmostEqual(
+            ev_cycle.shift_a_hours,
+            24.0 / ev_cycle.shift_a.max_drain_per_hour,
+        )
+
+    def test_focus_presets_prioritize_gold_and_exp(self) -> None:
+        roster_names = [
+            # Universal factory & capacity/scaling operators contested between Gold and EXP
+            "Vermeil", "Cuora", "Beanstalk", "Bubble", "Vulcan", "Bena",
+            "Waai Fu", "Ptilopsis", "Ceobe", "Aroma", "Figurino",
+            "Steward", "Vanilla", "Kroos", "Fang", "Perfumer", "Silence",
+            "Dorothy", "Mayer", "Scene", "Palas",
+            # Gold specialists
+            "Purestream", "Gravel", "Thorns the Lodestar", "Spot", "Haze",
+            # EXP specialists
+            "Tragodia", "FEater", "Crownslayer", "Frostleaf", "Vigna", "Jessica", "Shirayuki",
+            # Trading Post operators
+            "Proviso", "Exusiai", "Shamare", "Tequila", "Lappland", "Texas",
+            "Catapult", "Gummy", "Midnight", "Quartz", "Vina Victoria", "Lemuen",
+        ]
+        # Filter to names present in DB just in case of spelling differences (e.g. Pallas)
+        roster = [_make_op(self.db, n, elite=2, level=30) for n in roster_names if any(o["name"] == n for o in self.db.values())]
+
+        orig_weights = dict(self.config["economics"]["weights"])
+        ev_parity = optimize_two_shifts(roster, self.config, mode="cycle_avg", gold_mode="uncapped", focus="parity")
+        ev_gold = optimize_two_shifts(roster, self.config, mode="cycle_avg", gold_mode="uncapped", focus="gold")
+        ev_exp = optimize_two_shifts(roster, self.config, mode="cycle_avg", gold_mode="uncapped", focus="exp")
+        self.assertEqual(self.config["economics"]["weights"], orig_weights)
+
+        expected_slots = self.config["summary"]["total_active_slots"]
+        for ev in (ev_parity, ev_gold, ev_exp):
+            ids_a = [op.char_id for r in ev.shift_a.rooms.values() for op in r.operators]
+            ids_b = [op.char_id for r in ev.shift_b.rooms.values() for op in r.operators]
+            self.assertEqual(len(ids_a), expected_slots)
+            self.assertEqual(len(ids_b), expected_slots)
+            self.assertTrue(set(ids_a).isdisjoint(set(ids_b)))
+            self.assertTrue(ev.steady_state_feasible)
+            self.assertGreater(ev.avg_gold_produced_per_hour, 0.0)
+            self.assertGreater(ev.avg_exp_per_hour, 0.0)
+
+        self.assertGreaterEqual(ev_gold.avg_gold_produced_per_hour, ev_parity.avg_gold_produced_per_hour - 1e-6)
+        self.assertGreater(ev_gold.avg_gold_produced_per_hour, ev_exp.avg_gold_produced_per_hour)
+        self.assertGreater(ev_exp.avg_exp_per_hour, ev_gold.avg_exp_per_hour)
+        self.assertGreaterEqual(ev_exp.avg_exp_per_hour, ev_parity.avg_exp_per_hour - 1e-6)
+
+        with self.assertRaises(ValueError):
+            optimize_two_shifts(roster, self.config, focus="invalid")
+
+    def test_waai_fu_hourly_integration_with_ramp(self) -> None:
+        waai_fu = _make_op(self.db, "Waai Fu", elite=2)
+        aroma = _make_op(self.db, "Aroma", elite=2)  # Routine Cleaning: +2%/hr up to +20%
+        ctx = build_base_context({}, self.config)
+
+        # Over 5.0 hr: Aroma gives 2,4,6,8,10% (avg 6%); Waai Fu gives 0,0,5,5,10% (avg 4%) => total 10%
+        ev = evaluate_factory(self.fac_exp, (waai_fu, aroma), ctx, self.config, duration_hours=5.0)
+        self.assertAlmostEqual(ev.efficiency_pct, 10.0, places=4)
+
+    def test_balanced_gold_mode_no_double_counting(self) -> None:
+        roster_names = [
+            "Vermeil", "Cuora", "Beanstalk", "Bubble", "Vulcan", "Bena",
+            "Waai Fu", "Ptilopsis", "Ceobe", "Aroma", "Figurino",
+            "Steward", "Vanilla", "Kroos", "Fang", "Perfumer", "Silence",
+            "Purestream", "Gravel", "Thorns the Lodestar", "Spot", "Haze",
+            "Tragodia", "FEater", "Crownslayer", "Frostleaf", "Vigna", "Jessica",
+            "Proviso", "Exusiai", "Shamare", "Tequila", "Lappland", "Texas",
+            "Catapult", "Gummy", "Midnight", "Quartz", "Vina Victoria", "Lemuen",
+        ]
+        roster = [_make_op(self.db, n, elite=2, level=30) for n in roster_names if any(o["name"] == n for o in self.db.values())]
+        ev_bal = optimize_two_shifts(roster, self.config, mode="cycle_avg", gold_mode="balanced", focus="parity")
+        self.assertTrue(ev_bal.steady_state_feasible)
+        surplus_hr = max(0.0, ev_bal.avg_gold_produced_per_hour - ev_bal.avg_gold_consumed_per_hour)
+        expected_obj = ev_bal.avg_trading_lmd_per_hour + 0.05 * 500.0 * surplus_hr + ev_bal.avg_exp_per_hour
+        self.assertAlmostEqual(ev_bal.objective_per_hour, expected_obj, places=4)
+
+    def test_custom_layouts_and_presets(self) -> None:
+        roster_names = [
+            "Vermeil", "Cuora", "Beanstalk", "Bubble", "Vulcan", "Bena",
+            "Waai Fu", "Ptilopsis", "Ceobe", "Aroma", "Figurino",
+            "Steward", "Vanilla", "Kroos", "Fang", "Perfumer", "Silence",
+            "Purestream", "Gravel", "Thorns the Lodestar", "Spot", "Haze",
+            "Tragodia", "FEater", "Crownslayer", "Frostleaf", "Vigna", "Jessica",
+            "Proviso", "Exusiai", "Shamare", "Tequila", "Lappland", "Texas",
+            "Catapult", "Gummy", "Midnight", "Quartz", "Vina Victoria", "Lemuen",
+        ]
+        roster = [_make_op(self.db, n, elite=2, level=30) for n in roster_names if any(o["name"] == n for o in self.db.values())]
+
+        # Default 2-5-2 Max Right preset (17 slots: TP [3, 3], Gold [2, 2, 1], EXP [3, 3])
+        cfg_default = apply_layout_preset(self.config, "252_max_right")
+        self.assertEqual(extract_layout_levels(cfg_default), ([3, 3], [2, 2, 1], [3, 3]))
+        self.assertEqual(cfg_default["summary"]["total_active_slots"], 17)
+        ev_default = optimize_two_shifts(roster, cfg_default, mode="cycle_avg", gold_mode="uncapped")
+        self.assertTrue(ev_default.steady_state_feasible)
+        self.assertGreater(ev_default.avg_trading_lmd_per_hour, 0.0)
+        self.assertGreater(ev_default.avg_gold_produced_per_hour, 0.0)
+        self.assertGreater(ev_default.avg_exp_per_hour, 0.0)
+
+        # Custom 2-4-3 All Lv.3 (18 slots)
+        cfg_243 = build_layout_config(self.config, [3, 3], [3, 3], [3, 3])
+        self.assertEqual(cfg_243["summary"]["total_active_slots"], 18)
+        ev_243 = optimize_two_shifts(roster, cfg_243, mode="cycle_avg", gold_mode="uncapped")
+        self.assertTrue(ev_243.steady_state_feasible)
+        self.assertGreater(ev_243.avg_trading_lmd_per_hour, 0.0)
+        self.assertGreater(ev_243.avg_gold_produced_per_hour, 0.0)
+        self.assertGreater(ev_243.avg_exp_per_hour, 0.0)
+
+        # Custom 3-3-3 Gold-only (0 EXP factories)
+        cfg_333_gold = build_layout_config(self.config, [3, 3, 3], [3, 3, 3], [])
+        ev_333g = optimize_two_shifts(roster, cfg_333_gold, mode="cycle_avg", gold_mode="uncapped")
+        self.assertTrue(ev_333g.steady_state_feasible)
+        self.assertEqual(ev_333g.avg_exp_per_hour, 0.0)
+        self.assertGreater(ev_333g.avg_gold_produced_per_hour, 0.0)
+
+        # Mixed custom Lv.1 / Lv.2 / Lv.3 layout (3+1 TP = 4, 2+1 Gold = 3, 3+1 EXP = 4 => 11 slots/shift)
+        cfg_custom = build_layout_config(self.config, [3, 1], [2, 1], [3, 1])
+        self.assertEqual(cfg_custom["summary"]["total_active_slots"], 11)
+        ev_custom = optimize_two_shifts(roster, cfg_custom, mode="cycle_avg", gold_mode="uncapped")
+        ids_a = [op.char_id for r in ev_custom.shift_a.rooms.values() for op in r.operators]
+        ids_b = [op.char_id for r in ev_custom.shift_b.rooms.values() for op in r.operators]
+        self.assertEqual(len(ids_a), 11)
+        self.assertEqual(len(ids_b), 11)
+        self.assertTrue(set(ids_a).isdisjoint(set(ids_b)))
+        self.assertTrue(ev_custom.steady_state_feasible)
+
+
+if __name__ == "__main__":
+    unittest.main()

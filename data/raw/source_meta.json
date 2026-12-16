@@ -1,0 +1,14 @@
+{
+  "source_repository": "https://github.com/ArknightsAssets/ArknightsGamedata",
+  "server": "en",
+  "files": [
+    {
+      "local_path": "data/raw/building_data_en.json",
+      "source_url": "https://raw.githubusercontent.com/ArknightsAssets/ArknightsGamedata/master/en/gamedata/excel/building_data.json"
+    },
+    {
+      "local_path": "data/raw/character_table_en.json",
+      "source_url": "https://raw.githubusercontent.com/ArknightsAssets/ArknightsGamedata/master/en/gamedata/excel/character_table.json"
+    }
+  ]
+}

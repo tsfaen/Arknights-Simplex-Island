@@ -1,0 +1,156 @@
+name,char_id,rarity,owned,elite,level,max_elite,trading_factory_rooms,skills_preview
+Archetto,char_332_archet,6,false,2,1,2,TRADING,[E2] TRADING: Pious Fundraising β
+Astgenne the Lightchaser,char_1047_halo2,6,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Explorer's Backpack | [E2] MANUFACTURE: Rhine Tech β
+Bellone,char_4037_demetr,6,false,2,1,2,TRADING,[E2] TRADING: Famiglia Business β | [E0] TRADING: Outstanding Debt
+Ceobe,char_2013_cerber,6,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: I Want It All | [E2] MANUFACTURE: Right Now
+Closure,char_4228_closur,6,false,2,1,2,TRADING,[E2] TRADING: Special Order
+Crownslayer,char_1502_crosly,6,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Glory In Adversity
+Degenbrecher,char_4116_blkkgt,6,false,2,1,2,TRADING,[E2] TRADING: Imposing Presence | [E2] TRADING: Champion's Bearing
+Dorothy,char_4048_doroth,6,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Applied Originium Arts Theory | [E2] MANUFACTURE: Rhine Tech β
+Ebenholz,char_4046_ebnhlz,6,false,2,1,2,TRADING,[E0] TRADING: Musicianship | [E2] TRADING: Harmony Astray
+Eunectes,char_416_zumama,6,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Automation β
+Executor the Ex Foedere,char_1032_excu2,6,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Notarial Hall Instructor β | [E2] MANUFACTURE: Reasonable Utilization
+Exusiai,char_103_angel,6,false,2,1,2,TRADING,[E2] TRADING: Logistics Expert
+Exusiai the New Covenant,char_1041_angel2,6,false,2,1,2,TRADING,[E2] TRADING: Same-City Express Order
+Eyjafjalla,char_180_amgoat,6,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Volcanologist
+Fartooth,char_430_fartth,6,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Pinus Sylvestris β
+Hoederer,char_4088_hodrer,6,false,2,1,2,TRADING,[E2] TRADING: Starting From Scratch β
+Jessica the Liberated,char_1034_jesca2,6,false,2,1,2,TRADING,[E0] TRADING: Order Management β
+Lemuen,char_4193_lemuen,6,false,2,1,2,TRADING,[E2] TRADING: Amicus
+Mantra,char_4204_mantra,6,false,2,1,2,TRADING,[E2] TRADING: Elite Squad
+Marcille,char_4141_marcil,6,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Familiar Dispatch β | [E2] MANUFACTURE: Unexpectedly Delicious
+Mizuki,char_437_mizuki,6,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Consciousness Agreement | [E2] MANUFACTURE: Standardization β
+Narantuya,char_4138_narant,6,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Fearless Valor | [E2] MANUFACTURE: Union of Desert Bandits
+Nasti,char_4212_nasti,6,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Rhine Tech β | [E2] MANUFACTURE: Costly Construction
+Pallas,char_485_pallas,6,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Domain of Wisdom | [E2] MANUFACTURE: Plan to Victory
+Passenger,char_472_pasngr,6,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Automation α
+Pepe,char_4058_pepe,6,false,2,1,2,TRADING,[E0] TRADING: All-Rounder | [E2] TRADING: Insightful
+Pozëmka,char_4055_bgsnow,6,false,2,1,2,TRADING,[E0] TRADING: Sales Promotions | [E2] TRADING: Zeruertza Resident
+Rosmontis,char_391_rosmon,6,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Extrasensory | [E2] MANUFACTURE: Manifestation of Consciousness
+Shu,char_2025_shu,6,false,2,1,2,MANUFACTURE,"[E0] MANUFACTURE: Spring Thunder Sounds, All Life Crowned | [E2] MANUFACTURE: Where Stalks Grow Deep, Autumn Reaps"
+Silence the Paradigmatic,char_1031_slent2,6,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Rhine Tech γ
+SilverAsh,char_172_svrash,6,false,2,1,2,TRADING,[E2] TRADING: Lord of Karlan
+Swire the Elegant Wit,char_1033_swire2,6,false,2,1,2,TRADING,[E0] TRADING: Order Distribution α | [E2] TRADING: Investment Solicitations
+Thorns the Lodestar,char_1039_thorn2,6,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Metalwork α | [E2] MANUFACTURE: Essence Transmutation Byproduct
+Tragodia,char_1042_phatm2,6,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Playing the Part
+Vigil,char_427_vigil,6,false,2,1,2,TRADING,[E2] TRADING: New City Trade
+Vina Victoria,char_1019_siege2,6,false,2,1,2,TRADING,[E2] TRADING: Resolution on Foreign Trade β
+Violet Mizutsune Orchid,char_1048_orchd2,6,false,2,1,2,TRADING,[E2] TRADING: Captain's Sense of Duty
+Viy,char_4226_veen,6,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Artisan
+Weedy,char_400_weedy,6,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Bionic Seadragon
+Zima the Raging Tide,char_1051_headb2,6,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Friends Forever
+Alanna,char_4178_alanna,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Master of Machines β | [E2] MANUFACTURE: 'Here to Help!'
+Almond,char_4105_almond,5,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Little Whims | [E2] MANUFACTURE: Big Responsibilities
+April,char_365_aprl,5,false,2,1,2,TRADING,[E2] TRADING: Order Management β
+Aroma,char_446_aroma,5,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Clean Breeze | [E2] MANUFACTURE: Routine Cleaning
+Asbestos,char_378_asbest,5,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Maverick | [E2] MANUFACTURE: Explorer
+Ashlock,char_431_ashlok,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Pinus Sylvestris β
+Astgenne,char_135_halo,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Rhine Tech β
+Bena,char_369_bena,5,false,2,1,2,MANUFACTURE|TRADING,[E0] MANUFACTURE: 'Reliable' Helper | [E2] TRADING: Tailoring α
+Bibeak,char_252_bibeak,5,false,2,1,2,TRADING,[E2] TRADING: Tailoring β
+Bison,char_325_bison,5,false,2,1,2,TRADING,[E2] TRADING: Young Master
+Bryophyta,char_4106_bryota,5,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Metalwork α | [E2] MANUFACTURE: Occupational Experience
+Cement,char_464_cement,5,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Standardization α | [E2] MANUFACTURE: Tunnel Work
+Ceylon,char_348_ceylon,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Originium Study
+Chilchuck,char_4144_chilc,5,false,2,1,2,TRADING,[E0] TRADING: Half-foot Guild Representative | [E2] TRADING: Familiar Flavors
+Cliffheart,char_173_slchan,5,false,2,1,2,TRADING,[E2] TRADING: Karlan Trade β
+Crackborne,char_4225_tanya,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: 'Round the Clock'
+Croissant,char_201_moeshd,5,false,2,1,2,TRADING,[E2] TRADING: Mission Guarantee
+Diamante,char_499_kaitou,5,false,2,1,2,TRADING,[E2] TRADING: Appraiser's Means
+FEater,char_241_panda,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Boxing Guidance Video
+Fang the Fire-Sharpened,char_1036_fang2,5,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Standardization α | [E2] MANUFACTURE: Time of Reunion
+Figurino,char_4155_talr,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Proficient Artistry
+Firewhistle,char_493_firwhl,5,false,2,1,2,TRADING,[E0] TRADING: Warm-Up | [E2] TRADING: Advocate
+Fuze,char_4126_fuze,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Silent and Hardworking
+Heidi,char_4045_heidi,5,false,2,1,2,TRADING,[E2] TRADING: High Society
+Highmore,char_4066_highmo,5,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Consciousness Compatibility | [E2] MANUFACTURE: Standardization β
+Jieyun,char_4078_bdhkgt,5,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Ancient Witchcraft | [E2] MANUFACTURE: Of Death and Rebirth
+Kafka,char_214_kafka,5,false,2,1,2,TRADING,[E2] TRADING: Handicrafts β
+Kichisei,char_4203_kichi,5,false,2,1,2,TRADING,[E2] TRADING: Hard-Working Manager β
+Kirara,char_478_kirara,5,false,2,1,2,TRADING,[E2] TRADING: Order Flow Visualization β
+Lappland,char_140_whitew,5,false,2,1,2,TRADING,[E2] TRADING: Hidden Purpose β
+Leto,char_194_leto,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Through Thick and Thin
+Mayer,char_242_otter,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Meeboo: Manufacturing
+Minimalist,char_4054_malist,5,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Graphic Design | [E2] MANUFACTURE: Machine Assistance β
+Mint,char_388_mint,5,false,2,1,2,MANUFACTURE,[E1] MANUFACTURE: Geology α
+Miss.Christine,char_4198_christ,5,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Perfect Nap Spot | [E2] MANUFACTURE: Fancy Feast's Reward
+Mitm,char_4147_mitm,5,false,2,1,2,TRADING,[E0] TRADING: Know the Ropes | [E2] TRADING: Gifted Adviser
+Morgan,char_154_morgan,5,false,2,1,2,TRADING,[E2] TRADING: Gang Compass
+Mr. Nothing,char_455_nothin,5,false,2,1,2,TRADING,[E2] TRADING: 'Obvious Deception'
+Paprika,char_4071_peper,5,false,2,1,2,TRADING,[E2] TRADING: Tailoring β
+Proviso,char_4032_provs,5,false,2,1,2,TRADING,[E0] TRADING: Contract Law | [E2] TRADING: Damages for Breach β
+Ptilopsis,char_128_plosis,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Rhine Tech β
+Rose Salt,char_4163_rosesa,5,false,2,1,2,TRADING,[E0] TRADING: Time Is Money | [E2] TRADING: Order Distribution β
+Sand Reckoner,char_4140_lasher,5,false,2,1,2,TRADING,[E2] TRADING: Grand Bazaar Management
+Scene,char_336_folivo,5,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Time-Lapse Photography | [E2] MANUFACTURE: Editing α
+Shamare,char_254_vodfox,5,false,2,1,2,TRADING,[E0] TRADING: Tailoring α | [E2] TRADING: Whispers
+Silence,char_108_silent,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Rhine Tech β
+Snow Hunter,char_4211_snhunt,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Taking Responsibility
+Snowsant,char_383_snsant,5,false,2,1,2,TRADING,[E2] TRADING: Heavenly Reward β
+Sora,char_101_sora,5,false,2,1,2,TRADING,[E2] TRADING: Penguin Logistics β
+Taraxacum,char_4222_taraxa,5,false,2,1,2,TRADING,[E0] TRADING: Order Distribution α | [E2] TRADING: 'The Best of Students!'
+Tequila,char_486_takila,5,false,2,1,2,TRADING,[E2] TRADING: Investment β
+Texas,char_102_texas,5,false,2,1,2,TRADING,[E0] TRADING: Feud | [E2] TRADING: Tacit Understanding
+Tuye,char_402_tuye,5,false,2,1,2,TRADING,[E2] TRADING: Logistics Planning β
+Underflow,char_4137_udflow,5,false,2,1,2,TRADING,[E2] TRADING: Envoy To Land·β
+Vulcan,char_163_hpsts,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Craftsmanship Spirit β
+Waai Fu,char_243_waaifu,5,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Team Spirit | [E2] MANUFACTURE: Cooperative Will
+Warmy,char_4081_warmy,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Metalwork α
+Wild Mane,char_496_wildmn,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Pinus Sylvestris β
+Wind Chimes,char_4083_chimes,5,false,2,1,2,TRADING,[E2] TRADING: Distant Letter
+Windflit,char_433_windft,5,false,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Automation α
+Wulfenite,char_4171_wulfen,5,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Go-Getter | [E2] MANUFACTURE: Storage Guru
+Zinogre S Catapult,char_1049_catap2,5,false,2,1,2,TRADING,[E2] TRADING: Mood Maker
+Ambriel,char_302_glaze,4,false,2,1,2,TRADING,[E1] TRADING: Order Distribution β
+Beanstalk,char_452_bstalk,4,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Metal Crab - Peacake | [E1] MANUFACTURE: Metal Crab - Trey
+Bubble,char_381_bubble,4,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Hoarder | [E1] MANUFACTURE: Bigger is Better!
+Chestnut,char_4041_chnut,4,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Standardization α | [E1] MANUFACTURE: Geology α
+Click,char_328_cammou,4,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Vlog | [E1] MANUFACTURE: Editing β
+Conviction,char_159_peacok,4,false,2,1,2,MANUFACTURE,[E1] MANUFACTURE: Boxing Guidance Video
+Courier,char_198_blackd,4,false,2,1,2,TRADING,[E0] TRADING: Karlan Trade α
+Cuora,char_150_snakek,4,false,2,1,2,MANUFACTURE|TRADING,[E0] MANUFACTURE: Warehouse Organization β | [E1] TRADING: Order Distribution α
+Deepcolor,char_110_deepcl,4,false,2,1,2,TRADING,[E0] TRADING: Order Distribution α
+Earthspirit,char_183_skgoat,4,false,2,1,2,MANUFACTURE,[E1] MANUFACTURE: Geology β
+Frostleaf,char_193_frostl,4,false,2,1,2,MANUFACTURE,[E1] MANUFACTURE: Combat Guidance Video
+Gitano,char_109_fmout,4,false,2,1,2,TRADING,[E0] TRADING: Supply Management
+Gravel,char_237_gravel,4,false,2,1,2,MANUFACTURE,[E1] MANUFACTURE: Metalwork β
+Gummy,char_196_sunbr,4,false,2,1,2,TRADING,[E0] TRADING: Communication
+Haze,char_141_nights,4,false,2,1,2,MANUFACTURE|TRADING,[E0] MANUFACTURE: Metalwork α | [E1] TRADING: Order Distribution β
+Jaye,char_272_strong,4,false,2,1,2,TRADING,[E0] TRADING: Street Economics | [E1] TRADING: Basic Needs
+Jessica,char_235_jesica,4,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Standardization β
+Matoimaru,char_289_gyuki,4,false,2,1,2,TRADING,[E1] TRADING: Order Distribution β
+Matterhorn,char_199_yak,4,false,2,1,2,TRADING,[E0] TRADING: Karlan Trade α
+Meteor,char_126_shotst,4,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Standardization α
+Mousse,char_185_frncat,4,false,2,1,2,TRADING,[E0] TRADING: Order Distribution β
+Myrtle,char_151_myrtle,4,false,2,1,2,TRADING,[E0] TRADING: Negotiation
+Perfumer,char_181_flower,4,false,2,1,2,MANUFACTURE,[E1] MANUFACTURE: Standardization β
+Purestream,char_385_finlpp,4,false,2,1,2,MANUFACTURE,[E1] MANUFACTURE: Renewable Energy
+Quartz,char_4063_quartz,4,false,2,1,2,MANUFACTURE|TRADING,[E0] MANUFACTURE: Standardization α | [E1] TRADING: Precise Scheduling
+Roberta,char_484_robrta,4,false,2,1,2,MANUFACTURE,[E1] MANUFACTURE: Standardization β
+Rope,char_236_rope,4,false,2,1,2,TRADING,[E1] TRADING: Negotiation
+Scavenger,char_149_scave,4,false,2,1,2,MANUFACTURE,[E1] MANUFACTURE: Junkman
+Shirayuki,char_118_yuki,4,false,2,1,2,MANUFACTURE,[E1] MANUFACTURE: Combat Guidance Video
+Snegurochka,char_4208_wintim,4,false,2,1,2,MANUFACTURE,[E1] MANUFACTURE: Workflow Optimization
+Totter,char_4062_totter,4,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Blurry Vision | [E1] MANUFACTURE: Blizzard Outside
+Vermeil,char_190_clour,4,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Junkman | [E1] MANUFACTURE: Recycling
+Vigna,char_290_vigna,4,false,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Combat Guidance Video
+Adnachiel,char_211_adnach,3,false,1,1,1,TRADING,[E0] TRADING: Order Distribution α
+Beagle,char_122_beagle,3,false,1,1,1,MANUFACTURE,[E0] MANUFACTURE: Warehouse Organization α
+Cardigan,char_209_ardign,3,false,1,1,1,MANUFACTURE,[E0] MANUFACTURE: Warehouse Organization α
+Catapult,char_282_catap,3,false,1,1,1,TRADING,[E0] TRADING: Communication
+Fang,char_123_fang,3,false,1,1,1,MANUFACTURE|TRADING,[E0] MANUFACTURE: Hothead | [E1] TRADING: Order Distribution β
+Kroos,char_124_kroos,3,false,1,1,1,MANUFACTURE,[E0] MANUFACTURE: Slowcoach
+Lava,char_121_lava,3,false,1,1,1,MANUFACTURE,[E1] MANUFACTURE: Originium Work β
+Melantha,char_208_melan,3,false,1,1,1,TRADING,[E0] TRADING: Supply Management
+Midnight,char_283_midn,3,false,1,1,1,MANUFACTURE|TRADING,[E0] TRADING: Communication | [E1] MANUFACTURE: Originium Work α
+Orchid,char_278_orchid,3,false,1,1,1,TRADING,[E1] TRADING: Supply Management
+Plume,char_192_falco,3,false,1,1,1,TRADING,[E1] TRADING: Order Management α
+Popukar,char_281_popka,3,false,1,1,1,MANUFACTURE,[E0] MANUFACTURE: Trouble Maker
+Spot,char_284_spot,3,false,1,1,1,MANUFACTURE,[E1] MANUFACTURE: Metalwork α
+Steward,char_210_stward,3,false,1,1,1,MANUFACTURE|TRADING,[E0] TRADING: Negotiation | [E1] MANUFACTURE: Standardization β
+Vanilla,char_240_wyvern,3,false,1,1,1,MANUFACTURE|TRADING,[E0] MANUFACTURE: Standardization β | [E1] TRADING: Order Distribution α
+Noir Corne,char_500_noirc,2,false,0,30,0,MANUFACTURE|TRADING,[E0] MANUFACTURE: Warehouse Organization β | [E0] TRADING: Order Management α
+Yato,char_502_nblade,2,false,0,30,0,MANUFACTURE|TRADING,[E0] TRADING: Order Distribution β | [E0] MANUFACTURE: Standardization α
+Castle-3,char_286_cast3,1,false,0,30,0,MANUFACTURE,[E0] MANUFACTURE: Combat Guidance Video
+Terra Research Commission,char_4077_palico,1,false,0,30,0,MANUFACTURE|TRADING,[E0] TRADING: Lovable Felynes | [E0] MANUFACTURE: Trusty Buddies
+U-Official,char_4091_ulika,1,false,0,30,0,TRADING,[E0] TRADING: Naive Negotiator
