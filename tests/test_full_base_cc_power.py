@@ -1,0 +1,364 @@
+"""Integration tests for Control Center and Power Plant MILP optimization."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+
+from src.evaluator import evaluate_factory, evaluate_full_shift
+from src.full_base_optimizer import (
+    _collect_stage1_syn_flags,
+    generate_cc_power_regimes,
+    generate_room_teams_full,
+    optimize_full_shift_stage1,
+    optimize_two_shifts_stage1,
+)
+from src.layout import build_full_base_config, build_layout_config
+from src.optimizer import optimize_two_shifts
+from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
+from src.skills import BaseContext, BaseTokens
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = PROJECT_ROOT / "config" / "base_config.json"
+DB_PATH = PROJECT_ROOT / "data" / "operators_base_skills.json"
+
+
+def _make_op(db: dict[str, dict], name: str, elite: int = 2, level: int = 30) -> OwnedOperator:
+    for cid, o in db.items():
+        if o["name"] == name:
+            rarity = int(o["rarity"])
+            max_elite = 0 if rarity <= 2 else (1 if rarity == 3 else 2)
+            eff_elite = min(elite, max_elite)
+            skills = resolve_active_skills(o["base_skills"], elite=eff_elite, level=level)
+            return OwnedOperator(
+                char_id=cid,
+                name=o["name"],
+                rarity=rarity,
+                profession=o["profession"],
+                nation_id=o.get("nation_id", ""),
+                group_id=o.get("group_id", ""),
+                team_id=o.get("team_id", ""),
+                elite=eff_elite,
+                level=level,
+                max_morale=float(o.get("max_morale", 24.0)),
+                active_skills=skills,
+                sub_profession=o.get("sub_profession", ""),
+            )
+    raise KeyError(name)
+
+
+def _all_e2_roster(db: dict[str, dict]) -> list[OwnedOperator]:
+    ops: list[OwnedOperator] = []
+    for cid, o in db.items():
+        rarity = int(o["rarity"])
+        max_elite = 0 if rarity <= 2 else (1 if rarity == 3 else 2)
+        level = 30 if max_elite == 0 else 30
+        skills = resolve_active_skills(o["base_skills"], elite=max_elite, level=level)
+        ops.append(
+            OwnedOperator(
+                char_id=cid,
+                name=o["name"],
+                rarity=rarity,
+                profession=o["profession"],
+                nation_id=o.get("nation_id", ""),
+                group_id=o.get("group_id", ""),
+                team_id=o.get("team_id", ""),
+                elite=max_elite,
+                level=level,
+                max_morale=float(o.get("max_morale", 24.0)),
+                active_skills=skills,
+                sub_profession=o.get("sub_profession", ""),
+            )
+        )
+    return ops
+
+
+class FullBaseCCPowerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        with CONFIG_PATH.open("r", encoding="utf-8") as f:
+            cls.base_config = json.load(f)
+        cls.db = load_operator_db(DB_PATH)
+        cls.all_ops = _all_e2_roster(cls.db)
+        cls.cfg_252 = build_full_base_config(
+            cls.base_config,
+            tp_levels=[3, 3],
+            gold_levels=[2, 2, 1],
+            exp_levels=[3, 3],
+            power_levels=[3, 3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        cls.cfg_243 = build_full_base_config(
+            cls.base_config,
+            tp_levels=[3, 3],
+            gold_levels=[3, 3],
+            exp_levels=[3, 3],
+            power_levels=[3, 3, 3],
+            dorm_levels=[5, 5, 5, 5],
+        )
+        cls.cfg_243["morale"] = dict(cls.base_config["morale"], dorm_recovery_per_hour=3.5)
+
+    def test_stage1_beats_tp_factory_only_on_252_and_243(self) -> None:
+        for cfg_full, cfg_tf, label in (
+            (self.cfg_252, build_layout_config(self.base_config, [3, 3], [2, 2, 1], [3, 3]), "2-5-2"),
+            (
+                self.cfg_243,
+                dict(
+                    build_layout_config(self.base_config, [3, 3], [3, 3], [3, 3]),
+                    morale=dict(self.base_config["morale"], dorm_recovery_per_hour=3.5),
+                ),
+                "2-4-3",
+            ),
+        ):
+            base_res = optimize_two_shifts(self.all_ops, cfg_tf, mode="cycle_avg", gold_mode="uncapped")
+            s1_res = optimize_two_shifts_stage1(self.all_ops, cfg_full, mode="cycle_avg", gold_mode="uncapped")
+            self.assertTrue(s1_res.steady_state_feasible, f"{label} schedule must be steady-state feasible")
+            self.assertGreater(
+                s1_res.objective_per_hour,
+                base_res.objective_per_hour,
+                f"{label} Stage 1 ({s1_res.objective_per_hour:.1f}) must beat TP+Fac-only ({base_res.objective_per_hour:.1f})",
+            )
+
+    def test_stage1_discovers_gnosis_degenbrecher_combo(self) -> None:
+        roster = [
+            _make_op(self.db, "Gnosis"),
+            _make_op(self.db, "SilverAsh the Reignfrost"),
+            _make_op(self.db, "SilverAsh"),
+            _make_op(self.db, "Cliffheart"),
+            _make_op(self.db, "Degenbrecher"),
+            _make_op(self.db, "Swire"),
+            _make_op(self.db, "Hoshiguma the Breacher"),
+            _make_op(self.db, "12F", elite=0),
+            _make_op(self.db, "Goldenglow"),
+        ]
+        cfg = build_full_base_config(
+            self.base_config,
+            tp_levels=[3],
+            gold_levels=[],
+            exp_levels=[],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        ev = optimize_full_shift_stage1(roster, cfg)
+        cc_names = {op.name for op in ev.rooms["control"].operators}
+        tp_names = {op.name for op in ev.rooms["tp_1"].operators}
+        self.assertIn("Gnosis", cc_names)
+        self.assertIn("Degenbrecher", tp_names)
+        self.assertEqual(ev.tokens.cc_kjerag_tp_limit, 6)
+
+    def test_stage1_discovers_eunectes_lancet_weedy_automation(self) -> None:
+        roster = [
+            _make_op(self.db, "Eunectes"),
+            _make_op(self.db, "Lancet-2"),
+            _make_op(self.db, "Weedy"),
+            _make_op(self.db, "Passenger"),
+            _make_op(self.db, "'Justice Knight'"),
+            _make_op(self.db, "Castle-3"),
+            _make_op(self.db, "12F", elite=0),
+            _make_op(self.db, "Rangers", elite=0),
+            _make_op(self.db, "Noir Corne", elite=0),
+            _make_op(self.db, "Gravel", elite=1),
+        ]
+        # With 2 Gold factories, Eunectes in CC + Lancet-2 in Power (eff_pp=5) boosts BOTH
+        # Weedy (+75%) and Passenger (+25%) simultaneously!
+        cfg = build_full_base_config(
+            self.base_config,
+            tp_levels=[],
+            gold_levels=[3, 3],
+            exp_levels=[],
+            power_levels=[3, 3, 3],
+            dorm_levels=[5, 5, 5, 5],
+        )
+        ev = optimize_full_shift_stage1(roster, cfg)
+        cc_names = {op.name for op in ev.rooms["control"].operators}
+        pwr_names = {op.name for pid in ("power_1", "power_2", "power_3") for op in ev.rooms[pid].operators}
+        fac_names = {op.name for fid in ("fac_1", "fac_2") for op in ev.rooms[fid].operators}
+        self.assertIn("Eunectes", cc_names)
+        self.assertIn("Lancet-2", pwr_names)
+        self.assertIn("Weedy", fac_names)
+        self.assertEqual(ev.tokens.effective_power_plants, 5)
+        self.assertGreaterEqual(max(ev.rooms["fac_1"].efficiency_pct, ev.rooms["fac_2"].efficiency_pct), 75.0)
+
+    def test_stage1_immortal_r6_cc_reuse_across_shifts(self) -> None:
+        roster = [
+            _make_op(self.db, "Ash"),
+            _make_op(self.db, "Blitz"),
+            _make_op(self.db, "Frost"),
+            _make_op(self.db, "Tachanka"),
+            _make_op(self.db, "Ela"),
+            # Power plants (2 per shift x 2 shifts = 4 ops, none needed in TP)
+            _make_op(self.db, "Goldenglow"),
+            _make_op(self.db, "Greyy", elite=0),
+            _make_op(self.db, "Liskarm"),
+            _make_op(self.db, "Lava the Purgatory"),
+            # Enough TP ops for 2 shifts of 1 Lv.3 TP
+            _make_op(self.db, "Exusiai"),
+            _make_op(self.db, "Texas"),
+            _make_op(self.db, "Lappland"),
+            _make_op(self.db, "SilverAsh"),
+            _make_op(self.db, "Cliffheart"),
+            _make_op(self.db, "Tequila"),
+        ]
+        cfg = build_full_base_config(
+            self.base_config,
+            tp_levels=[3],
+            gold_levels=[],
+            exp_levels=[],
+            power_levels=[3, 3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        ev = optimize_two_shifts_stage1(roster, cfg, mode="cycle_avg", allow_immortal_cc_reuse=True)
+        self.assertTrue(ev.steady_state_feasible)
+        self.assertEqual(ev.shift_a.max_cc_drain_per_hour, 0.0)
+        self.assertEqual(ev.shift_b.max_cc_drain_per_hour, 0.0)
+        cc_a = {op.name for op in ev.shift_a.rooms["control"].operators}
+        cc_b = {op.name for op in ev.shift_b.rooms["control"].operators}
+        self.assertEqual(cc_a, {"Ash", "Blitz", "Frost", "Tachanka", "Ela"})
+        self.assertEqual(cc_a, cc_b)
+        # Non-CC rooms remain strictly disjoint
+        non_cc_a = {op.char_id for fid in ("tp_1", "power_1", "power_2") for op in ev.shift_a.rooms[fid].operators}
+        non_cc_b = {op.char_id for fid in ("tp_1", "power_1", "power_2") for op in ev.shift_b.rooms[fid].operators}
+        self.assertTrue(non_cc_a.isdisjoint(non_cc_b))
+
+    def test_stage1_babel_drain_reduction_lengthens_shift_a(self) -> None:
+        roster = [
+            _make_op(self.db, "Wiš'adel"),
+            _make_op(self.db, "Civilight Eterna"),
+            _make_op(self.db, "Swire"),
+            _make_op(self.db, "Hoshiguma the Breacher"),
+            _make_op(self.db, "Goldenglow"),
+            _make_op(self.db, "Greyy", elite=0),
+            # 2 shifts of TP ops
+            _make_op(self.db, "Exusiai"),
+            _make_op(self.db, "Texas"),
+            _make_op(self.db, "Lappland"),
+            _make_op(self.db, "SilverAsh"),
+            _make_op(self.db, "Cliffheart"),
+            _make_op(self.db, "Tequila"),
+            # Extra CC fillers for Shift B
+            _make_op(self.db, "Amiya"),
+            _make_op(self.db, "Kal'tsit"),
+            _make_op(self.db, "Dobermann"),
+            _make_op(self.db, "Nearl"),
+            _make_op(self.db, "Projekt Red"),
+        ]
+        cfg = build_full_base_config(
+            self.base_config,
+            tp_levels=[3],
+            gold_levels=[],
+            exp_levels=[],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        ev = optimize_two_shifts_stage1(roster, cfg, mode="cycle_avg")
+        self.assertTrue(ev.steady_state_feasible)
+        self.assertAlmostEqual(ev.shift_a.tokens.cc_other_room_drain_mod, -0.20)
+        self.assertGreater(ev.shift_a_hours, 26.7)
+
+    def test_stage1_balanced_gold_and_focus_modes(self) -> None:
+        ev_bal = optimize_two_shifts_stage1(self.all_ops, self.cfg_252, mode="cycle_avg", gold_mode="balanced", focus="parity")
+        ev_gold = optimize_two_shifts_stage1(self.all_ops, self.cfg_252, mode="cycle_avg", gold_mode="uncapped", focus="gold")
+        ev_exp = optimize_two_shifts_stage1(self.all_ops, self.cfg_252, mode="cycle_avg", gold_mode="uncapped", focus="exp")
+
+        self.assertTrue(ev_bal.steady_state_feasible)
+        self.assertTrue(ev_gold.steady_state_feasible)
+        self.assertTrue(ev_exp.steady_state_feasible)
+        self.assertGreater(ev_gold.avg_gold_produced_per_hour, ev_exp.avg_gold_produced_per_hour)
+        self.assertGreater(ev_exp.avg_exp_per_hour, ev_gold.avg_exp_per_hour)
+
+    def test_multiple_automation_operators_stack_order_independently(self) -> None:
+        weedy = _make_op(self.db, "Weedy")
+        passenger = _make_op(self.db, "Passenger")
+        purestream = _make_op(self.db, "Purestream")
+        fac = self.cfg_243["facilities"]["factories"][0]
+        ctx = BaseContext(
+            num_trading_posts=2,
+            num_gold_factories=2,
+            num_recipe_types=2,
+            stationed_names=frozenset(),
+            trading_post_names=frozenset(),
+            num_elite_facilities=0,
+            num_sui_facilities=0,
+            num_houei_in_trading=0,
+            total_gold_production_lines=2,
+            tokens=BaseTokens(full_base_active=True, effective_power_plants=5),
+        )
+        # Weedy (15%/PP) + Passenger (5%/PP) at eff_pp=5 -> 100% regardless of tuple order
+        self.assertAlmostEqual(evaluate_factory(fac, (weedy, passenger), ctx, self.cfg_243).efficiency_pct, 100.0)
+        self.assertAlmostEqual(evaluate_factory(fac, (passenger, weedy), ctx, self.cfg_243).efficiency_pct, 100.0)
+        # Adding Purestream (+20%/TP * 2 = +40%) -> 140% regardless of tuple order
+        for combo in (
+            (weedy, passenger, purestream),
+            (passenger, weedy, purestream),
+            (purestream, passenger, weedy),
+        ):
+            self.assertAlmostEqual(evaluate_factory(fac, combo, ctx, self.cfg_243).efficiency_pct, 140.0)
+
+    def test_evaluate_power_plant_room_metrics_match_tokens(self) -> None:
+        greyy_alt = _make_op(self.db, "Greyy the Lightningbearer")
+        spuria = _make_op(self.db, "Spuria")
+        friston = _make_op(self.db, "Friston-3")
+        kaltsit = _make_op(self.db, "Kal'tsit")
+
+        ev_252 = evaluate_full_shift({"power_1": (greyy_alt,), "power_2": (spuria,)}, self.cfg_252, duration_hours=24.0)
+        # 2-5-2 max drone cap = 200 -> Greyy alt +20%; Spuria 24h avg of 15->20 ramp = 19.375%
+        self.assertAlmostEqual(ev_252.rooms["power_1"].efficiency_pct, 20.0)
+        self.assertAlmostEqual(ev_252.rooms["power_2"].efficiency_pct, 19.375)
+        self.assertAlmostEqual(ev_252.tokens.drone_speed_bonus_pct, 39.375)
+
+        ev_243 = evaluate_full_shift(
+            {"control": (kaltsit,), "power_1": (greyy_alt,), "power_2": (friston,)},
+            self.cfg_243,
+            duration_hours=24.0,
+        )
+        # 2-4-3 max drone cap = 250 -> Greyy alt +25%; Friston +10% +5% (Kal'tsit) = 15%
+        self.assertAlmostEqual(ev_243.rooms["power_1"].efficiency_pct, 25.0)
+        self.assertAlmostEqual(ev_243.rooms["power_2"].efficiency_pct, 15.0)
+        self.assertAlmostEqual(ev_243.tokens.drone_speed_bonus_pct, 40.0)
+
+    def test_global_cc_fallback_and_team_candidate_tag_counts(self) -> None:
+        # Global CC fallback without Swire/Amiya/Kal'tsit (include 2 Power fillers so CC ops stay in CC)
+        fallback_roster = [
+            _make_op(self.db, "Ascalon"),
+            _make_op(self.db, "Mon3tr"),
+            _make_op(self.db, "Hoshiguma the Breacher"),
+            _make_op(self.db, "Ch'en"),
+            _make_op(self.db, "Wang"),
+            _make_op(self.db, "Goldenglow"),
+            _make_op(self.db, "Greyy", elite=0),
+        ]
+        regs = generate_cc_power_regimes(fallback_roster, self.cfg_252, max_regimes=8)
+        self.assertTrue(any(r.tokens.cc_global_tp_eff == 7.0 and r.tokens.cc_global_fac_eff == 3.0 for r in regs))
+
+        # Verify Mantra, Taraxacum, and Violet Mizutsune Orchid are accurately valued in generate_room_teams_full
+        mantra = _make_op(self.db, "Mantra")
+        taraxacum = _make_op(self.db, "Taraxacum")
+        orchid_alt = _make_op(self.db, "Violet Mizutsune Orchid")
+        tp = self.cfg_252["facilities"]["trading_posts"][0]
+        syn_flags = _collect_stage1_syn_flags([mantra, taraxacum, orchid_alt])
+        teams = generate_room_teams_full(
+            [mantra, taraxacum, orchid_alt],
+            tp,
+            BaseTokens(full_base_active=True),
+            self.cfg_252,
+            syn_flags,
+            regime_elite_facs=2,
+            regime_sui_facs=1,
+        )
+        self.assertEqual(len(teams), 1)
+        # Mantra: 25% + 2%*(2+1 elite)=31%; Taraxacum (group=''): 20% + 4%*(1 sui)=24%; Orchid alt: 20%*1=20% -> 75%
+        ev_direct = evaluate_full_shift(
+            {
+                "control": (_make_op(self.db, "Rosmontis"), _make_op(self.db, "Ling")),
+                "power_1": (_make_op(self.db, "Blaze"),),
+                "tp_1": (mantra, taraxacum, orchid_alt),
+            },
+            self.cfg_252,
+        )
+        self.assertAlmostEqual(ev_direct.rooms["tp_1"].efficiency_pct, 75.0)
+        self.assertAlmostEqual(teams[0].lmd_per_hour, ev_direct.rooms["tp_1"].lmd_per_hour, places=3)
+
+
+if __name__ == "__main__":
+    unittest.main()

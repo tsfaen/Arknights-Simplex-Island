@@ -1,4 +1,5 @@
 name,char_id,rarity,owned,elite,level,max_elite,trading_factory_rooms,skills_preview
+Aphrissa,char_4229_aphris,6,true,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Orirock Analysis
 Archetto,char_332_archet,6,true,2,1,2,TRADING,[E2] TRADING: Pious Fundraising β
 Astgenne the Lightchaser,char_1047_halo2,6,true,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Explorer's Backpack | [E2] MANUFACTURE: Rhine Tech β
 Bellone,char_4037_demetr,6,true,2,1,2,TRADING,[E2] TRADING: Famiglia Business β | [E0] TRADING: Outstanding Debt
@@ -19,6 +20,7 @@ Jessica the Liberated,char_1034_jesca2,6,true,2,1,2,TRADING,[E0] TRADING: Order 
 Lemuen,char_4193_lemuen,6,true,2,1,2,TRADING,[E2] TRADING: Amicus
 Mantra,char_4204_mantra,6,true,2,1,2,TRADING,[E2] TRADING: Elite Squad
 Marcille,char_4141_marcil,6,true,2,1,2,MANUFACTURE,[E2] MANUFACTURE: Familiar Dispatch β | [E2] MANUFACTURE: Unexpectedly Delicious
+Mechanist,char_4230_mcnist,6,true,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Combat Guidance Video | [E2] MANUFACTURE: 'I overslept'
 Mizuki,char_437_mizuki,6,true,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Consciousness Agreement | [E2] MANUFACTURE: Standardization β
 Narantuya,char_4138_narant,6,true,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Fearless Valor | [E2] MANUFACTURE: Union of Desert Bandits
 Nasti,char_4212_nasti,6,true,2,1,2,MANUFACTURE,[E0] MANUFACTURE: Rhine Tech β | [E2] MANUFACTURE: Costly Construction

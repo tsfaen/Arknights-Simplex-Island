@@ -4,6 +4,15 @@ from __future__ import annotations
 
 from typing import Any
 
+from src.skills import (
+    DORM_ELECTRICITY,
+    DORM_RECOVERY_BY_LEVEL,
+    HIRE_EXTRA_SLOTS_BY_LEVEL,
+    POWER_PLANT_ELECTRICITY,
+    STANDARD_ROOM_ELECTRICITY,
+    WORKSHOP_ELECTRICITY,
+)
+
 DEFAULT_LAYOUT_KEY = "252_max_right"
 
 # Preset key -> (display_label, tp_levels, gold_levels, exp_levels)
@@ -155,3 +164,133 @@ def format_layout_summary(config: dict[str, Any]) -> str:
     g_s = ",".join(str(x) for x in gold_lvs) if gold_lvs else "none"
     e_s = ",".join(str(x) for x in exp_lvs) if exp_lvs else "none"
     return f"{name} | TP: [{tp_s}] | Gold: [{g_s}] | EXP: [{e_s}]"
+
+
+def validate_base_power(config: dict[str, Any]) -> dict[str, Any]:
+    """Compute exact in-game Power supply, usage, surplus, and validity from building_data_en.json."""
+    facs = config["facilities"]
+    power_supply = sum(
+        POWER_PLANT_ELECTRICITY[int(p["level"])]
+        for p in facs.get("power_plants", [])
+    )
+    power_used = 0
+    for tp in facs.get("trading_posts", []):
+        power_used += STANDARD_ROOM_ELECTRICITY[int(tp["level"])]
+    for fac in facs.get("factories", []):
+        power_used += STANDARD_ROOM_ELECTRICITY[int(fac["level"])]
+    for key in ("office", "reception", "training"):
+        if key in facs and facs[key]:
+            power_used += STANDARD_ROOM_ELECTRICITY[int(facs[key]["level"])]
+    if "workshop" in facs and facs["workshop"]:
+        power_used += WORKSHOP_ELECTRICITY[int(facs["workshop"]["level"])]
+    for dorm in facs.get("dormitories", []):
+        power_used += DORM_ELECTRICITY[int(dorm["level"])]
+
+    surplus = power_supply - power_used
+    return {
+        "power_used": power_used,
+        "power_supply": power_supply,
+        "power_surplus": surplus,
+        "is_valid": surplus >= 0,
+    }
+
+
+def build_full_base_config(
+    base_config: dict[str, Any],
+    tp_levels: list[int],
+    gold_levels: list[int],
+    exp_levels: list[int],
+    power_levels: list[int] | None = None,
+    dorm_levels: tuple[int, ...] | list[int] = (1, 1, 1, 1),
+    office_level: int = 3,
+    reception_level: int = 3,
+    workshop_level: int = 3,
+    training_level: int = 3,
+    control_level: int = 5,
+    layout_name: str | None = None,
+) -> dict[str, Any]:
+    """Build a complete full-base config including CC, Power, Office, Reception, Workshop, Training, and Dorms."""
+    cfg = build_layout_config(base_config, tp_levels, gold_levels, exp_levels, layout_name=layout_name)
+    cfg["ignore_external_facility_buffs"] = False
+
+    if power_levels is None:
+        num_power = max(0, 9 - len(tp_levels) - len(gold_levels) - len(exp_levels))
+        power_levels = [3] * num_power
+    for lv in power_levels:
+        if lv not in (1, 2, 3):
+            raise ValueError(f"Invalid Power Plant level {lv}. Must be 1, 2, or 3.")
+    for lv in dorm_levels:
+        if lv not in (1, 2, 3, 4, 5):
+            raise ValueError(f"Invalid Dormitory level {lv}. Must be 1..5.")
+    for lv, label in (
+        (office_level, "Office"),
+        (reception_level, "Reception Room"),
+        (workshop_level, "Workshop"),
+        (training_level, "Training Room"),
+    ):
+        if lv not in (1, 2, 3):
+            raise ValueError(f"Invalid {label} level {lv}. Must be 1, 2, or 3.")
+    if control_level not in (1, 2, 3, 4, 5):
+        raise ValueError(f"Invalid Control Center level {control_level}. Must be 1..5.")
+
+    facs = dict(cfg["facilities"])
+    facs["control_center"] = {
+        "id": "control",
+        "name": "Control Center",
+        "room_type": "CONTROL",
+        "level": control_level,
+        "max_operators": control_level,
+    }
+    facs["power_plants"] = [
+        {
+            "id": f"power_{idx}",
+            "name": f"Power Plant {idx}",
+            "room_type": "POWER",
+            "level": int(lv),
+            "max_operators": 1,
+        }
+        for idx, lv in enumerate(power_levels, start=1)
+    ]
+    facs["office"] = {
+        "id": "office",
+        "name": "HR Office",
+        "room_type": "HIRE",
+        "level": office_level,
+        "max_operators": 1,
+        "extra_recruit_slots": HIRE_EXTRA_SLOTS_BY_LEVEL[office_level],
+    }
+    facs["reception"] = {
+        "id": "reception",
+        "name": "Reception Room",
+        "room_type": "MEETING",
+        "level": reception_level,
+        "max_operators": 2,
+    }
+    facs["workshop"] = {
+        "id": "workshop",
+        "name": "Workshop",
+        "room_type": "WORKSHOP",
+        "level": workshop_level,
+        "max_operators": 1,
+    }
+    facs["training"] = {
+        "id": "training",
+        "name": "Training Room",
+        "room_type": "TRAINING",
+        "level": training_level,
+        "max_operators": 2,
+    }
+    facs["dormitories"] = [
+        {
+            "id": f"dorm_{idx}",
+            "name": f"Dormitory {idx}",
+            "room_type": "DORMITORY",
+            "level": int(lv),
+            "max_operators": 5,
+            "recovery_per_hour": DORM_RECOVERY_BY_LEVEL[int(lv)],
+        }
+        for idx, lv in enumerate(dorm_levels, start=1)
+    ]
+    cfg["facilities"] = facs
+    cfg["power"] = validate_base_power(cfg)
+    return cfg

@@ -9,10 +9,19 @@ from pathlib import Path
 from typing import Any
 
 from convert_krooster import convert_krooster_to_csv
-from src.evaluator import ShiftEvaluation, TwoShiftEvaluation
+from src.cyclic_optimizer import optimize_cyclic_three_shifts
+from src.evaluator import (
+    FullCyclicEvaluation,
+    FullShiftEvaluation,
+    FullTwoShiftEvaluation,
+    ShiftEvaluation,
+    TwoShiftEvaluation,
+)
+from src.full_base_optimizer import optimize_two_shifts_stage2
 from src.layout import (
     LAYOUT_PRESETS,
     apply_layout_preset,
+    build_full_base_config,
     build_layout_config,
     extract_layout_levels,
     format_layout_summary,
@@ -20,16 +29,79 @@ from src.layout import (
 )
 from src.optimizer import optimize_two_shifts
 from src.roster import OwnedOperator, generate_roster_template, load_roster
+from src.skills import DORM_RECOVERY_BY_LEVEL
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = PROJECT_ROOT / "config" / "base_config.json"
 DEFAULT_DB = PROJECT_ROOT / "data" / "operators_base_skills.json"
 
 
-def _format_op_list(ops: tuple[OwnedOperator, ...], drains: tuple[float, ...]) -> str:
+def _parse_dorm_levels(spec: str) -> list[int]:
+    """Parse comma-separated Dormitory levels (1..5, or 'none' -> [])."""
+    text = spec.strip().lower()
+    if text in ("", "none", "0"):
+        return []
+    levels: list[int] = []
+    for part in text.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        lv = int(token)
+        if lv not in (1, 2, 3, 4, 5):
+            raise ValueError(f"Invalid Dormitory level '{token}'. Each level must be 1..5.")
+        levels.append(lv)
+    return levels
+
+
+def _ordered_full_facilities(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return all modeled facilities in in-game RIIC overview order."""
+    facs = config["facilities"]
+    ordered: list[dict[str, Any]] = []
+    if facs.get("control_center"):
+        ordered.append(facs["control_center"])
+    if facs.get("reception"):
+        ordered.append(facs["reception"])
+    ordered.extend(facs.get("factories", []))
+    ordered.extend(facs.get("trading_posts", []))
+    ordered.extend(facs.get("power_plants", []))
+    if facs.get("office"):
+        ordered.append(facs["office"])
+    ordered.extend(facs.get("dormitories", []))
+    return ordered
+
+
+def _format_op_list(
+    ops: tuple[OwnedOperator, ...],
+    drains: tuple[float, ...],
+    include_drain: bool = True,
+) -> str:
     if not ops:
         return "(empty)"
+    if not include_drain:
+        return ", ".join(f"{op.name} [E{op.elite}]" for op in ops)
     return ", ".join(f"{op.name} [E{op.elite}] ({d:.2f}/hr)" for op, d in zip(ops, drains))
+
+
+def _format_room_output(r: Any, drone_rate_per_hour: float = 0.0, num_power_plants: int = 1) -> tuple[str, str]:
+    """Return (efficiency_str, output_str) for any RoomEvaluation."""
+    if r.room_type == "TRADING":
+        return f"{r.efficiency_pct:+6.1f}%", f"{r.lmd_per_hour:,.1f} LMD/hr ({r.gold_consumed_per_hour:.2f} Gold/hr)"
+    if r.room_type == "MANUFACTURE":
+        if r.product == "F_GOLD":
+            return f"{r.efficiency_pct:+6.1f}%", f"{r.gold_produced_per_hour:.2f} Gold/hr ({r.gold_lmd_equiv_per_hour:,.1f} LMD-eq/hr)"
+        return f"{r.efficiency_pct:+6.1f}%", f"{r.exp_per_hour:,.1f} EXP/hr"
+    if r.room_type == "POWER":
+        room_drone = 10.0 * (1.0 + r.efficiency_pct / 100.0)
+        return f"{r.efficiency_pct:+6.1f}%", f"{room_drone:.1f} drones/hr"
+    if r.room_type == "DORMITORY":
+        return "   —   ", "Resting / Token Holder"
+    if r.room_type == "CONTROL":
+        return f"{r.efficiency_pct:+6.1f}%" if r.efficiency_pct else "   —   ", "Global & Synergy Buffs"
+    if r.room_type == "HIRE":
+        return f"{r.efficiency_pct:+6.1f}%" if r.efficiency_pct else "   —   ", "Recruitment / Base Tokens"
+    if r.room_type == "MEETING":
+        return f"{r.efficiency_pct:+6.1f}%" if r.efficiency_pct else "   —   ", "Clue Speed / Base Tokens"
+    return "   —   ", f"{drone_rate_per_hour:.1f} drones/hr" if num_power_plants and r.room_type == "POWER" else "—"
 
 
 def _print_shift_table(title: str, shift: ShiftEvaluation, config: dict[str, Any]) -> None:
@@ -38,18 +110,69 @@ def _print_shift_table(title: str, shift: ShiftEvaluation, config: dict[str, Any
     for fac in all_facs:
         fid = fac["id"]
         r = shift.rooms[fid]
-        if r.room_type == "TRADING":
-            out_str = f"{r.lmd_per_hour:,.1f} LMD/hr ({r.gold_consumed_per_hour:.2f} Gold/hr)"
-        elif r.product == "F_GOLD":
-            out_str = f"{r.gold_produced_per_hour:.2f} Gold/hr ({r.gold_lmd_equiv_per_hour:,.1f} LMD-eq/hr)"
-        else:
-            out_str = f"{r.exp_per_hour:,.1f} EXP/hr"
-
+        eff_str, out_str = _format_room_output(r)
         print(
             f"  {fac['name']:<30} | Lv{r.level} ({len(r.operators)}/{fac['max_operators']}) "
-            f"| Eff: {r.efficiency_pct:+6.1f}% | {out_str:<36} "
+            f"| Eff: {eff_str} | {out_str:<36} "
             f"| Ops: {_format_op_list(r.operators, r.drains_per_hour)}"
         )
+
+
+def _print_full_shift_table(title: str, shift: FullShiftEvaluation, config: dict[str, Any]) -> None:
+    tok = shift.tokens
+    print(f"\n=== {title} ===")
+    print(
+        f"  Tokens: PI={tok.perception_info} | WP={tok.worldly_plight} | SR={tok.soundless_resonance} "
+        f"| MM={tok.monster_meal} | Felvine={tok.felvine} | Dorms={tok.dorm_operators_count} "
+        f"| Drones={shift.drone_rate_per_hour:.1f}/hr"
+    )
+    all_facs = _ordered_full_facilities(config)
+    num_pp = len(config["facilities"].get("power_plants", []))
+    for fac in all_facs:
+        fid = fac["id"]
+        if fid not in shift.rooms:
+            continue
+        r = shift.rooms[fid]
+        eff_str, out_str = _format_room_output(r, shift.drone_rate_per_hour, num_pp)
+        is_dorm = r.room_type == "DORMITORY"
+        print(
+            f"  {fac['name']:<30} | Lv{r.level} ({len(r.operators)}/{fac['max_operators']}) "
+            f"| Eff: {eff_str} | {out_str:<36} "
+            f"| Ops: {_format_op_list(r.operators, r.drains_per_hour, include_drain=not is_dorm)}"
+        )
+
+
+def _serialize_room_map(
+    rooms: dict[str, Any],
+    facs_list: list[dict[str, Any]],
+) -> dict[str, Any]:
+    rooms_out: dict[str, Any] = {}
+    for fac in facs_list:
+        fid = fac["id"]
+        if fid not in rooms:
+            continue
+        r = rooms[fid]
+        rooms_out[fid] = {
+            "name": fac["name"],
+            "room_type": r.room_type,
+            "level": r.level,
+            "product": r.product,
+            "efficiency_pct": r.efficiency_pct,
+            "lmd_per_hour": round(r.lmd_per_hour, 2),
+            "gold_consumed_per_hour": round(r.gold_consumed_per_hour, 4),
+            "gold_produced_per_hour": round(r.gold_produced_per_hour, 4),
+            "exp_per_hour": round(r.exp_per_hour, 2),
+            "operators": [
+                {
+                    "name": op.name,
+                    "char_id": op.char_id,
+                    "elite": op.elite,
+                    "drain_per_hour": d,
+                }
+                for op, d in zip(r.operators, r.drains_per_hour)
+            ],
+        }
+    return rooms_out
 
 
 def _eval_to_dict(
@@ -60,40 +183,18 @@ def _eval_to_dict(
     all_facs = list(config["facilities"]["trading_posts"]) + list(config["facilities"]["factories"])
 
     def serialize_shift(sh: ShiftEvaluation) -> dict[str, Any]:
-        rooms_out = {}
-        for fac in all_facs:
-            fid = fac["id"]
-            r = sh.rooms[fid]
-            rooms_out[fid] = {
-                "name": fac["name"],
-                "room_type": r.room_type,
-                "level": r.level,
-                "product": r.product,
-                "efficiency_pct": r.efficiency_pct,
-                "lmd_per_hour": round(r.lmd_per_hour, 2),
-                "gold_consumed_per_hour": round(r.gold_consumed_per_hour, 4),
-                "gold_produced_per_hour": round(r.gold_produced_per_hour, 4),
-                "exp_per_hour": round(r.exp_per_hour, 2),
-                "operators": [
-                    {
-                        "name": op.name,
-                        "char_id": op.char_id,
-                        "elite": op.elite,
-                        "drain_per_hour": d,
-                    }
-                    for op, d in zip(r.operators, r.drains_per_hour)
-                ],
-            }
         return {
             "max_drain_per_hour": sh.max_drain_per_hour,
             "trading_lmd_per_hour": round(sh.trading_lmd_per_hour, 2),
             "gold_consumed_per_hour": round(sh.gold_consumed_per_hour, 4),
             "gold_produced_per_hour": round(sh.gold_produced_per_hour, 4),
             "exp_per_hour": round(sh.exp_per_hour, 2),
-            "rooms": rooms_out,
+            "rooms": _serialize_room_map(sh.rooms, all_facs),
         }
 
     return {
+        "scope": "tp_factory",
+        "schedule": "2shift",
         "layout": format_layout_summary(config),
         "focus": focus,
         "timing": {
@@ -120,9 +221,123 @@ def _eval_to_dict(
     }
 
 
+def _serialize_full_shift(sh: FullShiftEvaluation, all_facs: list[dict[str, Any]]) -> dict[str, Any]:
+    tok = sh.tokens
+    return {
+        "max_production_drain_per_hour": sh.max_production_drain_per_hour,
+        "max_cc_drain_per_hour": sh.max_cc_drain_per_hour,
+        "trading_lmd_per_hour": round(sh.trading_lmd_per_hour, 2),
+        "gold_consumed_per_hour": round(sh.gold_consumed_per_hour, 4),
+        "gold_produced_per_hour": round(sh.gold_produced_per_hour, 4),
+        "exp_per_hour": round(sh.exp_per_hour, 2),
+        "drone_rate_per_hour": round(sh.drone_rate_per_hour, 2),
+        "tokens": {
+            "perception_info": tok.perception_info,
+            "worldly_plight": tok.worldly_plight,
+            "soundless_resonance": tok.soundless_resonance,
+            "monster_meal": tok.monster_meal,
+            "felvine": tok.felvine,
+            "ursus_beverage": tok.ursus_beverage,
+            "dorm_operators_count": tok.dorm_operators_count,
+        },
+        "rooms": _serialize_room_map(sh.rooms, all_facs),
+    }
+
+
+def _full_eval_to_dict(
+    ev: FullTwoShiftEvaluation,
+    config: dict[str, Any],
+    focus: str = "parity",
+) -> dict[str, Any]:
+    all_facs = _ordered_full_facilities(config)
+    return {
+        "scope": "full_base",
+        "schedule": "2shift",
+        "layout": format_layout_summary(config),
+        "power": config.get("power"),
+        "focus": focus,
+        "timing": {
+            "shift_a_hours": round(ev.shift_a_hours, 3),
+            "shift_b_hours": round(ev.shift_b_hours, 3),
+            "cycle_hours": round(ev.cycle_hours, 3),
+            "shift_a_uptime_pct": round(100.0 * ev.shift_a_hours / ev.cycle_hours, 2),
+            "bottleneck_operators_shift_a": list(ev.bottleneck_operators_a),
+            "steady_state_feasible": ev.steady_state_feasible,
+            "max_shift_b_morale_used": round(ev.max_shift_b_morale_used, 2),
+            "shift_a_draining_ops": ev.shift_a_draining_ops,
+            "shift_b_draining_ops": ev.shift_b_draining_ops,
+            "dorm_capacity": ev.dorm_capacity,
+            "dorm_capacity_feasible": ev.dorm_capacity_feasible,
+            "fully_sustainable": ev.fully_sustainable,
+        },
+        "cycle_averages": {
+            "trading_lmd_per_hour": round(ev.avg_trading_lmd_per_hour, 2),
+            "trading_lmd_per_day": round(ev.avg_trading_lmd_per_hour * 24.0, 1),
+            "gold_produced_per_hour": round(ev.avg_gold_produced_per_hour, 4),
+            "gold_consumed_per_hour": round(ev.avg_gold_consumed_per_hour, 4),
+            "net_gold_per_day": round(ev.avg_net_gold_per_hour * 24.0, 2),
+            "exp_per_hour": round(ev.avg_exp_per_hour, 2),
+            "exp_per_day": round(ev.avg_exp_per_hour * 24.0, 1),
+            "drone_rate_per_hour": round(ev.avg_drone_rate_per_hour, 2),
+            "objective_per_hour": round(ev.objective_per_hour, 2),
+        },
+        "shift_a": _serialize_full_shift(ev.shift_a, all_facs),
+        "shift_b": _serialize_full_shift(ev.shift_b, all_facs),
+    }
+
+
+def _cyclic_eval_to_dict(
+    ev: FullCyclicEvaluation,
+    config: dict[str, Any],
+    focus: str = "parity",
+) -> dict[str, Any]:
+    all_facs = _ordered_full_facilities(config)
+    return {
+        "scope": "full_base",
+        "schedule": f"{ev.num_shifts}x{int(ev.shift_hours)}h",
+        "layout": format_layout_summary(config),
+        "power": config.get("power"),
+        "focus": focus,
+        "timing": {
+            "num_shifts": ev.num_shifts,
+            "shift_hours": round(ev.shift_hours, 3),
+            "cycle_hours": round(ev.cycle_hours, 3),
+            "steady_state_feasible": ev.steady_state_feasible,
+            "min_morale_seen": round(ev.min_morale_seen, 3),
+            "max_dorm_used": ev.max_dorm_used,
+            "dorm_capacity": ev.dorm_capacity,
+            "morale_violations": list(ev.morale_violations),
+        },
+        "cycle_averages": {
+            "trading_lmd_per_hour": round(ev.avg_trading_lmd_per_hour, 2),
+            "trading_lmd_per_day": round(ev.avg_trading_lmd_per_hour * 24.0, 1),
+            "gold_produced_per_hour": round(ev.avg_gold_produced_per_hour, 4),
+            "gold_consumed_per_hour": round(ev.avg_gold_consumed_per_hour, 4),
+            "net_gold_per_day": round(ev.avg_net_gold_per_hour * 24.0, 2),
+            "exp_per_hour": round(ev.avg_exp_per_hour, 2),
+            "exp_per_day": round(ev.avg_exp_per_hour * 24.0, 1),
+            "drone_rate_per_hour": round(ev.avg_drone_rate_per_hour, 2),
+            "objective_per_hour": round(ev.objective_per_hour, 2),
+        },
+        "shifts": [_serialize_full_shift(sh, all_facs) for sh in ev.shifts],
+    }
+
+
+def _serialize_any_eval(
+    ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation,
+    config: dict[str, Any],
+    focus: str = "parity",
+) -> dict[str, Any]:
+    if isinstance(ev, FullCyclicEvaluation):
+        return _cyclic_eval_to_dict(ev, config, focus=focus)
+    if isinstance(ev, FullTwoShiftEvaluation):
+        return _full_eval_to_dict(ev, config, focus=focus)
+    return _eval_to_dict(ev, config, focus=focus)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Simplex Island — Exact 2-shift base optimizer."
+        description="Simplex Island — Exact full-base and cyclic 3-shift RIIC optimizer."
     )
     parser.add_argument("--roster", type=Path, help="Path to owned operators roster (.csv or .json).")
     parser.add_argument(
@@ -133,36 +348,42 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to base_config.json.")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="Path to operators_base_skills.json.")
     parser.add_argument(
+        "--scope",
+        choices=("full_base", "tp_factory"),
+        default="full_base",
+        help="Optimization scope: 'full_base' (default: CC, Power, Office, Reception, Dorms, TP, Fac) or 'tp_factory'.",
+    )
+    parser.add_argument(
+        "--schedule",
+        choices=("2shift", "3x12h", "3x8h"),
+        default=None,
+        help="Shift schedule: '3x12h' (cyclic 36h, default for full_base), '3x8h' (cyclic 24h), or '2shift' (default for tp_factory).",
+    )
+    parser.add_argument(
         "--preset",
         choices=tuple(LAYOUT_PRESETS.keys()),
-        help="Base layout preset (default: 252_max_right). Use --tp-levels, --gold-levels, and --exp-levels to configure a custom base.",
+        help="Base layout preset (default: 252_max_right). Use --tp-levels, --gold-levels, and --exp-levels for a custom base.",
     )
-    parser.add_argument(
-        "--tp-levels",
-        type=str,
-        help="Comma-separated Trading Post levels (e.g. '3,3' or '3,2' or 'none').",
-    )
-    parser.add_argument(
-        "--gold-levels",
-        type=str,
-        help="Comma-separated Pure Gold Factory levels (e.g. '3,3' or 'none').",
-    )
-    parser.add_argument(
-        "--exp-levels",
-        type=str,
-        help="Comma-separated EXP Factory levels (e.g. '3,2,2' or 'none').",
-    )
+    parser.add_argument("--tp-levels", type=str, help="Comma-separated Trading Post levels (e.g. '3,3' or 'none').")
+    parser.add_argument("--gold-levels", type=str, help="Comma-separated Pure Gold Factory levels (e.g. '3,3' or 'none').")
+    parser.add_argument("--exp-levels", type=str, help="Comma-separated EXP Factory levels (e.g. '3,2,2' or 'none').")
+    parser.add_argument("--power-levels", type=str, help="Comma-separated Power Plant levels (e.g. '3,3' or '3,3,3').")
+    parser.add_argument("--dorm-levels", type=str, help="Comma-separated Dormitory levels 1..5 (e.g. '1,1,1,1' or '5,5,5,5').")
+    parser.add_argument("--office-level", type=int, choices=(1, 2, 3), default=3, help="HR Office level (1-3).")
+    parser.add_argument("--reception-level", type=int, choices=(1, 2, 3), default=3, help="Reception Room level (1-3).")
+    parser.add_argument("--workshop-level", type=int, choices=(1, 2, 3), default=3, help="Workshop level (1-3).")
+    parser.add_argument("--training-level", type=int, choices=(1, 2, 3), default=3, help="Training Room level (1-3).")
     parser.add_argument(
         "--mode",
         choices=("cycle_avg", "greedy_shift_a"),
         default="cycle_avg",
-        help="Optimization mode: 'cycle_avg' (maximize 24h average) or 'greedy_shift_a' (best Shift A first).",
+        help="2-shift optimization mode: 'cycle_avg' or 'greedy_shift_a'.",
     )
     parser.add_argument(
         "--gold-mode",
         choices=("uncapped", "balanced"),
         default="uncapped",
-        help="'uncapped' assumes gold reserves/drones cover deficits; 'balanced' penalizes TP LMD if gold runs dry.",
+        help="'uncapped' assumes reserves/drones cover deficits; 'balanced' penalizes TP LMD if gold runs dry.",
     )
     parser.add_argument(
         "--focus",
@@ -172,26 +393,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--dorm-recovery", type=float, help="Override dorm recovery rate (morale/hr).")
     parser.add_argument("--output", type=Path, help="Optional JSON path to save full optimization output.")
-    parser.add_argument(
-        "--generate-template",
-        type=Path,
-        help="Generate a roster CSV template at the given path and exit.",
-    )
-    parser.add_argument(
-        "--default-owned",
-        action="store_true",
-        help="When generating a template, mark all operators as owned=true at max elite.",
-    )
-    parser.add_argument(
-        "--only-tf",
-        action="store_true",
-        help="When generating a template, include only operators with Trading or Factory skills.",
-    )
-    parser.add_argument(
-        "--show-skills",
-        action="store_true",
-        help="Print resolved active Trading/Factory skills for each operator in --roster.",
-    )
+    parser.add_argument("--generate-template", type=Path, help="Generate a roster CSV template at the given path and exit.")
+    parser.add_argument("--default-owned", action="store_true", help="When generating a template, mark all operators owned at max elite.")
+    parser.add_argument("--only-tf", action="store_true", help="When generating a template, include only Trading/Factory operators.")
+    parser.add_argument("--show-skills", action="store_true", help="Print resolved active Trading/Factory skills for each operator in --roster.")
 
     args = parser.parse_args(argv)
 
@@ -204,6 +409,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"Generated roster template with {count} operators at: {args.generate_template}")
         return 0
+
+    if args.schedule is None:
+        args.schedule = "3x12h" if args.scope == "full_base" else "2shift"
+
+    if args.scope == "tp_factory" and args.schedule != "2shift":
+        parser.error("Cyclic schedules ('3x12h', '3x8h') require --scope full_base.")
 
     if args.krooster_url:
         target_csv = args.roster or (PROJECT_ROOT / "config" / "my_roster.csv")
@@ -220,15 +431,44 @@ def main(argv: list[str] | None = None) -> int:
     if args.preset:
         config = apply_layout_preset(config, args.preset)
 
-    if args.tp_levels is not None or args.gold_levels is not None or args.exp_levels is not None:
-        cur_tp, cur_gold, cur_exp = extract_layout_levels(config)
-        tp_lvs = parse_level_list(args.tp_levels) if args.tp_levels is not None else cur_tp
-        gold_lvs = parse_level_list(args.gold_levels) if args.gold_levels is not None else cur_gold
-        exp_lvs = parse_level_list(args.exp_levels) if args.exp_levels is not None else cur_exp
+    cur_tp, cur_gold, cur_exp = extract_layout_levels(config)
+    tp_lvs = parse_level_list(args.tp_levels) if args.tp_levels is not None else cur_tp
+    gold_lvs = parse_level_list(args.gold_levels) if args.gold_levels is not None else cur_gold
+    exp_lvs = parse_level_list(args.exp_levels) if args.exp_levels is not None else cur_exp
+
+    if args.scope == "full_base":
+        power_lvs = parse_level_list(args.power_levels) if args.power_levels is not None else None
+        dorm_lvs = _parse_dorm_levels(args.dorm_levels) if args.dorm_levels is not None else [1, 1, 1, 1]
+        config = build_full_base_config(
+            config,
+            tp_lvs,
+            gold_lvs,
+            exp_lvs,
+            power_levels=power_lvs,
+            dorm_levels=dorm_lvs,
+            office_level=args.office_level,
+            reception_level=args.reception_level,
+            workshop_level=args.workshop_level,
+            training_level=args.training_level,
+        )
+        pwr = config["power"]
+        if not pwr["is_valid"]:
+            print(
+                f"WARNING: Base power budget exceeded ({pwr['power_used']}/{pwr['power_supply']}, "
+                f"surplus {pwr['power_surplus']})."
+            )
+    elif args.tp_levels is not None or args.gold_levels is not None or args.exp_levels is not None:
         config = build_layout_config(config, tp_lvs, gold_lvs, exp_lvs)
 
     if args.dorm_recovery is not None:
         config["morale"]["dorm_recovery_per_hour"] = float(args.dorm_recovery)
+    elif args.scope == "full_base" and args.dorm_levels is not None:
+        dorm_lvs_active = [int(d["level"]) for d in config["facilities"].get("dormitories", [])]
+        if dorm_lvs_active:
+            config["morale"]["dorm_recovery_per_hour"] = round(
+                sum(DORM_RECOVERY_BY_LEVEL[lv] for lv in dorm_lvs_active) / len(dorm_lvs_active),
+                2,
+            )
 
     owned_ops = load_roster(args.roster, args.db)
     print(f"Loaded {len(owned_ops)} owned operators from {args.roster}")
@@ -242,41 +482,103 @@ def main(argv: list[str] | None = None) -> int:
             sk_str = " ; ".join(f"[{s.room_type}] {s.buff_name}: {s.description}" for s in tf)
             print(f"  {op.name} (E{op.elite} Lv{op.level}): {sk_str}")
 
-    ev = optimize_two_shifts(
-        owned_ops, config, mode=args.mode, gold_mode=args.gold_mode, focus=args.focus
-    )
-
-    print(
-        f"\n=== {format_layout_summary(config)} Two-Shift Summary (mode={args.mode}, gold_mode={args.gold_mode}, focus={args.focus}) ==="
-    )
-    print(
-        f"  Shift A duration : {ev.shift_a_hours:.2f} hr "
-        f"({100.0 * ev.shift_a_hours / ev.cycle_hours:.1f}% of cycle) "
-        f"| Bottleneck: {', '.join(ev.bottleneck_operators_a) or 'None'}"
-    )
-    print(
-        f"  Shift B duration : {ev.shift_b_hours:.2f} hr "
-        f"(dorm recovery @ {config['morale']['dorm_recovery_per_hour']}/hr) "
-        f"| Max Shift B morale drained: {ev.max_shift_b_morale_used:.2f}/24.0 "
-        f"| Steady-state OK: {ev.steady_state_feasible}"
-    )
-    print(f"  Full Cycle Time  : {ev.cycle_hours:.2f} hr")
-    print(
-        f"\n  Cycle-Weighted Daily Production (24h average):"
-        f"\n    Trading Post LMD : {ev.avg_trading_lmd_per_hour * 24.0:,.0f} LMD/day ({ev.avg_trading_lmd_per_hour:,.1f}/hr)"
-        f"\n    Pure Gold Made   : {ev.avg_gold_produced_per_hour * 24.0:.2f} bars/day ({ev.avg_gold_produced_per_hour:.2f}/hr, {ev.avg_gold_lmd_equiv_per_hour * 24.0:,.0f} LMD-eq/day)"
-        f"\n    Pure Gold Used   : {ev.avg_gold_consumed_per_hour * 24.0:.2f} bars/day (Net: {ev.avg_net_gold_per_hour * 24.0:+.2f} bars/day)"
-        f"\n    Battle Records   : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)"
-        f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
-    )
-
-    _print_shift_table(f"Shift A (Run for {ev.shift_a_hours:.2f} hr)", ev.shift_a, config)
-    _print_shift_table(f"Shift B (Run for {ev.shift_b_hours:.2f} hr)", ev.shift_b, config)
+    if args.scope == "tp_factory":
+        ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation = optimize_two_shifts(
+            owned_ops, config, mode=args.mode, gold_mode=args.gold_mode, focus=args.focus
+        )
+        print(
+            f"\n=== {format_layout_summary(config)} Two-Shift Summary (scope=tp_factory, mode={args.mode}, gold_mode={args.gold_mode}, focus={args.focus}) ==="
+        )
+        print(
+            f"  Shift A duration : {ev.shift_a_hours:.2f} hr ({100.0 * ev.shift_a_hours / ev.cycle_hours:.1f}% of cycle) "
+            f"| Bottleneck: {', '.join(ev.bottleneck_operators_a) or 'None'}"
+        )
+        print(
+            f"  Shift B duration : {ev.shift_b_hours:.2f} hr (dorm recovery @ {config['morale']['dorm_recovery_per_hour']}/hr) "
+            f"| Max Shift B morale drained: {ev.max_shift_b_morale_used:.2f}/24.0 | Steady-state OK: {ev.steady_state_feasible}"
+        )
+        print(f"  Full Cycle Time  : {ev.cycle_hours:.2f} hr")
+        print(
+            f"\n  Cycle-Weighted Daily Production (24h average):"
+            f"\n    Trading Post LMD : {ev.avg_trading_lmd_per_hour * 24.0:,.0f} LMD/day ({ev.avg_trading_lmd_per_hour:,.1f}/hr)"
+            f"\n    Pure Gold Made   : {ev.avg_gold_produced_per_hour * 24.0:.2f} bars/day ({ev.avg_gold_produced_per_hour:.2f}/hr, {ev.avg_gold_lmd_equiv_per_hour * 24.0:,.0f} LMD-eq/day)"
+            f"\n    Pure Gold Used   : {ev.avg_gold_consumed_per_hour * 24.0:.2f} bars/day (Net: {ev.avg_net_gold_per_hour * 24.0:+.2f} bars/day)"
+            f"\n    Battle Records   : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)"
+            f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
+        )
+        _print_shift_table(f"Shift A (Run for {ev.shift_a_hours:.2f} hr)", ev.shift_a, config)
+        _print_shift_table(f"Shift B (Run for {ev.shift_b_hours:.2f} hr)", ev.shift_b, config)
+    elif args.schedule == "2shift":
+        ev = optimize_two_shifts_stage2(
+            owned_ops, config, mode=args.mode, gold_mode=args.gold_mode, focus=args.focus
+        )
+        pwr = config["power"]
+        print(
+            f"\n=== {format_layout_summary(config)} Full-Base Two-Shift Summary "
+            f"(Power {pwr['power_used']}/{pwr['power_supply']}, mode={args.mode}, gold_mode={args.gold_mode}, focus={args.focus}) ==="
+        )
+        print(
+            f"  Shift A duration : {ev.shift_a_hours:.2f} hr ({100.0 * ev.shift_a_hours / ev.cycle_hours:.1f}% of cycle) "
+            f"| Bottleneck: {', '.join(ev.bottleneck_operators_a) or 'None'}"
+        )
+        dorm_status = (
+            "OK"
+            if ev.dorm_capacity_feasible
+            else "OVERFLOW — use --schedule 3x12h or 3x8h for 20-slot sustainability"
+        )
+        print(
+            f"  Shift B duration : {ev.shift_b_hours:.2f} hr (dorm recovery @ {config['morale']['dorm_recovery_per_hour']}/hr) "
+            f"| Max Shift B morale drained: {ev.max_shift_b_morale_used:.2f}/24.0 | Morale Timing OK: {ev.steady_state_feasible}"
+        )
+        print(f"  Dorm Beds Needed : {ev.peak_draining_ops}/{ev.dorm_capacity} ({dorm_status})")
+        print(f"  Full Cycle Time  : {ev.cycle_hours:.2f} hr")
+        print(
+            f"\n  Cycle-Weighted Daily Production (24h average):"
+            f"\n    Trading Post LMD : {ev.avg_trading_lmd_per_hour * 24.0:,.0f} LMD/day ({ev.avg_trading_lmd_per_hour:,.1f}/hr)"
+            f"\n    Pure Gold Made   : {ev.avg_gold_produced_per_hour * 24.0:.2f} bars/day ({ev.avg_gold_produced_per_hour:.2f}/hr, {ev.avg_gold_lmd_equiv_per_hour * 24.0:,.0f} LMD-eq/day)"
+            f"\n    Pure Gold Used   : {ev.avg_gold_consumed_per_hour * 24.0:.2f} bars/day (Net: {ev.avg_net_gold_per_hour * 24.0:+.2f} bars/day)"
+            f"\n    Battle Records   : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)"
+            f"\n    Drones Generated : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)"
+            f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
+        )
+        _print_full_shift_table(f"Shift A (Run for {ev.shift_a_hours:.2f} hr)", ev.shift_a, config)
+        _print_full_shift_table(f"Shift B (Run for {ev.shift_b_hours:.2f} hr)", ev.shift_b, config)
+    else:
+        shift_hours = 12.0 if args.schedule == "3x12h" else 8.0
+        ev = optimize_cyclic_three_shifts(
+            owned_ops, config, shift_hours=shift_hours, gold_mode=args.gold_mode, focus=args.focus
+        )
+        pwr = config["power"]
+        print(
+            f"\n=== {format_layout_summary(config)} Cyclic 3×{int(shift_hours)}h Summary "
+            f"(Power {pwr['power_used']}/{pwr['power_supply']}, gold_mode={args.gold_mode}, focus={args.focus}) ==="
+        )
+        print(
+            f"  Cycle Structure  : {ev.num_shifts}×{ev.shift_hours:.0f}h ({ev.cycle_hours:.0f}h cycle) "
+            f"| 10-Cycle Steady-State OK: {ev.steady_state_feasible} "
+            f"| Min Morale: {ev.min_morale_seen:.2f}/24.0 "
+            f"| Dorms: {ev.max_dorm_used}/{ev.dorm_capacity}"
+        )
+        if ev.morale_violations:
+            print(f"  Violations       : {', '.join(ev.morale_violations)}")
+        print(
+            f"\n  Cycle-Weighted Daily Production (24h average):"
+            f"\n    Trading Post LMD : {ev.avg_trading_lmd_per_hour * 24.0:,.0f} LMD/day ({ev.avg_trading_lmd_per_hour:,.1f}/hr)"
+            f"\n    Pure Gold Made   : {ev.avg_gold_produced_per_hour * 24.0:.2f} bars/day ({ev.avg_gold_produced_per_hour:.2f}/hr, {ev.avg_gold_lmd_equiv_per_hour * 24.0:,.0f} LMD-eq/day)"
+            f"\n    Pure Gold Used   : {ev.avg_gold_consumed_per_hour * 24.0:.2f} bars/day (Net: {ev.avg_net_gold_per_hour * 24.0:+.2f} bars/day)"
+            f"\n    Battle Records   : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)"
+            f"\n    Drones Generated : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)"
+            f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
+        )
+        for idx, sh in enumerate(ev.shifts, start=1):
+            _print_full_shift_table(
+                f"Shift {idx} ({ev.shift_hours:.0f} hr | {sh.instant_value_per_hour:,.1f} value/hr)", sh, config
+            )
 
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("w", encoding="utf-8") as f:
-            json.dump(_eval_to_dict(ev, config, focus=args.focus), f, indent=2)
+            json.dump(_serialize_any_eval(ev, config, focus=args.focus), f, indent=2)
         print(f"\nSaved full JSON schedule to: {args.output}")
 
     return 0

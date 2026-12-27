@@ -42,6 +42,7 @@ class OwnedOperator:
     level: int
     max_morale: float
     active_skills: tuple[ActiveSkill, ...]
+    sub_profession: str = ""
 
     @property
     def trading_skills(self) -> tuple[ActiveSkill, ...]:
@@ -194,6 +195,7 @@ def load_roster(
                 level=level,
                 max_morale=float(op_data.get("max_morale", 24.0)),
                 active_skills=active_skills,
+                sub_profession=op_data.get("sub_profession", ""),
             )
         )
 
