@@ -190,6 +190,40 @@
                             ]
     },
     {
+        "char_id":  "char_4229_aphris",
+        "name":  "Aphrissa",
+        "rarity":  6,
+        "profession":  "CASTER",
+        "sub_profession":  "blastcaster",
+        "nation_id":  "columbia",
+        "group_id":  "",
+        "team_id":  "",
+        "has_trading_skill":  false,
+        "has_factory_skill":  true,
+        "has_gold_skill":  false,
+        "has_exp_skill":  false,
+        "relevant_skills":  [
+                                {
+                                    "slot_index":  0,
+                                    "tier_index":  0,
+                                    "is_final_tier_in_slot":  true,
+                                    "replaces_buff_id":  "",
+                                    "buff_id":  "manu_formula_spd[214]",
+                                    "buff_name":  "Orirock Analysis",
+                                    "room_type":  "MANUFACTURE",
+                                    "buff_category":  "OUTPUT",
+                                    "unlock_phase":  "E0",
+                                    "unlock_level":  1,
+                                    "base_efficiency":  35,
+                                    "targets":  [
+                                                    "F_DIAMOND"
+                                                ],
+                                    "description":  "When this Operator is assigned to a Factory, Originium formula related productivity +35%",
+                                    "raw_description":  "When this Operator is assigned to a Factory, \u003c@cc.kw\u003eOriginium\u003c/\u003e formula related productivity \u003c@cc.vup\u003e+35%\u003c/\u003e"
+                                }
+                            ]
+    },
+    {
         "char_id":  "char_365_aprl",
         "name":  "April",
         "rarity":  5,
@@ -3768,6 +3802,60 @@
                                                 ],
                                     "description":  "When this Operator is assigned to a Factory, productivity +30%",
                                     "raw_description":  "When this Operator is assigned to a Factory, productivity \u003c@cc.vup\u003e+30%\u003c/\u003e"
+                                }
+                            ]
+    },
+    {
+        "char_id":  "char_4230_mcnist",
+        "name":  "Mechanist",
+        "rarity":  6,
+        "profession":  "TANK",
+        "sub_profession":  "shotprotector",
+        "nation_id":  "rhodes",
+        "group_id":  "elite",
+        "team_id":  "",
+        "has_trading_skill":  false,
+        "has_factory_skill":  true,
+        "has_gold_skill":  true,
+        "has_exp_skill":  true,
+        "relevant_skills":  [
+                                {
+                                    "slot_index":  0,
+                                    "tier_index":  0,
+                                    "is_final_tier_in_slot":  true,
+                                    "replaces_buff_id":  "",
+                                    "buff_id":  "manu_formula_spd[011]",
+                                    "buff_name":  "Combat Guidance Video",
+                                    "room_type":  "MANUFACTURE",
+                                    "buff_category":  "OUTPUT",
+                                    "unlock_phase":  "E0",
+                                    "unlock_level":  1,
+                                    "base_efficiency":  30,
+                                    "targets":  [
+                                                    "F_EXP"
+                                                ],
+                                    "description":  "When this Operator is assigned to a Factory, Battle Record formula related productivity +30%",
+                                    "raw_description":  "When this Operator is assigned to a Factory, \u003c@cc.kw\u003eBattle Record\u003c/\u003e formula related productivity \u003c@cc.vup\u003e+30%\u003c/\u003e"
+                                },
+                                {
+                                    "slot_index":  1,
+                                    "tier_index":  0,
+                                    "is_final_tier_in_slot":  true,
+                                    "replaces_buff_id":  "",
+                                    "buff_id":  "manu_prod_cost_min[001]",
+                                    "buff_name":  "\u0027I overslept\u0027",
+                                    "room_type":  "MANUFACTURE",
+                                    "buff_category":  "OUTPUT",
+                                    "unlock_phase":  "E2",
+                                    "unlock_level":  1,
+                                    "base_efficiency":  0,
+                                    "targets":  [
+                                                    "F_GOLD",
+                                                    "F_EXP",
+                                                    "F_DIAMOND"
+                                                ],
+                                    "description":  "When this Operator is assigned to a Factory, if a single work session reaches 12 hours, productivity +10%",
+                                    "raw_description":  "When this Operator is assigned to a Factory, if a single work session reaches \u003c@cc.vup\u003e12\u003c/\u003e hours, productivity \u003c@cc.vup\u003e+10%\u003c/\u003e"
                                 }
                             ]
     },

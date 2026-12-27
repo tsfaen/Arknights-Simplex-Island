@@ -178,6 +178,15 @@ KNIGHT_OPERATOR_NAMES: frozenset[str] = frozenset({
     "Degenbrecher",
 })
 
+DURIN_OPERATOR_NAMES: frozenset[str] = frozenset({
+    "Durin",
+    "Myrtle",
+    "Minimalist",
+    "Chestnut",
+    "Pozëmka",
+    "Tecno",
+})
+
 POWER_PLANT_ELECTRICITY: dict[int, int] = {1: 60, 2: 130, 3: 270}
 STANDARD_ROOM_ELECTRICITY: dict[int, int] = {1: 10, 2: 30, 3: 60}
 WORKSHOP_ELECTRICITY: dict[int, int] = {1: 10, 2: 10, 3: 10}
@@ -227,27 +236,47 @@ class BaseTokens:
     cc_hoederer_tp_limit: int = 0
     cc_other_room_drain_mod: float = 0.0
     cc_dorm_all_rec: float = 0.0
+    cc_dorm_elite_rec: float = 0.0
+    cc_hire_speed_pct: float = 0.0
+    cc_saileach_hire_active: bool = False
+    cc_clue_speed_pct: float = 0.0
+    office_clue_speed_pct: float = 0.0
     wild_mane_fac_eff: float = 0.0
 
     # Facility & cross-base counters
     effective_power_plants: int = 0
+    num_power_plants: int = 0
     power_operation_platforms: int = 0
     perception_info: int = 0
+    soundless_resonance: int = 0
     worldly_plight: int = 0
     intelligence_reserve: int = 0
+    felvine: int = 0
+    ursus_beverage: int = 0
+    monster_meal: int = 0
     passion: int = 0
     blacksteel_in_base: int = 0
+    rhine_in_base: int = 0
+    durin_in_base: int = 0
+    minos_in_base: int = 0
+    wandering_medics_in_base: int = 0
     sui_non_dorm: int = 0
     abyssal_in_base: int = 0
+    abyssal_non_dorm: int = 0
     total_dorm_levels: int = 0
     dorm_operators_count: int = 0
     reception_level: int = 0
     office_extra_slots: int = 0
+    training_level: int = 0
+    total_building_levels: int = 0
     drone_speed_bonus_pct: float = 0.0
 
     # Active flags
     full_base_active: bool = False
     gladiia_cc_active: bool = False
+    fiammetta_in_dorm: bool = False
+    ebenholz_converts_pi: bool = False
+    cc_names: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -354,8 +383,23 @@ def parse_control_skill(sk: ActiveSkill) -> ControlSkillInfo:
         special_tag = "dusk_pi"
     elif bid == "control_mp_cost&faction[990]":
         special_tag = "rainbow_cc_rec"
+    elif bid == "control_mp_cost&faction2[000]":
+        special_tag = "hung_lda_cc_rec"
+    elif bid == "control_mp_cost&faction[000]":
+        special_tag = "chen_lgd_cc_rec"
+    elif bid == "control_mp_cost&faction[020]":
+        special_tag = "rosa_ursus_cc_rec"
+    elif bid == "control_mp_cost&faction[900]":
+        special_tag = "alt_cc_rec"
     elif bid == "control_mp_bd[000]":
         special_tag = "ash_intel"
+    elif bid == "control_mp_bd2[000]":
+        special_tag = "rathalos_felvine"
+    elif bid == "control_mp_cost&bd2[010]":
+        self_drain_mod = 0.5
+        special_tag = "kirin_yato_felvine"
+    elif bid == "control_mp_bd[010]":
+        special_tag = "tachanka_ursus_beverage"
     elif bid == "control_mp_cost&faction[030]":
         special_tag = "gnosis_cc_rec"
     elif bid == "control_mp_psk[000]":
@@ -379,8 +423,25 @@ def parse_control_skill(sk: ActiveSkill) -> ControlSkillInfo:
         special_tag = "uika_dorm_rec"
     elif bid in ("control_dorm_rec[000]", "control_dorm_rec[001]", "control_dorm_rec[002]"):
         dorm_all_rec = 0.05
+    elif bid == "control_dorm_rec_tag[001]":
+        special_tag = "raidian_dorm_elite_rec"
     elif bid == "control_hire_spd&bd[000]":
         special_tag = "umiri_passion"
+    elif bid == "control_hire_spd[000]":
+        special_tag = "saileach_hire_spd"
+    elif bid == "control_hire_spd_all[000]":
+        special_tag = "violet_orchid_hire_spd"
+    elif bid == "control_upMeetingSpeed[000]":
+        special_tag = "lee_clue_speed_25"
+    elif bid == "control_upMeetingSpeed[100]":
+        special_tag = "civilight_clue_speed_15"
+    elif bid == "control_meeting&mp_cost[000]":
+        special_tag = "varkaris_minos_4"
+    elif bid == "control_meeting&mp_cost[100]":
+        special_tag = "varkaris_minos_5"
+    elif bid == "control_meeting_bd[000]":
+        self_drain_mod = 0.5
+        special_tag = "zima_alt_ursus_clue"
     elif bid == "control_meeting_spd&bd[000]":
         special_tag = "nyamu_passion"
     elif bid == "control_mp_bd&trade[000]":
@@ -432,11 +493,6 @@ def parse_power_skill(sk: ActiveSkill) -> PowerSkillInfo:
     self_drain_mod = 0.0
     special_tag = ""
 
-    if drone_pct == 0.0:
-        m = _RE_PCT.search(desc)
-        if m and "drone" in desc.lower():
-            drone_pct = float(m.group(1))
-
     if bid == "power_count[000]":
         special_tag = "greyy_power_count"
     elif bid == "power_rec_drone[000]":
@@ -455,10 +511,17 @@ def parse_power_skill(sk: ActiveSkill) -> PowerSkillInfo:
         special_tag = "phonor_logos"
     elif bid == "power_rec_spd_ext&faction[000]":
         special_tag = "confess_laterano"
+    elif bid == "power_rec_spd&dorm&lv[000]":
+        special_tag = "philae_dorm_drone"
     else:
         m = _RE_MORALE_CONSUMED.search(desc)
         if m:
             self_drain_mod = float(m.group(1))
+
+    if drone_pct == 0.0 and special_tag == "":
+        m = _RE_PCT.search(desc)
+        if m and "drone" in desc.lower():
+            drone_pct = float(m.group(1))
 
     return PowerSkillInfo(
         drone_speed_pct=drone_pct,
@@ -475,25 +538,47 @@ def parse_office_skill(sk: ActiveSkill) -> OfficeSkillInfo:
     self_drain_mod = 0.0
     special_tag = ""
 
-    if speed_pct == 0.0 and ("contacting speed" in desc.lower() or "networking resources" in desc.lower()):
-        m = _RE_PCT.search(desc)
-        if m:
-            speed_pct = float(m.group(1))
-
     if bid == "hire_spd_bd_n1[000]":
         special_tag = "whisperain_pi"
     elif bid == "hire_spd_bd_n1_n1[100]":
         special_tag = "whisperain_mf"
     elif bid == "hire_spd_bd_n1_n1[200]":
         special_tag = "mulberry_wp"
+    elif bid == "hire_spd_bd_n1_n1[300]":
+        special_tag = "bassline_sr"
     elif bid == "hire_spd_blitz[000]":
         special_tag = "blitz_intel"
+    elif bid == "hire_spd_cost&char[001]":
+        special_tag = "pramanix_alt_reignfrost"
+    elif bid == "hire_spd_cost&clue[000]":
+        special_tag = "qanipalaat_extra_slots"
+    elif bid == "hire_spd_cost&extra[000]":
+        special_tag = "lin_extra_slots"
+    elif bid in ("hire_spd_dorm&lv[000]", "hire_spd_dorm&lv[010]"):
+        special_tag = "tin_man_dorm_lv"
+    elif bid == "hire_spd_tag[000]":
+        special_tag = "kaltsit_alt_elite_facs"
+    elif bid in (
+        "hire_spd&clue[100]",
+        "hire_spd&clue[110]",
+        "hire_spd&clue[120]",
+        "hire_spd&clue[121]",
+    ):
+        special_tag = "office_extra_slot_clue"
     elif bid == "hire_spd&clue[101]":
         special_tag = "mr_nothing_clue"
 
-    m = _RE_MORALE_CONSUMED.search(desc)
-    if m:
-        self_drain_mod = float(m.group(1))
+    if speed_pct == 0.0 and special_tag == "" and (
+        "contacting speed" in desc.lower() or "networking resources" in desc.lower()
+    ):
+        m = _RE_PCT.search(desc)
+        if m:
+            speed_pct = float(m.group(1))
+
+    if special_tag != "qanipalaat_extra_slots":
+        m = _RE_MORALE_CONSUMED.search(desc)
+        if m:
+            self_drain_mod = float(m.group(1))
 
     return OfficeSkillInfo(
         contact_speed_pct=speed_pct,
@@ -510,27 +595,53 @@ def parse_reception_skill(sk: ActiveSkill) -> ReceptionSkillInfo:
     self_drain_mod = 0.0
     special_tag = ""
 
-    if clue_pct == 0.0 and "clue" in desc.lower() and "speed" in desc.lower():
-        m = _RE_PCT.search(desc)
-        if m:
-            clue_pct = float(m.group(1))
-
     if bid == "meet_spd_bd[000]":
         special_tag = "iana_intel"
+    elif bid == "meet_spd_bd[001]":
+        special_tag = "laios_monster_meal"
     elif bid == "meet_spd_bd[002]":
         special_tag = "chen_alter_wp"
     elif bid == "meet_spd_hast[000]":
         special_tag = "ines_ramp"
     elif bid in ("meet_spd&sami[100]", "meet_spd&sami[110]"):
         special_tag = "surfer_blacksteel"
+    elif bid == "meet_spd&sami[000]":
+        special_tag = "typhon_sami"
+    elif bid in ("meet_spd&bd[000]", "meet_spd&bd[010]"):
+        special_tag = "valarqvin_typhon"
+    elif bid == "meet_spd&bd[100]":
+        special_tag = "vulpisfoglia_suzuran"
+    elif bid == "meet_spd&clue[000]":
+        special_tag = "windscoot_extra_slots"
+    elif bid in (
+        "meet_spd&cost_condChar[000]",
+        "meet_spd&cost_condChar[001]",
+        "meet_spd&cost_condChar[011]",
+        "meet_spd&cost_condChar[020]",
+        "meet_spd&cost_condChar[021]",
+        "meet_spd_condChar[000]",
+    ):
+        special_tag = "solo_clue_bonus"
+    elif bid == "meet_spd_ext&P[000]":
+        special_tag = "miksaparato_fiammetta"
+    elif bid == "meet_spd_notOwned_P[000]":
+        special_tag = "ri_recon_orchid"
+    elif bid in ("meet_spd&exchange[000]", "meet_spd&exchange[001]"):
+        special_tag = "clue_exchange_only"
 
-    m_self = _RE_SELF_DRAIN_WORDS.search(desc)
-    if m_self:
-        self_drain_mod = float(m_self.group(1))
-    else:
-        m = _RE_MORALE_CONSUMED.search(desc)
+    if clue_pct == 0.0 and special_tag == "" and "clue" in desc.lower() and "speed" in desc.lower():
+        m = _RE_PCT.search(desc)
         if m:
-            self_drain_mod = float(m.group(1))
+            clue_pct = float(m.group(1))
+
+    if special_tag not in ("surfer_blacksteel", "typhon_sami", "valarqvin_typhon", "solo_clue_bonus"):
+        m_self = _RE_SELF_DRAIN_WORDS.search(desc)
+        if m_self:
+            self_drain_mod = float(m_self.group(1))
+        else:
+            m = _RE_MORALE_CONSUMED.search(desc)
+            if m:
+                self_drain_mod = float(m.group(1))
 
     return ReceptionSkillInfo(
         clue_speed_pct=clue_pct,
@@ -564,6 +675,60 @@ def parse_dorm_skill(sk: ActiveSkill) -> DormSkillInfo:
         special_tag = "czerny_measure"
     elif bid == "dorm_rec_all&group[000]":
         special_tag = "yu_sui_dorm"
+    elif bid == "dorm_bd_num[000]":
+        special_tag = "virtuosa_sr"
+    elif bid == "dorm_rec_all&bd[000]":
+        all_rec = 0.2
+        special_tag = "virtuosa_wordless_anthem"
+    elif bid == "dorm_rec_bd_dungeon[000]":
+        special_tag = "senshi_monster_meal"
+    elif bid == "dorm_rec_all&tag[000]":
+        all_rec = 0.15
+        special_tag = "senshi_laios_dorm"
+    elif bid in ("dorm_rec_oneself2[000]", "dorm_rec_oneself2[001]"):
+        self_rec = 0.7
+        special_tag = "arene_akkord_self"
+    elif bid == "dorm_rec_all&single[000]":
+        special_tag = "coldshot_even_split"
+    elif bid == "dorm_rec_all&profession[000]":
+        special_tag = "eyja_alt_wandermedic"
+    elif bid == "dorm_rec_all&tired[000]":
+        all_rec = 0.15
+        special_tag = "vendela_tired"
+    elif bid == "dorm_rec_all&tired[100]":
+        special_tag = "perfumer_alt_tired"
+    elif bid == "dorm_rec_all&lv[100]":
+        all_rec = 0.15
+        special_tag = "cairn_dorm_lv"
+    elif bid == "dorm_rec_all&unfull[001]":
+        all_rec = 0.2
+        special_tag = "bobbing_unfull"
+    elif bid in ("dorm_hireToRecAll[000]", "dorm_hireToRecAll[001]", "dorm_hireToRecAll[021]"):
+        all_rec = 0.15 if bid == "dorm_hireToRecAll[000]" else 0.1
+        special_tag = "hire_to_rec_all"
+    elif bid in ("dorm_powToRecAll[000]", "dorm_powToRecAll[010]"):
+        all_rec = 0.15 if bid == "dorm_powToRecAll[010]" else 0.1
+        special_tag = "pow_to_rec_all"
+    elif bid == "dorm_rec_all&oneself[000]":
+        self_rec = -0.1
+        all_rec = 0.2
+    elif bid == "dorm_rec_all&oneself[001]":
+        self_rec = -0.1
+        all_rec = 0.25
+    elif bid == "dorm_rec_all&oneself[010]":
+        self_rec = 0.55
+    elif bid == "dorm_rec_all&oneself[011]":
+        all_rec = 0.1
+        special_tag = "other_ops_all_rec"
+    elif bid in (
+        "dorm_rec_all&oneself[012]",
+        "dorm_rec_all&oneself[021]",
+        "dorm_rec_all&oneself[022]",
+        "dorm_rec_all&oneself[042]",
+    ):
+        self_rec = 0.55
+        all_rec = 0.1
+        special_tag = "other_ops_all_rec"
     elif bid == "dorm_rec_toone[000]":
         special_tag = "morgan_siege"
     elif is_swap:

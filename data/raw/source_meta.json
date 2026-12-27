@@ -9,6 +9,10 @@
     {
       "local_path": "data/raw/character_table_en.json",
       "source_url": "https://raw.githubusercontent.com/ArknightsAssets/ArknightsGamedata/master/en/gamedata/excel/character_table.json"
+    },
+    {
+      "local_path": "data/raw/item_table_en.json",
+      "source_url": "https://raw.githubusercontent.com/ArknightsAssets/ArknightsGamedata/master/en/gamedata/excel/item_table.json"
     }
   ]
 }

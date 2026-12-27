@@ -41,6 +41,7 @@ def _make_op(db: dict[str, dict], name: str, elite: int = 2, level: int = 30) ->
                 level=level,
                 max_morale=float(o.get("max_morale", 24.0)),
                 active_skills=skills,
+                sub_profession=o.get("sub_profession", ""),
             )
     raise KeyError(name)
 
@@ -304,6 +305,358 @@ class FullBaseStage0Tests(unittest.TestCase):
         self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 110.0)
         # Narantuya (1*20=20%)
         self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 20.0)
+
+    def test_exhaustive_skill_coverage_zero_unhandled(self) -> None:
+        skills_src = (PROJECT_ROOT / "src" / "skills.py").read_text(encoding="utf-8")
+        eval_src = (PROJECT_ROOT / "src" / "evaluator.py").read_text(encoding="utf-8")
+        code_text = skills_src + "\n" + eval_src
+
+        # Explicit allowlist for mechanics intentionally outside shift-level TP/Fac/CC/Power/Office/Reception/Dorm modeling:
+        # - pure clue-faction likelihood weighting, Clue Exchange-only buffs, Training Room speed buffs
+        # - F_DIAMOND-only Originium Shard factory skills
+        # - pure flat base_efficiency skills handled generically by sk.base_efficiency
+        # - Workshop Witchcraft Crystal intermediate token (no downstream production effect)
+        allowlist_exact = {
+            "manu_bd_to_bd[000]",       # Jieyun Witchcraft Crystal (no production consumer)
+            "manu_constrLv[000]",        # Minimalist robot count (computed from total_building_levels)
+            "control_clue_cost[011]",    # Leizi clue likelihood
+            "control_clue_faction[070]", # Heidi Glasgow clue likelihood
+            "control_train_spd[010]",    # Ascalon training speed
+            "control_train_spd[011]",    # Blaze alt training speed
+            "control_train_spd[012]",    # Hoshiguma alt training speed
+            "meet_spd&exchange[000]",    # Caper clue exchange-only
+            "meet_spd&exchange[001]",    # Cairn clue exchange-only
+            "meet_spd&condChar_mustget[000]", # Ho'olheyak clue guarantee
+            "meet_spd&condChar_mustget[100]", # Odda clue guarantee
+            "meet_spd_Owned[000]",       # U-Official clue board weight
+            "meet_spd_notOwned&exchange[000]", # Windscoot clue exchange weight
+            "meet_team&char[000]",       # Harold clue likelihood
+            "manu_prod_spd&power[000]",  # Handled via bid.startswith("manu_prod_spd&power")
+            "hire_spd_cost&clue[001]",   # Qanipalaat E0 plain base_efficiency
+            "hire_spd&clue[010]",        # Tsukinogi E0 plain base_efficiency
+            "hire_spd&clue2[230]",       # Mountain plain base_efficiency + clue likelihood
+            "hire_spd&clue2[250]",       # Rosa plain base_efficiency + clue likelihood
+            "hire_spd&clue2[260]",       # Delphine plain base_efficiency + clue likelihood
+        }
+        allowlist_prefixes = (
+            "trade_ord_spd[",
+            "manu_prod_spd[",
+            "manu_formula_spd[",
+            "meet_flag[",
+            "meet_team[",
+            "meet_spd_notOwned[",
+            "meet_spd[",
+            "meet_spd&team[",
+            "meet_spd&cost[",
+            "power_rec_spd[",
+            "power_rec_spd&cost[",
+            "hire_spd[",
+            "hire_spd_cost[",
+            "hire_spd_cost&char[000]",
+            "dorm_rec_all[",
+            "dorm_rec_single[",
+            "dorm_rec_single_P[",
+            "dorm_rec_single_power[",
+            "dorm_rec_single&oneself[",
+            "dorm_rec_single&tag[",
+            "dorm_rec_oneself[",
+            "dorm_rec_all&lv[000]",
+            "dorm_rec_all&unfull[000]",
+            # Plain base_efficiency TP skills whose conditional tier has its own buff_id
+            "trade_ord_spd&limit[030]",
+            "trade_ord_spd&limit[032]",
+            "trade_ord_spd&limit[034]",
+            "trade_ord_spd&multiPar[000]",
+            "trade_ord_spd&par[000]",
+            "trade_ord_spd&tag[000]",
+            "manu_formula_spd&bd[000]",
+            "control_mp_cost[",
+        )
+
+        unhandled: list[tuple[str, str, str]] = []
+        modeled_rooms = {"TRADING", "MANUFACTURE", "CONTROL", "POWER", "HIRE", "MEETING", "DORMITORY"}
+        for _cid, op in self.db.items():
+            for sk in op["base_skills"]:
+                rt = sk["room_type"]
+                if rt not in modeled_rooms:
+                    continue
+                if rt == "MANUFACTURE" and sk.get("targets") == ["F_DIAMOND"]:
+                    continue
+                bid = sk["buff_id"]
+                if bid in code_text or bid in allowlist_exact or bid.startswith(allowlist_prefixes):
+                    continue
+                # Generic power/hire/meeting/dorm parsers handle these exact scalar shapes
+                if rt == "POWER" and float(sk["base_efficiency"]) > 0:
+                    continue
+                unhandled.append((rt, bid, op["name"]))
+
+        self.assertEqual(unhandled, [], f"Unhandled base skills detected: {unhandled}")
+
+    def test_ling_sign_fix_and_hung_lda_cc_recovery(self) -> None:
+        ling = _make_op(self.db, "Ling")
+        chongyue = _make_op(self.db, "Chongyue")
+        dusk = _make_op(self.db, "Dusk")
+        hung = _make_op(self.db, "Hung")
+        lee = _make_op(self.db, "Lee")
+
+        # 3 ops in CC -> base drain = 1.0 - 0.15 = 0.85
+        # Ling strips Chongyue's +0.5 penalty (NOT Dusk's -0.5 recovery!)
+        # Dusk also has -0.05 cc_all_drain_mod -> base 0.80
+        # Wait: Ling=0.80, Chongyue=0.80, Dusk=max(0, 0.80 - 0.50)=0.30
+        ev = evaluate_full_shift({"control": (ling, chongyue, dusk)}, self.cfg_252)
+        self.assertAlmostEqual(ev.rooms["control"].drains_per_hour[0], 0.80)
+        self.assertAlmostEqual(ev.rooms["control"].drains_per_hour[1], 0.80)
+        self.assertAlmostEqual(ev.rooms["control"].drains_per_hour[2], 0.30)
+
+        # Hung + Lee (2 LDA ops in CC): base(2)=0.90, Hung gives -0.20*2 = -0.40 -> 0.50
+        ev2 = evaluate_full_shift({"control": (hung, lee)}, self.cfg_252)
+        self.assertAlmostEqual(ev2.rooms["control"].drains_per_hour[0], 0.50)
+
+    def test_gladiia_counts_non_dorm_abyssal_hunters(self) -> None:
+        gladiia = _make_op(self.db, "Gladiia")
+        skadi = _make_op(self.db, "Skadi")
+        specter = _make_op(self.db, "Specter")
+
+        # Gladiia in CC, Skadi in TP (non-dorm), Specter in Dorm (excluded)
+        # abyssal_non_dorm = 2 (Gladiia + Skadi)
+        # base(1) = 0.95, gladiia_group_hunt = -0.05, gladiia_tide = +0.5 * 2 = +1.0 -> 1.90
+        ev = evaluate_full_shift(
+            {"control": (gladiia,), "tp_1": (skadi,), "dorm_1": (specter,)},
+            self.cfg_252,
+        )
+        self.assertEqual(ev.tokens.abyssal_non_dorm, 2)
+        self.assertAlmostEqual(ev.rooms["control"].drains_per_hour[0], 1.90)
+
+    def test_wang_expedience_influence_vs_territory(self) -> None:
+        wang = _make_op(self.db, "Wang")
+        eunectes = _make_op(self.db, "Eunectes")
+        lancet = _make_op(self.db, "Lancet-2")
+
+        # 2-5-2: Influence = 2 TP + 2 PP = 4 < Territory = 5 Fac -> +2% Factory
+        ev_252 = evaluate_full_shift({"control": (wang,)}, self.cfg_252)
+        self.assertAlmostEqual(ev_252.tokens.cc_global_fac_eff, 2.0)
+        self.assertAlmostEqual(ev_252.tokens.cc_global_tp_eff, 0.0)
+
+        # 2-4-3: Influence = 2 TP + 3 PP = 5 >= Territory = 4 Fac -> +7% TP
+        ev_243 = evaluate_full_shift({"control": (wang,)}, self.cfg_243)
+        self.assertAlmostEqual(ev_243.tokens.cc_global_tp_eff, 7.0)
+        self.assertAlmostEqual(ev_243.tokens.cc_global_fac_eff, 0.0)
+
+        # 2-5-2 + Eunectes + Lancet-2: effective PP = 4 => Influence = 6 >= Territory = 5 -> +7% TP
+        ev_eun = evaluate_full_shift(
+            {"control": (wang, eunectes), "power_1": (lancet,)},
+            self.cfg_252,
+        )
+        self.assertAlmostEqual(ev_eun.tokens.cc_global_tp_eff, 7.0)
+        self.assertAlmostEqual(ev_eun.tokens.cc_global_fac_eff, 0.0)
+
+    def test_degenbrecher_positive_limit_not_cancelled(self) -> None:
+        gnosis = _make_op(self.db, "Gnosis")
+        silverash = _make_op(self.db, "SilverAsh")
+        degen = _make_op(self.db, "Degenbrecher")
+
+        # 2-op TP: SA(+4 +6 = +10), Degen(-6, +6 => pos_limit_mod = +6)
+        # Sum of positive limit mods = 16 -> Champion's Bearing = (16 // 5) * 25 = +75%
+        # (If incorrectly netted first, Degen would be 0 and sum would be 10 -> +50%!)
+        ev = evaluate_full_shift(
+            {"control": (gnosis,), "tp_1": (silverash, degen)},
+            self.cfg_252,
+        )
+        # Eff: (20-15) + (25-15) + 75 = 90%
+        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 90.0)
+        self.assertEqual(ev.rooms["tp_1"].effective_order_limit, 10 + 10)
+
+    def test_closure_and_pepe_special_orders(self) -> None:
+        closure = _make_op(self.db, "Closure")
+        pepe = _make_op(self.db, "Pepe")
+        shamare = _make_op(self.db, "Shamare")
+        filler = _make_op(self.db, "12F", elite=0)
+
+        # Closure alone: +10% eff, 2 Gold -> 1200 LMD, base 2.4h -> (1.1 / 2.4) * 1200 = 550 LMD/hr
+        ev_c = evaluate_full_shift({"tp_1": (closure,)}, self.cfg_252)
+        self.assertAlmostEqual(ev_c.rooms["tp_1"].lmd_per_hour, 550.0, places=3)
+        self.assertAlmostEqual(ev_c.rooms["tp_1"].gold_consumed_per_hour, 1.1 / 2.4 * 2.0, places=4)
+
+        # Pepe + Shamare + filler: unaffected by efficiency, 0 Gold -> 1000 LMD / 4.5h
+        ev_p = evaluate_full_shift({"tp_1": (pepe, shamare, filler)}, self.cfg_252)
+        self.assertAlmostEqual(ev_p.rooms["tp_1"].lmd_per_hour, 1000.0 / 4.5, places=3)
+        self.assertAlmostEqual(ev_p.rooms["tp_1"].gold_consumed_per_hour, 0.0, places=6)
+
+    def test_minimalist_nasti_viy_pozemka_and_mechanist(self) -> None:
+        minimalist = _make_op(self.db, "Minimalist")
+        nasti = _make_op(self.db, "Nasti")
+        viy = _make_op(self.db, "Viy")
+        pozemka = _make_op(self.db, "Pozëmka")
+        myrtle = _make_op(self.db, "Myrtle")
+        durin = _make_op(self.db, "Durin", elite=0)
+        mechanist = _make_op(self.db, "Mechanist")
+        ifrit = _make_op(self.db, "Ifrit")
+        saria = _make_op(self.db, "Saria")
+        tequila = _make_op(self.db, "Tequila")
+        # Use a TP gold-line scaler: let's check Pozëmka with a Gold-line TP op (e.g. Vermeil? No, Gold line consumer!)
+        # Actually use build_full_base_config total building levels check
+        ev = evaluate_full_shift(
+            {
+                "fac_1": (minimalist, nasti, viy),  # F_GOLD
+                "fac_2": (mechanist,),              # F_GOLD
+                "fac_3": (ifrit, saria),
+                "tp_1": (pozemka, myrtle, durin),
+                "dorm_1": (tequila,),
+            },
+            self.cfg_243,
+            duration_hours=12.0,
+        )
+        # cfg_243 building levels: TP(6)+Fac(12)+Power(9)+Dorm(20)+CC(5)+Office(3)+Rec(3)+WS(3)+Train(3) = 64
+        self.assertEqual(ev.tokens.total_building_levels, 64)
+        # Minimalist E2: 64 // 8 = 8 * 5% = 40%
+        # Nasti E0: +25% + E2 Gold: 3 Rhine in base (Nasti, Ifrit, Saria) -> 3 * 3% = 9%
+        # Viy: Training Lv3 -> 30%
+        self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 40.0 + 25.0 + 9.0 + 30.0)
+        # Mechanist E2 at 12h: +30% (EXP only, so F_GOLD gets only +10% from 'I overslept')
+        self.assertAlmostEqual(ev.rooms["fac_2"].efficiency_pct, 10.0)
+        ev_short = evaluate_full_shift({"fac_2": (mechanist,)}, self.cfg_243, duration_hours=11.0)
+        self.assertAlmostEqual(ev_short.rooms["fac_2"].efficiency_pct, 0.0)
+        # Pozëmka: 3 Durin in base (Minimalist, Pozëmka, Myrtle, Durin = 4!)
+        self.assertEqual(ev.tokens.durin_in_base, 4)
+
+    def test_cross_facility_chains_sr_felvine_ursus_meal_and_dorm(self) -> None:
+        bassline = _make_op(self.db, "Bassline")
+        virtuosa = _make_op(self.db, "Virtuosa")
+        ebenholz = _make_op(self.db, "Ebenholz")
+        rathalos = _make_op(self.db, "Rathalos S Noir Corne")
+        kirin_yato = _make_op(self.db, "Kirin R Yato")
+        trc = _make_op(self.db, "Terra Research Commission")
+        tachanka = _make_op(self.db, "Tachanka")
+        zima = _make_op(self.db, "Zima")
+        fuze = _make_op(self.db, "Fuze")
+        vermeil = _make_op(self.db, "Vermeil")
+        blitz = _make_op(self.db, "Blitz")
+        senshi = _make_op(self.db, "Senshi")
+        marcille = _make_op(self.db, "Marcille")
+        chilchuck = _make_op(self.db, "Chilchuck")
+        laios = _make_op(self.db, "Laios")
+        shining = _make_op(self.db, "Shining")
+        coldshot = _make_op(self.db, "Coldshot")
+        arene = _make_op(self.db, "Arene")
+        eyja_alt = _make_op(self.db, "Eyjafjalla the Hvít Aska")
+        raidian = _make_op(self.db, "Raidian")
+        rosmontis = _make_op(self.db, "Rosmontis")
+
+        # 1) Bassline(Office, 2 extra slots -> SR+30) + Virtuosa(Dorm 1, 2 ops -> SR+2) -> Ebenholz(TP)
+        #    Dorm ops = 2 (Virtuosa, Shining) -> Ebenholz PI += 2; total SR+PI = 34 -> 34//2 = 17%
+        #    Virtuosa Wordless Anthem: 0.2 + 0.01 * (34 // 5) = 0.26; Shining single = 0.75
+        ev1 = evaluate_full_shift(
+            {
+                "office": (bassline,),
+                "dorm_1": (virtuosa, shining),
+                "tp_1": (ebenholz,),
+            },
+            self.cfg_243,
+        )
+        self.assertEqual(ev1.tokens.soundless_resonance, 32)
+        self.assertEqual(ev1.tokens.perception_info, 2)
+        self.assertAlmostEqual(ev1.rooms["tp_1"].efficiency_pct, 17.0)
+        self.assertAlmostEqual(ev1.rooms["dorm_1"].efficiency_pct, 3.5 + 0.26, places=3)
+        self.assertAlmostEqual(ev1.rooms["dorm_1"].dorm_single_target_bonus, 0.75)
+
+        # 2) Rathalos(2*2=4) + Kirin Yato(+8) -> Felvine=12 -> TRC TP: 5 + 3*12 = 41% + 7% (CC) = 48%
+        #    Tachanka + Zima -> Ursus Beverage=1 -> Fuze cap +2 => Vermeil adds +4% (+20% Fuze + 2% CC) = 26%
+        ev2 = evaluate_full_shift(
+            {
+                "control": (rathalos, kirin_yato, tachanka, zima, raidian),
+                "tp_1": (trc,),
+                "fac_1": (fuze, vermeil),
+                "office": (blitz,),
+                "dorm_2": (rosmontis, coldshot),
+            },
+            self.cfg_243,
+        )
+        self.assertEqual(ev2.tokens.felvine, 12)
+        self.assertEqual(ev2.tokens.ursus_beverage, 1)
+        self.assertAlmostEqual(ev2.rooms["tp_1"].efficiency_pct, 48.0)
+        # Fuze(20% + cap 2) + Vermeil(cap 8 + 2 = 10 -> 10 * 2 = 20%) + Kirin Yato Soubo CC(+2%) = 42%
+        self.assertAlmostEqual(ev2.rooms["fac_1"].efficiency_pct, 42.0)
+        # Blitz: 20% + 0 IR + 5% * 1 Ursus Beverage = 25%
+        self.assertAlmostEqual(ev2.rooms["office"].efficiency_pct, 25.0)
+        # Coldshot 2-op dorm split = 0.8/2 = 0.40; Raidian adds +0.10 to Elite (Rosmontis) only
+        self.assertAlmostEqual(ev2.rooms["dorm_2"].drains_per_hour[0], -(3.5 + 0.40 + 0.10))
+        self.assertAlmostEqual(ev2.rooms["dorm_2"].drains_per_hour[1], -(3.5 + 0.40))
+
+        # 3) Senshi(Dorm Lv5 -> Monster Meal=5) -> Marcille(+5%), Chilchuck(+5%), Laios(+20 base + 10%)
+        #    Arene in 2-op dorm -> +0.7 + 0.05 = +0.75 self
+        #    Eyja alt in dorm -> 1 Wandering Medic -> +0.06 (overridden by Senshi +0.15)
+        ev3 = evaluate_full_shift(
+            {
+                "dorm_1": (senshi, arene),
+                "dorm_2": (eyja_alt,),
+                "fac_1": (marcille,),
+                "tp_1": (chilchuck,),
+                "reception": (laios,),
+            },
+            self.cfg_243,
+        )
+        self.assertEqual(ev3.tokens.monster_meal, 5)
+        self.assertAlmostEqual(ev3.rooms["fac_1"].efficiency_pct, 35.0)  # Marcille 30% + 5%
+        self.assertAlmostEqual(ev3.rooms["tp_1"].efficiency_pct, 35.0)   # Chilchuck 30% + 5%
+        self.assertAlmostEqual(ev3.rooms["reception"].efficiency_pct, 30.0)
+        self.assertAlmostEqual(ev3.rooms["dorm_1"].drains_per_hour[1], -(3.5 + 0.15 + 0.75))
+        self.assertAlmostEqual(ev3.rooms["dorm_2"].drains_per_hour[0], -(3.5 + 0.06))
+
+    def test_no_regex_double_counting_ebenholz_gating_and_sui_facs(self) -> None:
+        friston = _make_op(self.db, "Friston-3")
+        philae = _make_op(self.db, "Philae")
+        harmonie = _make_op(self.db, "Harmonie")
+        surfer = _make_op(self.db, "Surfer")
+        filler = _make_op(self.db, "12F", elite=0)
+        lin = _make_op(self.db, "Lin")
+        qanipalaat = _make_op(self.db, "Qanipalaat")
+        virtuosa = _make_op(self.db, "Virtuosa")
+        whisperain = _make_op(self.db, "Whisperain")
+        taraxacum = _make_op(self.db, "Taraxacum")
+        ling = _make_op(self.db, "Ling")
+        yu = _make_op(self.db, "Yu")
+
+        # Power: Friston-3 without Kal'tsit -> 10% (no +5% leak)
+        # Power: Philae in cfg_243 (total_dorm_levels=20) -> 10% + 0.5*20 = 20% (not 20.5%)
+        ev_pwr = evaluate_full_shift({"power_1": (friston,), "power_2": (philae,)}, self.cfg_243)
+        self.assertAlmostEqual(ev_pwr.rooms["power_1"].efficiency_pct, 10.0)
+        self.assertAlmostEqual(ev_pwr.rooms["power_2"].efficiency_pct, 20.0)
+
+        # Reception: Harmonie paired with 2nd op -> 0% bonus, normal 2-op drain 0.95 (no +50%/+2 leak)
+        ev_rec1 = evaluate_full_shift({"reception": (harmonie, filler)}, self.cfg_243)
+        self.assertAlmostEqual(ev_rec1.rooms["reception"].efficiency_pct, 20.0)  # 12F +20% only
+        self.assertAlmostEqual(ev_rec1.rooms["reception"].drains_per_hour[0], 0.95)
+
+        # Reception: Surfer alone -> 10% base, normal 1-op drain 1.0 (no +15%/+0.5 leak)
+        ev_rec2 = evaluate_full_shift({"reception": (surfer,)}, self.cfg_243)
+        self.assertAlmostEqual(ev_rec2.rooms["reception"].efficiency_pct, 10.0)
+        self.assertAlmostEqual(ev_rec2.rooms["reception"].drains_per_hour[0], 1.0)
+
+        # Office: Lin in Lv.3 Office (2 extra slots) -> 20% + 2*10% = 40% (not 50%)
+        ev_lin = evaluate_full_shift({"office": (lin,)}, self.cfg_243)
+        self.assertAlmostEqual(ev_lin.rooms["office"].efficiency_pct, 40.0)
+
+        # Office: Qanipalaat in Lv.3 Office (2 extra slots) -> 35%, drain 1.0 - 0.2 = 0.80 (not 0.70)
+        ev_qan = evaluate_full_shift({"office": (qanipalaat,)}, self.cfg_243)
+        self.assertAlmostEqual(ev_qan.rooms["office"].efficiency_pct, 35.0)
+        self.assertAlmostEqual(ev_qan.rooms["office"].drains_per_hour[0], 0.80)
+
+        # Virtuosa + Whisperain WITHOUT Ebenholz in TP -> PI=20 is NOT converted to SR
+        # Virtuosa Wordless Anthem stays +0.20 (SR=1 < 5) -> 3.5 + 0.20 = 3.70 (not 3.74)
+        ev_no_eben = evaluate_full_shift(
+            {"office": (whisperain,), "dorm_1": (virtuosa,)},
+            self.cfg_243,
+        )
+        self.assertEqual(ev_no_eben.tokens.perception_info, 20)
+        self.assertFalse(ev_no_eben.tokens.ebenholz_converts_pi)
+        self.assertAlmostEqual(ev_no_eben.rooms["dorm_1"].efficiency_pct, 3.70, places=3)
+
+        # Taraxacum: E0 +20% + counts Sui operators in CC (Ling) and Dorm (Yu) -> 2 facilities * 4% = +8% -> 28%
+        ev_sui = evaluate_full_shift(
+            {"control": (ling,), "dorm_1": (yu,), "tp_1": (taraxacum,)},
+            self.cfg_243,
+        )
+        self.assertAlmostEqual(ev_sui.rooms["tp_1"].efficiency_pct, 28.0)
 
 
 if __name__ == "__main__":

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from src.roster import ActiveSkill, OwnedOperator
 from src.skills import (
     DORM_RECOVERY_BY_LEVEL,
+    DURIN_OPERATOR_NAMES,
     FACTORY_CAPACITY_MODS,
     KNIGHT_OPERATOR_NAMES,
     METALWORK_BUFF_IDS,
@@ -54,6 +56,7 @@ class RoomEvaluation:
     exp_per_hour: float = 0.0
     effective_order_limit: int = 0
     effective_capacity: int = 0
+    dorm_single_target_bonus: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -225,6 +228,11 @@ def build_base_context(
             num_sui_fac += 1
 
     base_gold_lines = sum(1 for f in fac_list if f["product"] == "F_GOLD")
+    durin_stationed = sum(1 for n in stationed_names if n in DURIN_OPERATOR_NAMES)
+    for fac_def in tp_list:
+        for op in assignments.get(fac_def["id"], ()):
+            if any(sk.buff_id == "trade_ord_line_durin[010]" for sk in op.trading_skills):
+                base_gold_lines += min(4, durin_stationed)
     extra_gold_lines = 0
     # Pass 1 -> Pass 2 resolution for Order Flow Visualization (trade_ord_line_gold)
     for _ in range(2):
@@ -266,6 +274,11 @@ def _compute_cc_drains_internal(
     base_drain = 1.0 - 0.05 * n
     rainbow_cc = sum(1 for op in cc_ops if op.team_id == "rainbow")
     kjerag_cc = sum(1 for op in cc_ops if op.nation_id == "kjerag")
+    lda_cc = sum(1 for op in cc_ops if op.team_id == "lee")
+    lgd_cc = sum(1 for op in cc_ops if op.group_id == "lgd")
+    ursus_cc = sum(1 for op in cc_ops if op.team_id == "student")
+    alt_cc = sum(1 for op in cc_ops if re.match(r"^char_10\d\d_", op.char_id))
+    has_sargon_cc = any(op.nation_id == "sargon" for op in cc_ops)
     has_ling_reset = any(
         sk.buff_id == "control_facCostReset[000]" for op in cc_ops for sk in op.skills_for_room("CONTROL")
     )
@@ -287,6 +300,16 @@ def _compute_cc_drains_internal(
                 cc_all_mod -= 0.05 * rainbow_cc
             elif tag == "gnosis_cc_rec":
                 cc_all_mod -= 0.05 * kjerag_cc
+            elif tag == "hung_lda_cc_rec":
+                cc_all_mod -= 0.20 * lda_cc
+            elif tag == "chen_lgd_cc_rec":
+                cc_all_mod -= 0.05 * lgd_cc
+            elif tag == "rosa_ursus_cc_rec":
+                cc_all_mod -= 0.05 * ursus_cc
+            elif tag == "alt_cc_rec":
+                cc_all_mod -= 0.05 * alt_cc
+            elif tag in ("varkaris_minos_4", "varkaris_minos_5") and has_sargon_cc:
+                self_mods[idx] += 0.02
             elif tag == "lee_aak_rec" and has_aak:
                 cc_all_mod -= 0.25
             elif tag == "ela_cc_drain_others":
@@ -316,7 +339,7 @@ def _compute_cc_drains_internal(
                     if other.name == "Sakiko Togawa":
                         self_mods[j] += 0.10
             elif info.self_drain_mod != 0.0:
-                if has_ling_reset and op.group_id == "sui" and info.self_drain_mod < 0:
+                if has_ling_reset and op.group_id == "sui" and info.self_drain_mod > 0:
                     continue
                 self_mods[idx] += info.self_drain_mod
 
@@ -421,7 +444,10 @@ def build_full_base_context(
     total_dorm_levels = sum(int(d["level"]) for d in dorm_list)
     dorm_operators_count = 0
     perception_info = 0
+    soundless_resonance = 0
     worldly_plight = 0
+    monster_meal = 0
+    fiammetta_in_dorm = False
     all_assigned_ops: list[OwnedOperator] = list(non_dorm_ops)
 
     for d_def in dorm_list:
@@ -430,29 +456,85 @@ def build_full_base_context(
         dorm_operators_count += len(d_ops)
         all_assigned_ops.extend(d_ops)
         for op in d_ops:
+            if op.name == "Fiammetta":
+                fiammetta_in_dorm = True
             for sk in op.skills_for_room("DORMITORY"):
                 if sk.buff_id == "dorm_rec_bd_n1[000]":
                     perception_info += d_lv
                 elif sk.buff_id == "dorm_rec_bd_n1[100]":
                     perception_info += total_dorm_levels
+                elif sk.buff_id == "dorm_bd_num[000]":
+                    soundless_resonance += len(d_ops)
+                elif sk.buff_id == "dorm_rec_bd_dungeon[000]":
+                    monster_meal += d_lv
 
     # Base-wide faction counts (non-dorm / full base excluding assistants & activity rooms)
     blacksteel_in_base = sum(1 for op in all_assigned_ops if op.group_id == "blacksteel")
+    rhine_in_base = sum(1 for op in all_assigned_ops if op.group_id == "rhine")
+    durin_in_base = sum(1 for op in all_assigned_ops if op.name in DURIN_OPERATOR_NAMES)
+    minos_in_base = sum(1 for op in all_assigned_ops if op.nation_id == "minos")
+    wandering_medics_in_base = sum(1 for op in all_assigned_ops if op.sub_profession == "wandermedic")
     sui_non_dorm = sum(1 for op in non_dorm_ops if op.group_id == "sui")
     abyssal_in_base = sum(1 for op in all_assigned_ops if op.group_id == "abyssal")
     abyssal_non_dorm = sum(1 for op in non_dorm_ops if op.group_id == "abyssal")
 
+    # Facility levels (excluding Activity Rooms)
+    training_level = int(training_def["level"]) if training_def else 0
+    total_building_levels = (
+        sum(int(f["level"]) for f in tp_list)
+        + sum(int(f["level"]) for f in fac_list)
+        + sum(int(f["level"]) for f in power_list)
+        + total_dorm_levels
+        + (int(cc_def["level"]) if cc_def else 0)
+        + (int(office_def["level"]) if office_def else 0)
+        + (int(reception_def["level"]) if reception_def else 0)
+        + (int(workshop_def["level"]) if workshop_def else 0)
+        + training_level
+    )
+
     # Office & Reception tokens
     reception_level = int(reception_def["level"]) if reception_def else 0
     office_extra_slots = int(office_def.get("extra_recruit_slots", 0)) if office_def else 0
+    ursus_in_reception = sum(1 for op in reception_ops if op.team_id == "student")
+    office_clue_speed_pct = 0.0
     for op in office_ops:
         for sk in op.skills_for_room("HIRE"):
             if sk.buff_id == "hire_spd_bd_n1[000]":
                 perception_info += 10 * office_extra_slots
             elif sk.buff_id == "hire_spd_bd_n1_n1[200]":
                 worldly_plight += 10 * office_extra_slots
+            elif sk.buff_id == "hire_spd_bd_n1_n1[300]":
+                soundless_resonance += 15 * office_extra_slots
+            elif sk.buff_id in (
+                "hire_spd&clue[100]",
+                "hire_spd&clue[110]",
+                "hire_spd&clue[120]",
+                "hire_spd&clue[121]",
+            ):
+                office_clue_speed_pct += 5.0 * office_extra_slots
+
+    # Count elite- and sui-occupied facilities across ALL non-activity rooms (TP/Fac already counted above)
+    all_elite_facs = num_elite_fac
+    all_sui_facs = num_sui_fac
+    for ops in (cc_ops, office_ops, reception_ops, workshop_ops, training_ops):
+        if any(op.group_id == "elite" for op in ops):
+            all_elite_facs += 1
+        if any(op.group_id == "sui" for op in ops):
+            all_sui_facs += 1
+    for p_ops in power_ops_by_room:
+        if any(op.group_id == "elite" for op in p_ops):
+            all_elite_facs += 1
+        if any(op.group_id == "sui" for op in p_ops):
+            all_sui_facs += 1
+    for d_def in dorm_list:
+        d_ops_chk = assignments.get(d_def["id"], ())
+        if any(op.group_id == "elite" for op in d_ops_chk):
+            all_elite_facs += 1
+        if any(op.group_id == "sui" for op in d_ops_chk):
+            all_sui_facs += 1
 
     # Production room self-fed tokens (Rosmontis, Ebenholz, Mr. Nothing)
+    ebenholz_converts_pi = False
     for f_def in fac_list:
         for op in assignments.get(f_def["id"], ()):
             if any(sk.buff_id == "manu_prod_spd_bd_n1[000]" for sk in op.factory_skills):
@@ -461,6 +543,7 @@ def build_full_base_context(
         for op in assignments.get(tp_def["id"], ()):
             if any(sk.buff_id == "trade_ord_spd_bd_n1[000]" for sk in op.trading_skills):
                 perception_info += dorm_operators_count
+                ebenholz_converts_pi = True
             if any(sk.buff_id == "trade_ord_spd_bd_n2[000]" for sk in op.trading_skills):
                 worldly_plight += dorm_operators_count
 
@@ -469,9 +552,12 @@ def build_full_base_context(
     soubo_in_cc = sum(1 for op in cc_ops if op.name in SOUBO_ADVENTURERS_NAMES)
     lgd_in_cc = sum(1 for op in cc_ops if op.group_id == "lgd")
     rainbow_in_cc = sum(1 for op in cc_ops if op.team_id == "rainbow")
+    ursus_in_cc = sum(1 for op in cc_ops if op.team_id == "student")
 
     passion = 0
     intelligence_reserve = 0
+    felvine = 0
+    ursus_beverage = 0
     for op in cc_ops:
         for sk in op.skills_for_room("CONTROL"):
             bid = sk.buff_id
@@ -485,6 +571,12 @@ def build_full_base_context(
                 passion += 20
             elif bid == "control_mp_bd[000]":
                 intelligence_reserve += rainbow_in_cc
+            elif bid == "control_mp_bd2[000]":
+                felvine += 2 * soubo_in_cc
+            elif bid == "control_mp_cost&bd2[010]":
+                felvine += 8
+            elif bid == "control_mp_bd[010]":
+                ursus_beverage += ursus_in_cc
             elif bid == "control_mp_cost&bd_up[000]":
                 worldly_plight += 5 * min(5, sui_non_dorm)
 
@@ -558,6 +650,8 @@ def build_full_base_context(
                     )
                     if other_lat > 0:
                         drone_speed_bonus_pct += 5.0
+                elif pinfo.special_tag == "philae_dorm_drone":
+                    drone_speed_bonus_pct += 0.5 * total_dorm_levels
 
     # Global & faction CC buffs
     cc_global_tp_eff = 0.0
@@ -575,6 +669,11 @@ def build_full_base_context(
     cc_hoederer_tp_limit = 0
     cc_other_room_drain_mod = 0.0
     cc_dorm_all_rec = 0.0
+    cc_dorm_elite_rec = 0.0
+    cc_hire_speed_pct = 0.0
+    cc_saileach_hire_active = False
+    cc_clue_speed_strongest = 0.0
+    cc_clue_speed_extra = 0.0
     gladiia_cc_active = False
 
     for op in cc_ops:
@@ -592,6 +691,13 @@ def build_full_base_context(
                 cc_global_fac_eff = max(cc_global_fac_eff, 3.0)
             elif tag == "pudding_overclock" and power_operation_platforms >= 2:
                 cc_global_fac_eff = max(cc_global_fac_eff, 2.0)
+            elif tag == "wang_expedience":
+                influence = len(tp_list) + effective_power_plants
+                territory = len(fac_list)
+                if influence >= territory:
+                    cc_global_tp_eff = max(cc_global_tp_eff, 7.0)
+                else:
+                    cc_global_fac_eff = max(cc_global_fac_eff, 2.0)
             elif tag == "gnosis_karlan":
                 cc_kjerag_tp_eff = -15.0
                 cc_kjerag_tp_limit = 6
@@ -628,9 +734,29 @@ def build_full_base_context(
             elif tag == "sakiko_passion_gold":
                 step = 1.0 if sk.buff_id == "control_prod_bd_spd[010]" else 0.5
                 cc_global_gold_eff += step + step * (passion // 20)
+            elif tag == "raidian_dorm_elite_rec":
+                cc_dorm_elite_rec = max(cc_dorm_elite_rec, 0.1)
+            elif tag in ("umiri_passion", "violet_orchid_hire_spd"):
+                cc_hire_speed_pct = max(cc_hire_speed_pct, 10.0)
+            elif tag == "saileach_hire_spd":
+                cc_saileach_hire_active = True
+            elif tag == "lee_clue_speed_25":
+                cc_clue_speed_strongest = max(cc_clue_speed_strongest, 25.0)
+            elif tag == "civilight_clue_speed_15":
+                cc_clue_speed_strongest = max(cc_clue_speed_strongest, 15.0)
+            elif tag == "varkaris_minos_4":
+                cc_clue_speed_strongest = max(cc_clue_speed_strongest, float(min(20, 4 * minos_in_base)))
+            elif tag == "varkaris_minos_5":
+                cc_clue_speed_strongest = max(cc_clue_speed_strongest, float(min(25, 5 * minos_in_base)))
+            elif tag == "zima_alt_ursus_clue":
+                cc_clue_speed_extra += 10.0 * ursus_in_reception
 
-    # Order Flow Visualization (Pure Gold lines)
+    # Order Flow Visualization (Pure Gold lines, including Pozëmka's Durin bonus)
     base_gold_lines = sum(1 for f in fac_list if f["product"] == "F_GOLD")
+    for tp_def in tp_list:
+        for op in assignments.get(tp_def["id"], ()):
+            if any(sk.buff_id == "trade_ord_line_durin[010]" for sk in op.trading_skills):
+                base_gold_lines += min(4, durin_in_base)
     extra_gold_lines = 0
     for _ in range(2):
         current_lines = base_gold_lines + extra_gold_lines
@@ -659,23 +785,43 @@ def build_full_base_context(
         cc_hoederer_tp_limit=cc_hoederer_tp_limit,
         cc_other_room_drain_mod=cc_other_room_drain_mod,
         cc_dorm_all_rec=cc_dorm_all_rec,
+        cc_dorm_elite_rec=cc_dorm_elite_rec,
+        cc_hire_speed_pct=cc_hire_speed_pct,
+        cc_saileach_hire_active=cc_saileach_hire_active,
+        cc_clue_speed_pct=cc_clue_speed_strongest + cc_clue_speed_extra,
+        office_clue_speed_pct=office_clue_speed_pct,
         wild_mane_fac_eff=5.0 if justice_knight_in_power else 0.0,
         effective_power_plants=effective_power_plants,
+        num_power_plants=len(power_list),
         power_operation_platforms=power_operation_platforms,
         perception_info=perception_info,
+        soundless_resonance=soundless_resonance,
         worldly_plight=worldly_plight,
         intelligence_reserve=intelligence_reserve,
+        felvine=felvine,
+        ursus_beverage=ursus_beverage,
+        monster_meal=monster_meal,
         passion=passion,
         blacksteel_in_base=blacksteel_in_base,
+        rhine_in_base=rhine_in_base,
+        durin_in_base=durin_in_base,
+        minos_in_base=minos_in_base,
+        wandering_medics_in_base=wandering_medics_in_base,
         sui_non_dorm=sui_non_dorm,
         abyssal_in_base=abyssal_in_base,
+        abyssal_non_dorm=abyssal_non_dorm,
         total_dorm_levels=total_dorm_levels,
         dorm_operators_count=dorm_operators_count,
         reception_level=reception_level,
         office_extra_slots=office_extra_slots,
+        training_level=training_level,
+        total_building_levels=total_building_levels,
         drone_speed_bonus_pct=drone_speed_bonus_pct,
         full_base_active=True,
         gladiia_cc_active=gladiia_cc_active,
+        fiammetta_in_dorm=fiammetta_in_dorm,
+        ebenholz_converts_pi=ebenholz_converts_pi,
+        cc_names=frozenset(cc_names),
     )
 
     recipe_types = len({f["product"] for f in fac_list})
@@ -685,8 +831,8 @@ def build_full_base_context(
         num_recipe_types=recipe_types,
         stationed_names=frozenset(stationed_names),
         trading_post_names=frozenset(tp_names),
-        num_elite_facilities=num_elite_fac,
-        num_sui_facilities=num_sui_fac,
+        num_elite_facilities=all_elite_facs,
+        num_sui_facilities=all_sui_facs,
         num_houei_in_trading=num_houei_tp,
         total_gold_production_lines=base_gold_lines + extra_gold_lines,
         tokens=tokens,
@@ -713,10 +859,13 @@ def evaluate_trading_post(
     # Per-operator static order efficiency and order-limit contributions
     static_eff = [0.0] * n
     limit_mod = [0] * n
+    pos_limit_mod = [0] * n
     shared_eff_bonus = [0.0] * n
 
     has_whispers = False
     has_proviso_law = False
+    has_closure = False
+    has_pepe = False
     proviso_extra_gold = 0
     investment_bonus_lmd = 0
     has_jaye_naive = False
@@ -732,15 +881,22 @@ def evaluate_trading_post(
             eff = sk.base_efficiency
 
             if bid in TRADING_ORDER_LIMIT_MODS:
-                limit_mod[idx] += TRADING_ORDER_LIMIT_MODS[bid]
+                delta = TRADING_ORDER_LIMIT_MODS[bid]
+                limit_mod[idx] += delta
+                if delta > 0:
+                    pos_limit_mod[idx] += delta
             if bid in ("trade_ord_limit&trade&lv[000]", "trade_ord_limit&trade&lv[001]"):
                 limit_mod[idx] += level
+                pos_limit_mod[idx] += level
             elif bid == "trade_ord_limit&cost_P[000]" and "Texas" in op_names:
                 limit_mod[idx] += 2
+                pos_limit_mod[idx] += 2
             elif bid == "trade_ord_limit&cost_P[001]" and "Texas" in op_names:
                 limit_mod[idx] += 4
+                pos_limit_mod[idx] += 4
             elif bid == "trade_ord_limit&cost_P[020]" and "Vigil" in op_names:
                 limit_mod[idx] += 2
+                pos_limit_mod[idx] += 2
 
             # Conditional static efficiency additions
             if bid == "trade_ord_spd&cost_P[000]" and "Lappland" in op_names:
@@ -795,6 +951,10 @@ def evaluate_trading_post(
                 has_whispers = True
             elif bid == "trade_ord_law[000]":
                 has_proviso_law = True
+            elif bid == "trade_ord_closure[000]":
+                has_closure = True
+            elif bid == "trade_ord_pepe[000]":
+                has_pepe = True
             elif bid == "trade_ord_against[000]":
                 proviso_extra_gold = max(proviso_extra_gold, 1)
             elif bid == "trade_ord_against[010]":
@@ -828,12 +988,16 @@ def evaluate_trading_post(
             if op.nation_id == "kjerag":
                 static_eff[idx] += tok.cc_kjerag_tp_eff
                 limit_mod[idx] += tok.cc_kjerag_tp_limit
+                if tok.cc_kjerag_tp_limit > 0:
+                    pos_limit_mod[idx] += tok.cc_kjerag_tp_limit
             if op.group_id == "glasgow":
                 static_eff[idx] += tok.cc_glasgow_tp_eff
             if op.nation_id == "siracusa":
                 static_eff[idx] += tok.cc_siracusa_tp_eff
             if op.name == "Hoederer":
                 limit_mod[idx] += tok.cc_hoederer_tp_limit
+                if tok.cc_hoederer_tp_limit > 0:
+                    pos_limit_mod[idx] += tok.cc_hoederer_tp_limit
             for sk in op.trading_skills:
                 bid = sk.buff_id
                 if bid == "trade_ord_spd&dorm&lv[000]":
@@ -844,11 +1008,17 @@ def evaluate_trading_post(
                     # Base +25% (Vigil) / +15% (Mitm) is already in sk.base_efficiency
                     static_eff[idx] += min(15.0, 5.0 * tok.reception_level)
                 elif bid == "trade_ord_spd_bd[000]":
-                    static_eff[idx] += float(tok.perception_info // 4)
+                    total_sr = tok.perception_info + tok.soundless_resonance
+                    static_eff[idx] += float(total_sr // 4)
                 elif bid == "trade_ord_spd_bd[010]":
-                    static_eff[idx] += float(tok.perception_info // 2)
+                    total_sr = tok.perception_info + tok.soundless_resonance
+                    static_eff[idx] += float(total_sr // 2)
                 elif bid == "trade_ord_spd_bd_n2[000]":
                     static_eff[idx] += float(tok.worldly_plight)
+                elif bid == "trade_ord_spd&limit&bd[000]":
+                    static_eff[idx] += 3.0 * tok.felvine
+                elif bid == "trade_ord_spd_bd[100]":
+                    static_eff[idx] += 1.0 * tok.monster_meal
 
     # Apply shared buffs ("other Operators working in the Trading Post have +X%")
     if n > 1:
@@ -864,7 +1034,7 @@ def evaluate_trading_post(
     for idx, sk in variable_skills:
         bid = sk.buff_id
         other_eff = total_static - static_eff[idx]
-        other_limit_pos = sum(max(0, limit_mod[j]) for j in range(n) if j != idx)
+        other_limit_pos = sum(pos_limit_mod[j] for j in range(n) if j != idx)
         if bid == "trade_ord_spd_variable[000]":
             var_eff[idx] += 4.0 * other_limit_pos
         elif bid == "trade_ord_spd_variable2[000]":
@@ -872,7 +1042,7 @@ def evaluate_trading_post(
         elif bid == "trade_ord_spd_variable2[001]":
             var_eff[idx] += min(35.0, float(int(other_eff // 5.0)) * 5.0)
         elif bid == "trade_ord_spd_variable3[000]":
-            all_limit_pos = sum(max(0, m) for m in limit_mod)
+            all_limit_pos = sum(pos_limit_mod)
             var_eff[idx] += min(100.0, float(all_limit_pos // 5) * 25.0)
 
     # Jaye's order-limit interaction
@@ -910,11 +1080,29 @@ def evaluate_trading_post(
     base_hours = {int(k): float(v) for k, v in tp_cfg["base_hours"].items()}
     lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
 
-    if has_jaye_naive:
+    if has_pepe:
+        # Special Exclusive Orders: 0 Pure Gold -> 1,000 LMD, fixed 4.5 hr, unaffected by efficiency
+        orders_per_hour = 1.0 / 4.5
+        lmd_per_hour = orders_per_hour * 1000.0
+        gold_consumed_per_hour = 0.0
+    elif has_closure:
+        # Closure's Special Order: 2 Pure Gold -> 1,200 LMD, base 2.4 hr, affected by efficiency
+        exp_gold = 2.0
+        exp_lmd = 1200.0
+        exp_base_hours = 2.4
+        speed_mult = max(0.1, 1.0 + total_efficiency / 100.0)
+        orders_per_hour = speed_mult / exp_base_hours
+        lmd_per_hour = orders_per_hour * exp_lmd
+        gold_consumed_per_hour = orders_per_hour * exp_gold
+    elif has_jaye_naive:
         # All orders become 2-gold orders (2.4 hr base)
         exp_gold = 2.0
         exp_lmd = 2.0 * lmd_per_gold
         exp_base_hours = base_hours[2]
+        speed_mult = max(0.1, 1.0 + total_efficiency / 100.0)
+        orders_per_hour = speed_mult / exp_base_hours
+        lmd_per_hour = orders_per_hour * exp_lmd
+        gold_consumed_per_hour = orders_per_hour * exp_gold
     else:
         # Apply tailoring distribution shift (when Proviso isn't already forcing >=4 bars)
         probs = dict(order_probs)
@@ -946,10 +1134,10 @@ def evaluate_trading_post(
             exp_lmd += p * order_lmd
             exp_base_hours += p * base_hours[bars]
 
-    speed_mult = max(0.1, 1.0 + total_efficiency / 100.0)
-    orders_per_hour = speed_mult / exp_base_hours
-    lmd_per_hour = orders_per_hour * exp_lmd
-    gold_consumed_per_hour = orders_per_hour * exp_gold
+        speed_mult = max(0.1, 1.0 + total_efficiency / 100.0)
+        orders_per_hour = speed_mult / exp_base_hours
+        lmd_per_hour = orders_per_hour * exp_lmd
+        gold_consumed_per_hour = orders_per_hour * exp_gold
 
     return RoomEvaluation(
         facility_id=facility["id"],
@@ -1088,6 +1276,9 @@ def evaluate_factory(
                 time_avg_op_prod_by_idx[idx] += time_avg_totter_efficiency(drains[idx], duration_hours, has_blizzard)
                 time_varying_specs.append((idx, "totter", (drains[idx], has_blizzard)))
                 continue
+            elif bid == "manu_prod_cost_min[001]":
+                if duration_hours >= 12.0:
+                    eff += 10.0
 
             static_op_prod_by_idx[idx] += eff
 
@@ -1121,6 +1312,22 @@ def evaluate_factory(
                     static_op_prod_by_idx[idx] += float(tok.worldly_plight // 5)
                 elif bid == "manu_prod_spd_bd[201]":
                     static_op_prod_by_idx[idx] += float((tok.worldly_plight // 5) * 2)
+                elif bid == "manu_prod_spd_bd[100]":
+                    eng_robots = min(64, tok.total_building_levels)
+                    static_op_prod_by_idx[idx] += 5.0 * (eng_robots // 16)
+                elif bid == "manu_prod_spd_bd[110]":
+                    eng_robots = min(64, tok.total_building_levels)
+                    static_op_prod_by_idx[idx] += 5.0 * (eng_robots // 8)
+                elif bid == "manu_formula_spd&cost_bd[100]" and product == "F_GOLD":
+                    static_op_prod_by_idx[idx] += 3.0 * min(5, tok.rhine_in_base)
+                elif bid == "manu_prod_spd_train&lv[000]":
+                    static_op_prod_by_idx[idx] += min(30.0, 10.0 * tok.training_level)
+                elif bid == "manu_prod_spd&limit&bd[000]":
+                    static_op_prod_by_idx[idx] += 1.0 * tok.felvine
+                elif bid == "manu_prod_bd[000]":
+                    cap_mod_by_idx[idx] += 2 * tok.ursus_beverage
+                elif bid == "manu_prod_spd_bd[400]":
+                    static_op_prod_by_idx[idx] += 1.0 * tok.monster_meal
 
     if tok is not None and "Wild Mane" in op_names:
         facility_prod_bonus += tok.wild_mane_fac_eff
@@ -1313,8 +1520,7 @@ def evaluate_control_center(
 ) -> RoomEvaluation:
     """Evaluate Control Center drains (can reach 0.0/hr for immortal teams like R6)."""
     tok = base_ctx.tokens
-    abyssal_non_dorm = sum(1 for op in operators if op.group_id == "abyssal")
-    drains, max_drain = _compute_cc_drains_internal(operators, tok.passion, abyssal_non_dorm, config)
+    drains, max_drain = _compute_cc_drains_internal(operators, tok.passion, tok.abyssal_non_dorm, config)
     return RoomEvaluation(
         facility_id=facility["id"],
         room_type="CONTROL",
@@ -1337,6 +1543,7 @@ def evaluate_power_plant(
     n = len(operators)
     base_drain = float(config["morale"]["base_drain_per_hour"].get(str(n), 1.0)) if n else 0.0
     min_drain = float(config["morale"].get("min_drain_per_hour", 0.05))
+    tok = base_ctx.tokens
     drone_pct = 0.0
     drains: list[float] = []
     for op in operators:
@@ -1345,7 +1552,9 @@ def evaluate_power_plant(
             pinfo = parse_power_skill(sk)
             drone_pct += pinfo.drone_speed_pct
             d_mod += pinfo.self_drain_mod
-        drains.append(round(max(min_drain, base_drain + d_mod + base_ctx.tokens.cc_other_room_drain_mod), 6))
+            if pinfo.special_tag == "philae_dorm_drone":
+                drone_pct += 0.5 * tok.total_dorm_levels
+        drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_other_room_drain_mod), 6))
     return RoomEvaluation(
         facility_id=facility["id"],
         room_type="POWER",
@@ -1378,8 +1587,22 @@ def evaluate_office(
             speed_pct += oinfo.contact_speed_pct
             d_mod += oinfo.self_drain_mod
             if oinfo.special_tag == "blitz_intel":
-                speed_pct += 5.0 * tok.intelligence_reserve
+                speed_pct += 5.0 * tok.intelligence_reserve + 5.0 * tok.ursus_beverage
+            elif oinfo.special_tag == "pramanix_alt_reignfrost" and "SilverAsh the Reignfrost" in tok.cc_names:
+                speed_pct += 10.0
+            elif oinfo.special_tag == "qanipalaat_extra_slots":
+                d_mod -= 0.1 * tok.office_extra_slots
+            elif oinfo.special_tag == "lin_extra_slots":
+                speed_pct += 10.0 * tok.office_extra_slots
+            elif oinfo.special_tag == "tin_man_dorm_lv":
+                step = 2.0 if sk.buff_id == "hire_spd_dorm&lv[010]" else 1.0
+                speed_pct += step * tok.total_dorm_levels
+            elif oinfo.special_tag == "kaltsit_alt_elite_facs":
+                speed_pct += 4.0 * min(5, base_ctx.num_elite_facilities)
         drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_other_room_drain_mod), 6))
+    speed_pct += tok.cc_hire_speed_pct
+    if tok.cc_saileach_hire_active and (speed_pct + 5.0) < 30.0:
+        speed_pct += 20.0
     return RoomEvaluation(
         facility_id=facility["id"],
         room_type="HIRE",
@@ -1400,6 +1623,7 @@ def evaluate_reception(
 ) -> RoomEvaluation:
     """Evaluate Reception Room clue search speed and morale drain."""
     n = len(operators)
+    op_names = {op.name for op in operators}
     base_drain = float(config["morale"]["base_drain_per_hour"].get(str(n), 1.0)) if n else 0.0
     min_drain = float(config["morale"].get("min_drain_per_hour", 0.05))
     clue_pct = 0.0
@@ -1411,15 +1635,45 @@ def evaluate_reception(
             rinfo = parse_reception_skill(sk)
             clue_pct += rinfo.clue_speed_pct
             d_mod += rinfo.self_drain_mod
-            if rinfo.special_tag == "iana_intel":
+            tag = rinfo.special_tag
+            if tag == "iana_intel":
                 clue_pct += 5.0 * tok.intelligence_reserve
-            elif rinfo.special_tag == "chen_alter_wp":
+            elif tag == "laios_monster_meal":
+                clue_pct += 2.0 * tok.monster_meal
+            elif tag == "chen_alter_wp":
                 clue_pct += float(tok.worldly_plight // 10)
-            elif rinfo.special_tag == "surfer_blacksteel" and sum(1 for o in operators if o.group_id == "blacksteel") >= 2:
+            elif tag == "surfer_blacksteel" and sum(1 for o in operators if o.group_id == "blacksteel") >= 2:
                 clue_pct += 20.0 if sk.buff_id == "meet_spd&sami[110]" else 15.0
                 if sk.buff_id == "meet_spd&sami[100]":
                     d_mod += 0.5
+            elif tag == "valarqvin_typhon" and "Typhon" in op_names:
+                clue_pct += 15.0
+                d_mod += 0.5
+            elif tag == "vulpisfoglia_suzuran" and "Suzuran" in op_names:
+                clue_pct += 30.0
+            elif tag == "windscoot_extra_slots":
+                clue_pct += 5.0 * tok.office_extra_slots
+            elif tag == "typhon_sami" and sum(1 for o in operators if o.nation_id == "sami" and o is not op) >= 1:
+                clue_pct += 5.0
+                d_mod += 0.5
+            elif tag == "solo_clue_bonus" and n == 1:
+                if sk.buff_id == "meet_spd&cost_condChar[000]":
+                    clue_pct += 50.0
+                    d_mod += 2.0
+                elif sk.buff_id in ("meet_spd&cost_condChar[001]", "meet_spd&cost_condChar[020]"):
+                    clue_pct += 15.0
+                    d_mod += 1.0
+                elif sk.buff_id in ("meet_spd&cost_condChar[011]", "meet_spd&cost_condChar[021]"):
+                    clue_pct += 35.0
+                    d_mod += 1.0
+                elif sk.buff_id == "meet_spd_condChar[000]":
+                    clue_pct += 35.0
+            elif tag == "miksaparato_fiammetta" and tok.fiammetta_in_dorm:
+                clue_pct += 10.0
+            elif tag == "ri_recon_orchid" and "Violet Mizutsune Orchid" in tok.cc_names:
+                clue_pct += 10.0
         drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_other_room_drain_mod), 6))
+    clue_pct += tok.cc_clue_speed_pct + tok.office_clue_speed_pct
     return RoomEvaluation(
         facility_id=facility["id"],
         room_type="MEETING",
@@ -1442,21 +1696,51 @@ def evaluate_dormitory(
     lv = int(facility["level"])
     base_rec = float(facility.get("recovery_per_hour", DORM_RECOVERY_BY_LEVEL[lv]))
     tok = base_ctx.tokens
+    n = len(operators)
 
     best_all = 0.0
+    best_other_all = 0.0
+    other_all_owners: list[int] = []
     best_single = 0.0
+    has_senshi_laios = False
     self_recs: list[float] = []
     excludes: list[bool] = []
     has_swap = False
 
-    for op in operators:
+    for idx, op in enumerate(operators):
         s_rec = 0.0
         excl = False
         for sk in op.skills_for_room("DORMITORY"):
             dinfo = parse_dorm_skill(sk)
-            if dinfo.special_tag == "yu_sui_dorm":
-                yu_all = 0.06 * min(4, tok.sui_non_dorm)
-                best_all = max(best_all, yu_all)
+            tag = dinfo.special_tag
+            if tag == "yu_sui_dorm":
+                best_all = max(best_all, 0.06 * min(4, tok.sui_non_dorm))
+            elif tag == "virtuosa_wordless_anthem":
+                total_sr = tok.soundless_resonance + (tok.perception_info if tok.ebenholz_converts_pi else 0)
+                best_all = max(best_all, 0.2 + 0.01 * (total_sr // 5))
+            elif tag == "arene_akkord_self":
+                s_rec += 0.7 + 0.05 * max(0, n - 1)
+                continue
+            elif tag == "coldshot_even_split":
+                if n > 0:
+                    best_all = max(best_all, 0.8 / n)
+            elif tag == "eyja_alt_wandermedic":
+                best_all = max(best_all, 0.06 * min(4, tok.wandering_medics_in_base))
+            elif tag == "cairn_dorm_lv":
+                best_all = max(best_all, 0.15 + 0.02 * lv)
+            elif tag == "bobbing_unfull":
+                best_all = max(best_all, 0.2 + 0.01 * n)
+            elif tag == "hire_to_rec_all":
+                step = 0.1 if sk.buff_id == "dorm_hireToRecAll[021]" else 0.05
+                best_all = max(best_all, dinfo.all_rec_per_hr + step * tok.office_extra_slots)
+            elif tag == "pow_to_rec_all":
+                best_all = max(best_all, dinfo.all_rec_per_hr + 0.05 * tok.num_power_plants)
+            elif tag == "senshi_laios_dorm":
+                best_all = max(best_all, 0.15)
+                has_senshi_laios = True
+            elif tag == "other_ops_all_rec":
+                best_other_all = max(best_other_all, dinfo.all_rec_per_hr)
+                other_all_owners.append(idx)
             else:
                 best_all = max(best_all, dinfo.all_rec_per_hr)
             best_single = max(best_single, dinfo.single_rec_per_hr)
@@ -1470,24 +1754,30 @@ def evaluate_dormitory(
 
     # Recovery stored as negative drain so min/max semantics stay consistent
     rec_rates: list[float] = []
-    for idx in range(len(operators)):
+    for idx, op in enumerate(operators):
         if excludes[idx]:
             rec = base_rec + self_recs[idx]
         else:
-            rec = base_rec + best_all + tok.cc_dorm_all_rec + self_recs[idx]
+            applied_all = best_all
+            if best_other_all > applied_all and (len(other_all_owners) > 1 or idx not in other_all_owners):
+                applied_all = best_other_all
+            extra_faction = 0.15 if (has_senshi_laios and op.team_id == "laios") else 0.0
+            extra_elite = tok.cc_dorm_elite_rec if op.group_id == "elite" else 0.0
+            rec = base_rec + applied_all + tok.cc_dorm_all_rec + extra_faction + extra_elite + self_recs[idx]
         rec_rates.append(round(rec, 6))
 
     neg_drains = tuple(-r for r in rec_rates)
-    eff_label = round(base_rec + best_all + tok.cc_dorm_all_rec + (0.0 if not has_swap else 0.0), 3)
+    eff_label = round(base_rec + best_all + tok.cc_dorm_all_rec, 3)
     return RoomEvaluation(
         facility_id=facility["id"],
         room_type="DORMITORY",
         level=lv,
         product="SWAP" if has_swap else "REST",
         operators=operators,
-        efficiency_pct=round(eff_label + best_single * 0.0, 3),
+        efficiency_pct=eff_label,
         drains_per_hour=neg_drains,
         max_drain_per_hour=max(neg_drains, default=0.0),
+        dorm_single_target_bonus=round(best_single, 3),
     )
 
 
