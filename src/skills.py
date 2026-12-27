@@ -1,8 +1,13 @@
-"""Structured metadata and parsing helpers for Arknights Trading Post and Factory skills."""
+"""Structured metadata and parsing helpers for Arknights RIIC base skills."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.roster import ActiveSkill
 
 # Self morale drain modifiers (applied only to the operator owning the skill)
 SELF_DRAIN_MODS: dict[str, float] = {
@@ -140,9 +145,458 @@ TRADING_TAILORING_HIGH: frozenset[str] = frozenset({
 })
 
 
+# Exact Arknights RIIC facility & operator group constants (verified from game data)
+OPERATION_PLATFORM_NAMES: frozenset[str] = frozenset({
+    "Lancet-2",
+    "Castle-3",
+    "THRM-EX",
+    "'Justice Knight'",
+    "Friston-3",
+    "PhonoR-0",
+    "CONFESS-47",
+    "GALLUS²",
+})
+
+SOUBO_ADVENTURERS_NAMES: frozenset[str] = frozenset({
+    "Kirin R Yato",
+    "Rathalos S Noir Corne",
+    "Terra Research Commission",
+})
+
+KNIGHT_OPERATOR_NAMES: frozenset[str] = frozenset({
+    "Gravel",
+    "Blemishine",
+    "Nearl",
+    "Nearl the Radiant Knight",
+    "Whislash",
+    "Wild Mane",
+    "Flametail",
+    "Ashlock",
+    "Fartooth",
+    "Młynar",
+    "Viviana",
+    "Degenbrecher",
+})
+
+POWER_PLANT_ELECTRICITY: dict[int, int] = {1: 60, 2: 130, 3: 270}
+STANDARD_ROOM_ELECTRICITY: dict[int, int] = {1: 10, 2: 30, 3: 60}
+WORKSHOP_ELECTRICITY: dict[int, int] = {1: 10, 2: 10, 3: 10}
+DORM_ELECTRICITY: dict[int, int] = {1: 10, 2: 20, 3: 30, 4: 45, 5: 65}
+DORM_RECOVERY_BY_LEVEL: dict[int, float] = {1: 2.0, 2: 2.3, 3: 2.6, 4: 3.0, 5: 3.5}
+HIRE_EXTRA_SLOTS_BY_LEVEL: dict[int, int] = {1: 0, 2: 1, 3: 2}
+
+# Regex helpers for auto-parsing scalar skills across non-TP/Factory facilities
+_RE_PCT = re.compile(r"([+-]?\d+(?:\.\d+)?)\s*%")
+_RE_SELF_DRAIN_WORDS = re.compile(
+    r"(?:self|own)\s+morale\s+(?:consumed|loss)\s+per\s+hour\s*([+-]?\d+(?:\.\d+)?)", re.I
+)
+_RE_MORALE_CONSUMED = re.compile(
+    r"morale\s+consumed\s+(?:per|each)\s+hour\s+(?:by\s+)?([+-]?\d+(?:\.\d+)?)", re.I
+)
+_RE_MORALE_RECOVERED_SELF = re.compile(
+    r"self\s+morale\s+recovered(?:\s+per\s+hour)?\s*\+?(\d+(?:\.\d+)?)", re.I
+)
+_RE_MORALE_RESTORES = re.compile(
+    r"restores?\s*\+?(\d+(?:\.\d+)?)\s*morale\s+per\s+hour", re.I
+)
+_RE_MORALE_RECOVER_ALL = re.compile(
+    r"recover\s*\+?(\d+(?:\.\d+)?)\s*morale\s+per\s+hour", re.I
+)
+_RE_MORALE_INCREASES = re.compile(
+    r"increases?\s+(?:the\s+)?morale(?:\s+recovery\s+per\s+hour)?[^.]*?\+(\d+(?:\.\d+)?)", re.I
+)
+
+
+@dataclass(frozen=True)
+class BaseTokens:
+    """Shared cross-facility token & buff ledger computed once per shift."""
+
+    # Global & faction Control Center / Power production buffs
+    cc_global_tp_eff: float = 0.0
+    cc_global_fac_eff: float = 0.0
+    cc_global_gold_eff: float = 0.0
+    cc_blacksteel_fac_eff: float = 0.0
+    cc_pinus_exp_eff: float = 0.0
+    cc_pinus_gold_eff: float = 0.0
+    cc_knight_fac_eff: float = 0.0
+    cc_glasgow_tp_eff: float = 0.0
+    cc_siracusa_tp_eff: float = 0.0
+    cc_kjerag_tp_eff: float = 0.0
+    cc_kjerag_tp_limit: int = 0
+    cc_kjerag_3op_tp_eff: float = 0.0
+    cc_hoederer_tp_limit: int = 0
+    cc_other_room_drain_mod: float = 0.0
+    cc_dorm_all_rec: float = 0.0
+    wild_mane_fac_eff: float = 0.0
+
+    # Facility & cross-base counters
+    effective_power_plants: int = 0
+    power_operation_platforms: int = 0
+    perception_info: int = 0
+    worldly_plight: int = 0
+    intelligence_reserve: int = 0
+    passion: int = 0
+    blacksteel_in_base: int = 0
+    sui_non_dorm: int = 0
+    abyssal_in_base: int = 0
+    total_dorm_levels: int = 0
+    dorm_operators_count: int = 0
+    reception_level: int = 0
+    office_extra_slots: int = 0
+    drone_speed_bonus_pct: float = 0.0
+
+    # Active flags
+    full_base_active: bool = False
+    gladiia_cc_active: bool = False
+
+
+@dataclass(frozen=True)
+class ControlSkillInfo:
+    cc_all_drain_mod: float = 0.0
+    self_drain_mod: float = 0.0
+    global_tp_eff: float = 0.0
+    global_fac_eff: float = 0.0
+    dorm_all_rec: float = 0.0
+    other_room_drain_mod: float = 0.0
+    special_tag: str = ""
+
+
+@dataclass(frozen=True)
+class PowerSkillInfo:
+    drone_speed_pct: float = 0.0
+    self_drain_mod: float = 0.0
+    special_tag: str = ""
+
+
+@dataclass(frozen=True)
+class OfficeSkillInfo:
+    contact_speed_pct: float = 0.0
+    self_drain_mod: float = 0.0
+    special_tag: str = ""
+
+
+@dataclass(frozen=True)
+class ReceptionSkillInfo:
+    clue_speed_pct: float = 0.0
+    self_drain_mod: float = 0.0
+    special_tag: str = ""
+
+
+@dataclass(frozen=True)
+class DormSkillInfo:
+    all_rec_per_hr: float = 0.0
+    single_rec_per_hr: float = 0.0
+    self_rec_per_hr: float = 0.0
+    excludes_other_rec: bool = False
+    is_morale_swap: bool = False
+    special_tag: str = ""
+
+
+def parse_control_skill(sk: ActiveSkill) -> ControlSkillInfo:
+    """Parse a Control Center skill tier into scalar effects + special synergy tag."""
+    bid = sk.buff_id
+    desc = sk.description
+    dl = desc.lower()
+
+    cc_all_drain_mod = 0.0
+    self_drain_mod = 0.0
+    global_tp_eff = 0.0
+    global_fac_eff = 0.0
+    dorm_all_rec = 0.0
+    other_room_drain_mod = 0.0
+    special_tag = ""
+
+    if bid in ("control_tra_spd[000]", "control_tra_spd[010]", "control_tra_spd[020]", "control_tra_spd[030]"):
+        global_tp_eff = 7.0
+        special_tag = "global_tp_7"
+    elif bid in ("control_prod_spd[000]", "control_prod_spd[1000]"):
+        global_fac_eff = 2.0
+        special_tag = "global_fac_2"
+    elif bid == "control_token_tra_spd[000]":
+        special_tag = "soubo_global_tp_7"
+    elif bid == "control_token_prod_spd2[000]":
+        special_tag = "soubo_global_fac_2"
+    elif bid == "control_token_prod_spd3[000]":
+        special_tag = "lgd_global_fac_3"
+    elif bid == "control_token_prod_spd[000]":
+        special_tag = "pudding_overclock"
+    elif bid == "control_tra_limit&spd[000]":
+        special_tag = "gnosis_karlan"
+    elif bid == "control_tra_limit&spd3[000]":
+        special_tag = "reignfrost_karlan"
+    elif bid == "control_tra_limit&spd[010]":
+        special_tag = "delphine_glasgow"
+    elif bid == "control_tra_limit&spd2[000]":
+        special_tag = "umiri_siracusa"
+    elif bid in ("control_meeting&ord[000]", "control_meeting&ord[001]"):
+        special_tag = "wisadel_conspirator"
+    elif bid == "control_mp_expand_double[000]":
+        other_room_drain_mod = -0.10
+        special_tag = "wisadel_babel"
+    elif bid == "control_mp_lonely[000]":
+        other_room_drain_mod = -0.10
+        special_tag = "mlynar_business"
+    elif bid == "control_mp_bd_cost_expand[000]":
+        other_room_drain_mod = -0.05
+        special_tag = "chongyue_solitary"
+    elif bid == "control_mp_cost&bd_up[000]":
+        self_drain_mod = 0.5
+        special_tag = "chongyue_wp"
+    elif bid == "control_costToBD[000]":
+        special_tag = "ling_morale_bd"
+    elif bid == "control_facCostReset[000]":
+        special_tag = "ling_sui_reset"
+    elif bid == "control_mp_cost&bd1[000]":
+        cc_all_drain_mod = -0.05
+        special_tag = "dusk_wp"
+    elif bid == "control_mp_cost&bd2[000]":
+        self_drain_mod = -0.5
+        special_tag = "dusk_pi"
+    elif bid == "control_mp_cost&faction[990]":
+        special_tag = "rainbow_cc_rec"
+    elif bid == "control_mp_bd[000]":
+        special_tag = "ash_intel"
+    elif bid == "control_mp_cost&faction[030]":
+        special_tag = "gnosis_cc_rec"
+    elif bid == "control_mp_psk[000]":
+        special_tag = "flametail_pinus"
+    elif bid == "control_prod_fraction[000]":
+        special_tag = "viviana_knight"
+    elif bid == "control_bd_spd[000]":
+        self_drain_mod = 0.5
+        special_tag = "jessica_alt_blacksteel"
+    elif bid == "control_pow_bot[000]":
+        special_tag = "eunectes_power_bot"
+    elif bid == "control_mp_aegir1[000]":
+        special_tag = "gladiia_tide"
+    elif bid in ("control_mp_aegir2[000]", "control_mp_aegir2[010]"):
+        cc_all_drain_mod = -0.05
+        special_tag = "gladiia_group_hunt"
+    elif bid == "control_dorm_bd[000]":
+        special_tag = "uika_passion"
+    elif bid == "control_dorm_rec2[000]":
+        dorm_all_rec = 0.05
+        special_tag = "uika_dorm_rec"
+    elif bid in ("control_dorm_rec[000]", "control_dorm_rec[001]", "control_dorm_rec[002]"):
+        dorm_all_rec = 0.05
+    elif bid == "control_hire_spd&bd[000]":
+        special_tag = "umiri_passion"
+    elif bid == "control_meeting_spd&bd[000]":
+        special_tag = "nyamu_passion"
+    elif bid == "control_mp_bd&trade[000]":
+        special_tag = "mutsumi_passion_tp"
+    elif bid in ("control_prod_bd_spd[000]", "control_prod_bd_spd[010]"):
+        special_tag = "sakiko_passion_gold"
+    elif bid == "control_mp_cost&bd3[000]":
+        special_tag = "sakiko_passion_drain"
+    elif bid == "control_mp_cost_reset[000]":
+        special_tag = "mutsumi_reset_sakiko"
+    elif bid == "control_mp&meet_spd[000]":
+        special_tag = "nyamu_sakiko_drain"
+    elif bid == "control_prod_tra_spd[000]":
+        special_tag = "wang_expedience"
+    elif bid == "control_clue_cost[000]":
+        cc_all_drain_mod = 1.5
+    elif bid == "control_clue_cost[010]":
+        cc_all_drain_mod = 0.5
+    elif bid == "control_clue_cost&faction[990]":
+        special_tag = "ela_cc_drain_others"
+    elif bid == "control_allCost_condChar[000]":
+        special_tag = "lee_aak_rec"
+    elif bid in ("control_mp_cost_double[000]", "control_mp_cost_double[001]"):
+        special_tag = "civilight_amiya_rec"
+    else:
+        if "control center" in dl and ("all operators in the control center" in dl or "operators assigned to the control center" in dl):
+            if "-0.05" in desc or "+0.05" in desc:
+                cc_all_drain_mod = -0.05
+        m_self = _RE_SELF_DRAIN_WORDS.search(desc)
+        if m_self:
+            self_drain_mod = float(m_self.group(1))
+
+    return ControlSkillInfo(
+        cc_all_drain_mod=cc_all_drain_mod,
+        self_drain_mod=self_drain_mod,
+        global_tp_eff=global_tp_eff,
+        global_fac_eff=global_fac_eff,
+        dorm_all_rec=dorm_all_rec,
+        other_room_drain_mod=other_room_drain_mod,
+        special_tag=special_tag,
+    )
+
+
+def parse_power_skill(sk: ActiveSkill) -> PowerSkillInfo:
+    """Parse a Power Plant skill tier into drone recovery % and morale drain."""
+    bid = sk.buff_id
+    desc = sk.description
+    drone_pct = float(sk.base_efficiency)
+    self_drain_mod = 0.0
+    special_tag = ""
+
+    if drone_pct == 0.0:
+        m = _RE_PCT.search(desc)
+        if m and "drone" in desc.lower():
+            drone_pct = float(m.group(1))
+
+    if bid == "power_count[000]":
+        special_tag = "greyy_power_count"
+    elif bid == "power_rec_drone[000]":
+        special_tag = "greyy_max_drone"
+        drone_pct = 0.0
+    elif bid == "power_prod_spd_P[000]":
+        special_tag = "justice_knight_wild_mane"
+    elif bid == "power_rec_spd_ext&tag[000]":
+        special_tag = "gallus_bot_bonus"
+    elif bid == "power_rec_spd&cost[000]":
+        m = _RE_MORALE_CONSUMED.search(desc)
+        self_drain_mod = float(m.group(1)) if m else -0.52
+    elif bid == "power_rec_spd_P[000]":
+        special_tag = "friston_kaltsit"
+    elif bid == "power_rec_spd_P[001]":
+        special_tag = "phonor_logos"
+    elif bid == "power_rec_spd_ext&faction[000]":
+        special_tag = "confess_laterano"
+    else:
+        m = _RE_MORALE_CONSUMED.search(desc)
+        if m:
+            self_drain_mod = float(m.group(1))
+
+    return PowerSkillInfo(
+        drone_speed_pct=drone_pct,
+        self_drain_mod=self_drain_mod,
+        special_tag=special_tag,
+    )
+
+
+def parse_office_skill(sk: ActiveSkill) -> OfficeSkillInfo:
+    """Parse an HR Office skill tier into contacting speed % and morale drain."""
+    bid = sk.buff_id
+    desc = sk.description
+    speed_pct = float(sk.base_efficiency)
+    self_drain_mod = 0.0
+    special_tag = ""
+
+    if speed_pct == 0.0 and ("contacting speed" in desc.lower() or "networking resources" in desc.lower()):
+        m = _RE_PCT.search(desc)
+        if m:
+            speed_pct = float(m.group(1))
+
+    if bid == "hire_spd_bd_n1[000]":
+        special_tag = "whisperain_pi"
+    elif bid == "hire_spd_bd_n1_n1[100]":
+        special_tag = "whisperain_mf"
+    elif bid == "hire_spd_bd_n1_n1[200]":
+        special_tag = "mulberry_wp"
+    elif bid == "hire_spd_blitz[000]":
+        special_tag = "blitz_intel"
+    elif bid == "hire_spd&clue[101]":
+        special_tag = "mr_nothing_clue"
+
+    m = _RE_MORALE_CONSUMED.search(desc)
+    if m:
+        self_drain_mod = float(m.group(1))
+
+    return OfficeSkillInfo(
+        contact_speed_pct=speed_pct,
+        self_drain_mod=self_drain_mod,
+        special_tag=special_tag,
+    )
+
+
+def parse_reception_skill(sk: ActiveSkill) -> ReceptionSkillInfo:
+    """Parse a Reception Room skill tier into clue search speed % and morale drain."""
+    bid = sk.buff_id
+    desc = sk.description
+    clue_pct = float(sk.base_efficiency)
+    self_drain_mod = 0.0
+    special_tag = ""
+
+    if clue_pct == 0.0 and "clue" in desc.lower() and "speed" in desc.lower():
+        m = _RE_PCT.search(desc)
+        if m:
+            clue_pct = float(m.group(1))
+
+    if bid == "meet_spd_bd[000]":
+        special_tag = "iana_intel"
+    elif bid == "meet_spd_bd[002]":
+        special_tag = "chen_alter_wp"
+    elif bid == "meet_spd_hast[000]":
+        special_tag = "ines_ramp"
+    elif bid in ("meet_spd&sami[100]", "meet_spd&sami[110]"):
+        special_tag = "surfer_blacksteel"
+
+    m_self = _RE_SELF_DRAIN_WORDS.search(desc)
+    if m_self:
+        self_drain_mod = float(m_self.group(1))
+    else:
+        m = _RE_MORALE_CONSUMED.search(desc)
+        if m:
+            self_drain_mod = float(m.group(1))
+
+    return ReceptionSkillInfo(
+        clue_speed_pct=clue_pct,
+        self_drain_mod=self_drain_mod,
+        special_tag=special_tag,
+    )
+
+
+def parse_dorm_skill(sk: ActiveSkill) -> DormSkillInfo:
+    """Parse a Dormitory skill tier into all/single/self recovery modifiers."""
+    bid = sk.buff_id
+    desc = sk.description
+    dl = desc.lower()
+
+    all_rec = 0.0
+    single_rec = 0.0
+    self_rec = 0.0
+    excludes_other = bid == "dorm_recExcludeOther[000]" or "cannot gain morale recovery from any other source" in dl
+    is_swap = bid == "dorm_exchangeAp[000]" or "swaps morale with" in dl
+    special_tag = ""
+
+    if bid == "dorm_rec_bd_n1[000]":
+        special_tag = "iris_pi"
+    elif bid == "dorm_rec_bd_n1_n2[000]":
+        all_rec = 0.1
+        special_tag = "iris_dreamland"
+    elif bid == "dorm_rec_bd_n1[100]":
+        special_tag = "czerny_pi"
+    elif bid == "dorm_rec_bd_n1_n3[000]":
+        single_rec = 0.65
+        special_tag = "czerny_measure"
+    elif bid == "dorm_rec_all&group[000]":
+        special_tag = "yu_sui_dorm"
+    elif bid == "dorm_rec_toone[000]":
+        special_tag = "morgan_siege"
+    elif is_swap:
+        special_tag = "fiammetta_swap"
+    elif excludes_other:
+        self_rec = 2.0
+        special_tag = "fiammetta_self"
+    else:
+        if "to all operators" in dl or "all operators assigned to that dormitory" in dl or "all operators in that dormitory" in dl:
+            m = _RE_MORALE_RESTORES.search(desc) or _RE_MORALE_RECOVER_ALL.search(desc) or _RE_MORALE_INCREASES.search(desc)
+            if m:
+                all_rec = float(m.group(1))
+        if "another operator" in dl:
+            m = _RE_MORALE_RESTORES.search(desc)
+            if m:
+                single_rec = float(m.group(1))
+        m_self = _RE_MORALE_RECOVERED_SELF.search(desc)
+        if m_self:
+            self_rec = float(m_self.group(1))
+
+    return DormSkillInfo(
+        all_rec_per_hr=all_rec,
+        single_rec_per_hr=single_rec,
+        self_rec_per_hr=self_rec,
+        excludes_other_rec=excludes_other,
+        is_morale_swap=is_swap,
+        special_tag=special_tag,
+    )
+
+
 @dataclass(frozen=True)
 class BaseContext:
-    """Global context across the modeled facilities (Trading Posts + Factories)."""
+    """Global context across modeled facilities (TP + Factories, plus optional full-base tokens)."""
 
     num_trading_posts: int
     num_gold_factories: int
@@ -154,6 +608,7 @@ class BaseContext:
     num_houei_in_trading: int
     total_gold_production_lines: int
     avg_orders_queued: float = 1.0
+    tokens: BaseTokens = field(default_factory=BaseTokens)
 
 
 def skill_applies_to_product(targets: tuple[str, ...], product: str) -> bool:

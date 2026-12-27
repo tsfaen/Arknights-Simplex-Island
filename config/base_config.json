@@ -143,6 +143,15 @@
       }
     ]
   },
+  "full_base_defaults": {
+    "control_level": 5,
+    "power_levels": [3, 3],
+    "office_level": 3,
+    "reception_level": 3,
+    "workshop_level": 3,
+    "training_level": 3,
+    "dorm_levels": [1, 1, 1, 1]
+  },
   "summary": {
     "total_trading_posts": 2,
     "total_trading_slots": 6,
