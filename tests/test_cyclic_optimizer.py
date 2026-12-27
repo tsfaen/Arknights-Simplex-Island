@@ -1,4 +1,4 @@
-"""Unit and integration tests for Stage 3A cyclic 3-shift optimizer (3x12h & 3x8h)."""
+"""Unit and integration tests for cyclic 3-shift full-base optimization and 20-slot Dormitory cap."""
 
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ def _all_e2_roster(db: dict[str, dict]) -> list[OwnedOperator]:
     return ops
 
 
-class CyclicStage3ATests(unittest.TestCase):
+class CyclicOptimizerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         with CONFIG_PATH.open("r", encoding="utf-8") as f:

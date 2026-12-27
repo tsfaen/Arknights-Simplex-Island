@@ -1,4 +1,4 @@
-"""Stage 0 unit tests: full-base skill parsers, Power validation, BaseTokens & exact simulator."""
+"""Unit tests for full-base skill parsers, Power validator, and exact simulator."""
 
 from __future__ import annotations
 
@@ -46,7 +46,7 @@ def _make_op(db: dict[str, dict], name: str, elite: int = 2, level: int = 30) ->
     raise KeyError(name)
 
 
-class FullBaseStage0Tests(unittest.TestCase):
+class FullBaseSkillsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         with CONFIG_PATH.open("r", encoding="utf-8") as f:

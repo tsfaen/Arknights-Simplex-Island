@@ -1,4 +1,4 @@
-"""Unit and integration tests for Stage 2 Office, Reception, and Dormitory token chains."""
+"""Unit and integration tests for Office, Reception, and Dormitory cross-room token chains."""
 
 from __future__ import annotations
 
@@ -94,7 +94,7 @@ def _generic_fillers(db: dict[str, dict], exclude: set[str], count: int) -> list
     return out
 
 
-class FullBaseStage2Tests(unittest.TestCase):
+class FullBaseCrossRoomTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         with CONFIG_PATH.open("r", encoding="utf-8") as f:

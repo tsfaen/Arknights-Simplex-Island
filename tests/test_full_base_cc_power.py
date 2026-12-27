@@ -1,4 +1,4 @@
-"""Unit and integration tests for Stage 1 hybrid regime + MILP full-base optimizer."""
+"""Integration tests for Control Center and Power Plant MILP optimization."""
 
 from __future__ import annotations
 
@@ -74,7 +74,7 @@ def _all_e2_roster(db: dict[str, dict]) -> list[OwnedOperator]:
     return ops
 
 
-class FullBaseStage1Tests(unittest.TestCase):
+class FullBaseCCPowerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         with CONFIG_PATH.open("r", encoding="utf-8") as f:
