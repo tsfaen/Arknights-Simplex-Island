@@ -12,9 +12,17 @@ from src.evaluator import (
     evaluate_full_shift,
 )
 from src.full_base_optimizer import (
+    _clean_full_base_context,
     _collect_stage1_syn_flags,
+    _compute_stage2_team_extras,
+    _evaluate_stage2_regime,
+    _evaluate_team_candidate_full,
+    _make_dummy_dorm_op,
+    _pack_dormitories,
     generate_cc_power_regimes,
     generate_room_teams_full,
+    generate_stage2_regimes,
+    optimize_two_shifts_stage2,
 )
 from src.layout import build_full_base_config
 from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
@@ -334,6 +342,154 @@ class FullBaseInvariantTests(unittest.TestCase):
                         places=4,
                         msg=f"Drain mismatch in {reg.name}/{fid}: {[o.name for o in tc.operators]}",
                     )
+
+    def test_stage2_surrogate_and_dorm_disjointness_invariants(self) -> None:
+        syn_flags = _collect_stage1_syn_flags(self.all_ops)
+        regs = generate_stage2_regimes(self.all_ops, self.cfg_243, max_regimes=6)
+        fac_by_id = {
+            f["id"]: f
+            for f in self.cfg_243["facilities"]["trading_posts"] + self.cfg_243["facilities"]["factories"]
+        }
+        power_ids = [p["id"] for p in self.cfg_243["facilities"]["power_plants"]]
+        dorm_defs = self.cfg_243["facilities"]["dormitories"]
+
+        # Verify isolated Stage 2 TeamCandidate matches evaluate_full_shift with exact assumed dorm count
+        for reg in regs[:3]:
+            dedicated = [op for ops in reg.dorm_token_ops.values() for op in ops]
+            filler_need = max(0, reg.assumed_dorm_count - len(dedicated))
+            base_assign: dict[str, tuple[OwnedOperator, ...]] = {
+                "control": reg.cc_ops,
+                "office": reg.office_ops,
+                "reception": reg.reception_ops,
+            }
+            for pid in power_ids:
+                base_assign[pid] = reg.power_assignments.get(pid, ())
+            for d_def in dorm_defs:
+                base_assign[d_def["id"]] = reg.dorm_token_ops.get(d_def["id"], ())
+
+            dummies = [_make_dummy_dorm_op(i) for i in range(filler_need)]
+            packed = _pack_dormitories(dorm_defs, dedicated, dummies, max_total_override=reg.assumed_dorm_count)
+            base_assign.update(packed)
+
+            for fid in ("tp_1", "fac_1", "fac_3"):
+                fac = fac_by_id[fid]
+                teams = generate_room_teams_full(
+                    self.all_ops,
+                    fac,
+                    reg.tokens,
+                    self.cfg_243,
+                    syn_flags,
+                    excluded_ids=reg.reserved_ids,
+                    duration_hours=24.0,
+                    max_teams=80,
+                    regime_elite_facs=reg.regime_elite_facs,
+                    regime_sui_facs=reg.regime_sui_facs,
+                )
+                for tc in teams[:10]:
+                    assign = dict(base_assign)
+                    assign[fid] = tc.operators
+                    ev = evaluate_full_shift(assign, self.cfg_243, duration_hours=24.0).rooms[fid]
+                    self.assertAlmostEqual(tc.lmd_per_hour, ev.lmd_per_hour, places=2, msg=f"{reg.name}/{fid}")
+                    self.assertAlmostEqual(tc.gold_prod_per_hour, ev.gold_produced_per_hour, places=3, msg=f"{reg.name}/{fid}")
+                    self.assertAlmostEqual(tc.exp_per_hour, ev.exp_per_hour, places=2, msg=f"{reg.name}/{fid}")
+                    self.assertAlmostEqual(tc.max_drain, ev.max_drain_per_hour, places=4, msg=f"{reg.name}/{fid}")
+
+        # Verify Stage2TeamExtras cross-room deltas match evaluate_full_shift exactly
+        by_name = {op.name: op for op in self.all_ops}
+        eun_reg = next(r for r in regs if r.name.startswith("automation_eunectes"))
+        eun_ded = [op for ops in eun_reg.dorm_token_ops.values() for op in ops]
+        eun_dummies = [_make_dummy_dorm_op(i) for i in range(max(0, eun_reg.assumed_dorm_count - len(eun_ded)))]
+        eun_packed = _pack_dormitories(dorm_defs, eun_ded, eun_dummies, max_total_override=eun_reg.assumed_dorm_count)
+        tp_combo = (by_name["Ebenholz"], by_name["Proviso"], by_name["Shamare"])
+        fac_combo = (by_name["Rosmontis"], by_name["Aroma"], by_name["Gravel"])
+        eun_ctx = _clean_full_base_context(self.cfg_243, eun_reg.tokens, eun_reg.regime_elite_facs, eun_reg.regime_sui_facs)
+        re_assign: dict[str, tuple[OwnedOperator, ...]] = {
+            "control": eun_reg.cc_ops,
+            "office": eun_reg.office_ops,
+            "reception": eun_reg.reception_ops,
+            **eun_reg.power_assignments,
+            **eun_packed,
+            "tp_1": tp_combo,
+            "fac_1": fac_combo,
+        }
+        for dur in (24.0, 20.0):
+            tc_tp = _evaluate_team_candidate_full(fac_by_id["tp_1"], tp_combo, eun_ctx, self.cfg_243, dur)
+            tc_fac = _evaluate_team_candidate_full(fac_by_id["fac_1"], fac_combo, eun_ctx, self.cfg_243, dur)
+            ex_tp = _compute_stage2_team_extras(
+                [tc_tp], fac_by_id["tp_1"], eun_reg.tokens, self.cfg_243, dur, eun_reg.regime_elite_facs, eun_reg.regime_sui_facs
+            )[tc_tp.op_ids]
+            ex_fac = _compute_stage2_team_extras(
+                [tc_fac], fac_by_id["fac_1"], eun_reg.tokens, self.cfg_243, dur, eun_reg.regime_elite_facs, eun_reg.regime_sui_facs
+            )[tc_fac.op_ids]
+            ev_re = evaluate_full_shift(re_assign, self.cfg_243, duration_hours=dur)
+            self.assertAlmostEqual(tc_tp.lmd_per_hour + ex_tp.eben_from_ros_lmd, ev_re.rooms["tp_1"].lmd_per_hour, places=3)
+            self.assertAlmostEqual(
+                tc_tp.gold_cons_per_hour + ex_tp.eben_from_ros_gold_cons,
+                ev_re.rooms["tp_1"].gold_consumed_per_hour,
+                places=3,
+            )
+            self.assertAlmostEqual(
+                tc_fac.gold_lmd_equiv_per_hour + ex_fac.ros_from_eben_gold_lmd_eq,
+                ev_re.rooms["fac_1"].gold_lmd_equiv_per_hour,
+                places=3,
+            )
+
+        # Mr. Nothing -> Shu/Jieyun WP delta under a Mulberry non-Chongyue regime
+        wp_reg = _evaluate_stage2_regime(
+            "inv_mulberry_clean",
+            (by_name["Swire"], by_name["Hoshiguma the Breacher"]),
+            {pid: () for pid in power_ids},
+            (by_name["Mulberry"],),
+            (),
+            [],
+            20,
+            self.cfg_243,
+        )
+        wp_dummies = [_make_dummy_dorm_op(i) for i in range(wp_reg.assumed_dorm_count)]
+        wp_packed = _pack_dormitories(dorm_defs, [], wp_dummies, max_total_override=wp_reg.assumed_dorm_count)
+        nothing_tp = (by_name["Mr. Nothing"],)
+        sui_fac = (by_name["Shu"], by_name["Jieyun"])
+        wp_ctx = _clean_full_base_context(self.cfg_243, wp_reg.tokens, wp_reg.regime_elite_facs, wp_reg.regime_sui_facs)
+        tc_wp_fac = _evaluate_team_candidate_full(fac_by_id["fac_1"], sui_fac, wp_ctx, self.cfg_243, 24.0)
+        ex_wp_fac = _compute_stage2_team_extras(
+            [tc_wp_fac], fac_by_id["fac_1"], wp_reg.tokens, self.cfg_243, 24.0, wp_reg.regime_elite_facs, wp_reg.regime_sui_facs
+        )[tc_wp_fac.op_ids]
+        wp_assign: dict[str, tuple[OwnedOperator, ...]] = {
+            "control": wp_reg.cc_ops,
+            "office": wp_reg.office_ops,
+            "reception": (),
+            **wp_reg.power_assignments,
+            **wp_packed,
+            "tp_1": nothing_tp,
+            "fac_1": sui_fac,
+        }
+        ev_wp = evaluate_full_shift(wp_assign, self.cfg_243, duration_hours=24.0)
+        self.assertGreater(ex_wp_fac.wp_from_nothing_gold_lmd_eq, 0.0)
+        self.assertAlmostEqual(
+            tc_wp_fac.gold_lmd_equiv_per_hour + ex_wp_fac.wp_from_nothing_gold_lmd_eq,
+            ev_wp.rooms["fac_1"].gold_lmd_equiv_per_hour,
+            places=3,
+        )
+
+        # Verify full two-shift Stage 2 output respects dorm caps & same-shift working-vs-dorm disjointness
+        res = optimize_two_shifts_stage2(self.all_ops, self.cfg_243, mode="cycle_avg")
+        self.assertTrue(res.steady_state_feasible)
+        active_ids = (
+            {f["id"] for f in self.cfg_243["facilities"]["trading_posts"]}
+            | {f["id"] for f in self.cfg_243["facilities"]["factories"]}
+            | set(power_ids)
+            | {"control", "office", "reception"}
+        )
+        for sh_label, sh in (("A", res.shift_a), ("B", res.shift_b)):
+            work_ids = {op.char_id for fid in active_ids for op in sh.rooms[fid].operators}
+            dorm_ids: set[str] = set()
+            for d_def in dorm_defs:
+                d_ops = sh.rooms[d_def["id"]].operators
+                self.assertLessEqual(len(d_ops), int(d_def["max_operators"]), msg=f"Shift {sh_label} {d_def['id']} over cap")
+                for op in d_ops:
+                    self.assertNotIn(op.char_id, work_ids, msg=f"Shift {sh_label}: {op.name} in both work and dorm")
+                    self.assertNotIn(op.char_id, dorm_ids, msg=f"Shift {sh_label}: {op.name} duplicated in dorms")
+                    dorm_ids.add(op.char_id)
 
 
 if __name__ == "__main__":

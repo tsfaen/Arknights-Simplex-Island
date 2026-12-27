@@ -519,7 +519,7 @@ def build_full_base_context(
                 if sk.buff_id == "dorm_rec_bd_n1[000]":
                     perception_info += d_lv
                 elif sk.buff_id == "dorm_rec_bd_n1[100]":
-                    perception_info += total_dorm_levels
+                    perception_info += d_lv
                 elif sk.buff_id == "dorm_bd_num[000]":
                     soundless_resonance += len(d_ops)
                 elif sk.buff_id == "dorm_rec_bd_dungeon[000]":
@@ -564,6 +564,7 @@ def build_full_base_context(
                 soundless_resonance += 15 * office_extra_slots
             elif sk.buff_id in (
                 "hire_spd&clue[100]",
+                "hire_spd&clue[101]",
                 "hire_spd&clue[110]",
                 "hire_spd&clue[120]",
                 "hire_spd&clue[121]",
@@ -787,6 +788,8 @@ def build_full_base_context(
                 cc_clue_speed_strongest = max(cc_clue_speed_strongest, float(min(25, 5 * minos_in_base)))
             elif tag == "zima_alt_ursus_clue":
                 cc_clue_speed_extra += 10.0 * ursus_in_reception
+            elif tag in ("nyamu_passion", "nyamu_sakiko_drain"):
+                cc_clue_speed_strongest = max(cc_clue_speed_strongest, 5.0)
 
     # Order Flow Visualization (Pure Gold lines, including Pozëmka's Durin bonus)
     base_gold_lines = sum(1 for f in fac_list if f["product"] == "F_GOLD")
@@ -1900,11 +1903,15 @@ def evaluate_full_two_shift_schedule(
 
     cc_def = facs.get("control_center")
     cc_id = cc_def["id"] if cc_def else None
+    office_def = facs.get("office")
+    reception_def = facs.get("reception")
     active_ids = (
         {f["id"] for f in facs["trading_posts"]}
         | {f["id"] for f in facs["factories"]}
         | {f["id"] for f in facs.get("power_plants", [])}
         | ({cc_id} if cc_id else set())
+        | ({office_def["id"]} if office_def else set())
+        | ({reception_def["id"]} if reception_def else set())
     )
 
     # Pass 1: determine exact Shift A duration across all active non-dorm rooms
@@ -1968,6 +1975,26 @@ def evaluate_full_two_shift_schedule(
                     if not is_immortal_cc:
                         disjoint_ok = False
                         break
+            if not disjoint_ok:
+                break
+
+    # Verify same-shift working-vs-dormitory disjointness, dorm uniqueness, and dorm slot caps
+    if disjoint_ok:
+        dorm_defs = facs.get("dormitories", [])
+        for shift_assign, active_seen in ((shift_a, set(seen_a.keys())), (shift_b, seen_b)):
+            dorm_seen: set[str] = set()
+            for d_def in dorm_defs:
+                d_ops = shift_assign.get(d_def["id"], ())
+                if len(d_ops) > int(d_def["max_operators"]):
+                    disjoint_ok = False
+                    break
+                for op in d_ops:
+                    if op.char_id in active_seen or op.char_id in dorm_seen:
+                        disjoint_ok = False
+                        break
+                    dorm_seen.add(op.char_id)
+                if not disjoint_ok:
+                    break
             if not disjoint_ok:
                 break
 

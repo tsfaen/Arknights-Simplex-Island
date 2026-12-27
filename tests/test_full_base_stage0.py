@@ -193,7 +193,7 @@ class FullBaseStage0Tests(unittest.TestCase):
 
         # cfg_243 has 4x Lv.5 dorms (total_dorm_levels=20), Lv.3 office (2 extra slots)
         # Dorm ops: Iris + Czerny = 2
-        # PI = Whisperain(20) + Iris(5) + Czerny(20) + Rosmontis(2) + Ebenholz(2) = 49
+        # PI = Whisperain(20) + Iris(5) + Czerny(5, current dorm lv) + Rosmontis(2) + Ebenholz(2) = 34
         assignments = {
             "office": (whisperain,),
             "dorm_1": (iris, czerny),
@@ -201,9 +201,9 @@ class FullBaseStage0Tests(unittest.TestCase):
             "tp_1": (ebenholz,),
         }
         ev = evaluate_full_shift(assignments, self.cfg_243)
-        self.assertEqual(ev.tokens.perception_info, 49)
-        self.assertAlmostEqual(ev.rooms["fac_3"].efficiency_pct, 49.0)
-        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 24.0)  # 49 // 2
+        self.assertEqual(ev.tokens.perception_info, 34)
+        self.assertAlmostEqual(ev.rooms["fac_3"].efficiency_pct, 34.0)
+        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 17.0)  # 34 // 2
 
     def test_worldly_plight_chain(self) -> None:
         chongyue = _make_op(self.db, "Chongyue")
