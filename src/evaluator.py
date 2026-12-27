@@ -131,6 +131,21 @@ class FullTwoShiftEvaluation:
     avg_exp_per_hour: float
     avg_drone_rate_per_hour: float
     objective_per_hour: float
+    shift_a_draining_ops: int = 0
+    shift_b_draining_ops: int = 0
+    dorm_capacity: int = 0
+
+    @property
+    def peak_draining_ops(self) -> int:
+        return max(self.shift_a_draining_ops, self.shift_b_draining_ops)
+
+    @property
+    def dorm_capacity_feasible(self) -> bool:
+        return self.peak_draining_ops <= self.dorm_capacity
+
+    @property
+    def fully_sustainable(self) -> bool:
+        return self.steady_state_feasible and self.dorm_capacity_feasible
 
 
 @dataclass(frozen=True)
@@ -2064,6 +2079,14 @@ def evaluate_full_two_shift_schedule(
             + drone_lmd_value * avg_drone_rate
         )
 
+    shift_a_draining_ops = sum(
+        1 for fid, r in eval_a.rooms.items() if fid in active_ids for d in r.drains_per_hour if d > 1e-9
+    )
+    shift_b_draining_ops = sum(
+        1 for fid, r in eval_b.rooms.items() if fid in active_ids for d in r.drains_per_hour if d > 1e-9
+    )
+    dorm_capacity = sum(int(d["max_operators"]) for d in facs.get("dormitories", []))
+
     return FullTwoShiftEvaluation(
         shift_a=eval_a,
         shift_b=eval_b,
@@ -2081,6 +2104,9 @@ def evaluate_full_two_shift_schedule(
         avg_exp_per_hour=avg_exp,
         avg_drone_rate_per_hour=avg_drone_rate,
         objective_per_hour=objective,
+        shift_a_draining_ops=shift_a_draining_ops,
+        shift_b_draining_ops=shift_b_draining_ops,
+        dorm_capacity=dorm_capacity,
     )
 
 

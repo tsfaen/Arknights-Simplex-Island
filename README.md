@@ -1,32 +1,31 @@
 # Arknights Simplex Island
 
-An exact combinatorial optimization tool and desktop application (prebuilt Windows executable + cross-platform Python GUI/CLI) for Arknights RIIC Base two-shift scheduling, built on **Google OR-Tools** and defaulting to a **2-5-2 Max Right** base layout with full custom facility configuration (`Lv.1`–`Lv.3` Trading Posts and Factories).
+An exact combinatorial optimization tool and desktop application (prebuilt Windows executable + cross-platform Python GUI/CLI) for Arknights RIIC Base scheduling, built on **Google OR-Tools** and defaulting to a **2-5-2 Max Right** base layout with full custom facility configuration (`Lv.1`–`Lv.3` Trading Posts, Factories, Power Plants, and right-side rooms; `Lv.1`–`Lv.5` Dormitories).
 
 > [!NOTE]
-> **Current Scope:** **Simplex Island** currently models and optimizes **only Trading Posts and Factories**, ignoring the Control Center, Power Plants, Dormitories (beyond the configured morale recovery rate), Workshop, Reception Room, Office, Training Room, and external facility buffs. Expanding coverage to the rest of the base is planned for the future.
+> **Current Scope:** **Simplex Island** optimizes the **Control Center, Power Plants, HR Office, Reception Room, Dormitories (token holders + real 20-slot capacity cap), Trading Posts, and Factories** across **2-Shift**, **Cyclic 3×12h**, and **Cyclic 3×8h** schedules (plus a **TP + Factory Only** legacy mode). Workshop crafting, Training Room masteries, and per-Dormitory healer / `Fiammetta` morale-recovery micro-optimization are not yet modeled (dorm recovery uses the configured uniform rate per hour).
 >
 > **Server Coverage:** Operator and base-skill data currently covers the **Global (EN) server only** and does not include CN-only operators yet.
 
 ## How the Optimizer Works
 
-Instead of relying on greedy slot-by-slot picks or local swap heuristics (which can get trapped when multi-operator synergy blocks or Shift A vs. Shift B tradeoffs span multiple rooms), the optimizer models two-shift base scheduling as an **exact Set-Packing Mixed-Integer Linear Program (MILP)** and solves Shift A and Shift B **jointly** to provable optimality.
+Instead of relying on greedy slot-by-slot picks or local swap heuristics (which can get trapped when multi-operator synergy blocks or cross-shift tradeoffs span multiple rooms), **Simplex Island** combines a **hybrid Control Center + Support regime generator** with an **exact Set-Packing Mixed-Integer Linear Program (MILP)** solved by **OR-Tools (`SCIP` / `CBC` / `HiGHS`)**.
 
-1. **Set-Packing MILP Formulation (`OR-Tools` — `SCIP` / `CBC` / `HiGHS`):**
-   - Each feasible 1-, 2-, or 3-operator room team $t$ in shift $s \in \{A, B\}$ and facility template $r$ is represented by a binary decision variable $x_{s,r,t} \in \{0,1\}$, subject to $\sum_t x_{s,r,t} = k_r$ (filling all $k_r$ rooms of template $r$) and $\sum_{s,r,t \ni i} x_{s,r,t} \le 1$ (each operator $i$ works at most one station across Shift A and Shift B).
-   - Because Set-Packing models have a tight linear-programming relaxation, LP-based Branch-and-Cut solvers (`SCIP`, falling back to `CBC` or `HiGHS` via `ortools.linear_solver`) prove global optimality across both shifts in ~1 second for a typical roster.
-2. **Linearizing the Two-Shift Rotation Cycle:**
-   - Shift A runs until the first stationed operator reaches fatigue ($T_A = \min_{i \in A} \frac{24.0}{d_i}$), and Shift B runs until every Shift A operator recovers full morale in the dormitories ($T_B = \frac{24.0}{R_{\text{dorm}}}$).
-   - Because $T_A$ appears in both the numerator and denominator of the cycle-averaged output $\frac{T_A V_A + T_B V_B}{T_A + T_B}$, the raw objective is nonlinear. Conditioning on each discrete attainable Shift A bottleneck drain cap $d_{\text{cap}}$ fixes $T_A$, $T_B$, and the cycle weights $w_A = \frac{T_A}{T_A+T_B}$ and $w_B = \frac{T_B}{T_A+T_B}$ as constants, reducing each subproblem to an exact linear MILP with Shift B sustainability constraints ($`d_j T_B \le \min(24.0, R_{\text{dorm}} T_A)`$) and exact duration integration for time-varying ramp/decay skills (`Ceobe`, `Aroma`, `Totter`, `Waai Fu`).
-3. **Symmetry Breaking, Cross-Room Synergies & Gold Balance:**
-   - **Symmetry Breaking:** Identical facilities of the same type, product, and level (e.g., two Lv.3 Trading Posts, two Lv.2 Pure Gold factories, or two Lv.3 EXP factories) are grouped into single templates (`sum == k_r`), eliminating redundant symmetric room swaps.
-   - **Cross-Room Linear Indicators:** Cross-facility buffs (`Gummy` in TP → `Zima the Raging Tide` in EXP Factory, `Order Flow Visualization` Pure Gold Lines, `Vigil`, `Ines`/`W`, `Ulpianus`) are enforced with linear boolean indicator constraints.
-   - **Balanced Pure Gold Mode:** Under `--gold-mode balanced`, the objective directly maximizes `Actual_LMD_Sold + EXP` (plus a `0.05` tiebreaker on surplus Gold bars) via piecewise-linear constraints so Pure Gold is not double-counted when Trading Posts consume more Gold than Factories produce.
+1. **Full-Base Hybrid Regime + Set-Packing MILP:**
+   - Top Control Center, Power Plant, HR Office, Reception Room, and Dormitory token universes (`Eunectes + Lancet-2`, `Greyy the Lightningbearer`, `Gnosis + SilverAsh the Reignfrost`, `Babel`, `Rainbow Six` immortal CC, `Perception Information` / `Rosmontis`, `Worldly Plight` / Sui, `Soundless Resonance` / `Bassline + Virtuosa`, `Monster Meal` / `Senshi`) are evaluated cleanly through a unified token ledger (`BaseTokens`).
+   - Within each regime, every feasible 1-, 2-, or 3-operator Trading Post and Factory team is modeled as a binary decision variable inside an exact Set-Packing MILP, jointly optimizing shifts while enforcing cross-room linear indicators (`Gummy` ↔ `Zima the Raging Tide`, `Order Flow Visualization`, `Vigil`, `Ines`/`W`, `Ulpianus`, `Rosmontis` ↔ `Ebenholz`, `Mr. Nothing` → `Shu`/`Jieyun`).
+2. **2-Shift Rotation vs. Cyclic 3-Shift (`3×12h` & `3×8h`):**
+   - **2-Shift Rotation:** Shift A runs until the first fatigued operator reaches `0` morale ($T_A = \min_i \frac{24.0}{d_i}$), and Shift B runs until Shift A recovers full morale ($T_B = \frac{24.0}{R_{\text{dorm}}}$). Conditioning on discrete Shift A drain caps linearizes the cycle-averaged objective with exact duration integration for time-varying ramp/decay skills (`Ceobe`, `Aroma`, `Totter`, `Waai Fu`, `Mechanist`).
+   - **Cyclic 3-Shift (`3×12h` / `3×8h`):** Solves all 3 periods jointly with per-operator morale balance constraints, operator reuse across shifts and rooms (up to 2-on/1-off rotation), staggered support teams (`Control Center`, `Power Plants`, `Reception Room`), and an exact **20-slot Dormitory capacity cap** per period. Every candidate schedule is verified by a **10-cycle forward morale simulator** catching both intra-cycle depletion and long-run secular drift.
+3. **Balanced Pure Gold Mode & Production Focus:**
+   - Under `--gold-mode balanced`, piecewise-linear constraints directly maximize `Actual_LMD_Sold + EXP` (plus a `0.05` tiebreaker on surplus Gold bars) so Pure Gold is never double-counted when Trading Posts consume more Gold than Factories produce.
+   - Focus presets (`parity`, `gold`, `exp`) adjust the relative weighting between Pure Gold / LMD and Battle Records (EXP).
 
 ### Why MILP Beats Common Alternatives Here
 
-- **vs. Greedy Room-by-Room / Shift-A-First Heuristics:** Filling rooms greedily ignores how assigning one versatile operator can break a high-value synergy combo in another station or starve Shift B. Solving Shift A and Shift B in one joint model captures every cross-room and cross-shift tradeoff at once.
-- **vs. Local Search / 1-Opt Swaps:** Single-operator swaps get trapped in local optima whenever moving a 2- or 3-operator synergy group (`Vermeil + Cuora + Beanstalk`, `Texas + Lappland`, `Bubble + Vulcan`) would temporarily break the synergy on an intermediate step.
-- **vs. Constraint-Programming / SAT Solvers (e.g., CP-SAT):** While SAT-based solvers excel at complex temporal or disjunctive scheduling, dense Set-Packing problems with continuous-valued objectives have an exceptionally tight linear-programming relaxation — allowing LP-based Branch-and-Cut MILP solvers (`SCIP`, `CBC`, `HiGHS`) to prove global optimality orders of magnitude faster.
+- **vs. Greedy Room-by-Room / Shift-A-First Heuristics:** Filling rooms greedily ignores how assigning one versatile operator breaks a multi-operator synergy in another station or starves rotating shifts. Solving all stations and shifts jointly captures every cross-room and cross-shift tradeoff at once.
+- **vs. Local Search / 1-Opt Swaps:** Single-operator swaps get trapped in local optima whenever moving a 2- or 3-operator synergy group (`Vermeil + Cuora + Beanstalk`, `Texas + Lappland`, `Bubble + Vulcan`) temporarily breaks the synergy on an intermediate step.
+- **vs. Constraint-Programming / SAT Solvers (e.g., CP-SAT):** Dense Set-Packing problems with continuous-valued objectives have an exceptionally tight linear-programming relaxation, allowing LP-based Branch-and-Cut MILP solvers (`SCIP`, `CBC`, `HiGHS`) to prove optimality orders of magnitude faster.
 
 ## Krooster Integration & Credits
 
@@ -34,7 +33,7 @@ This tool integrates directly with **[Krooster](https://krooster.com)**, a commu
 
 1. Maintain your owned operators and Elite/Level promotions on **[krooster.com](https://krooster.com)** and make sure your profile is set to **public**.
 2. Paste your public profile URL (e.g. `https://krooster.com/u/<username>`, or just your Krooster username) into **`SimplexIsland.exe`** or pass `--krooster-url` on the command line.
-3. The built-in converter (`convert_krooster.py`) fetches your public profile's embedded roster payload (`__NEXT_DATA__`), filters to owned operators, maps each `char_id` to its exact English name and unlocked base skills at your current Elite/Level, and writes `config/my_roster.csv` (automatically git-ignored).
+3. The built-in converter (`convert_krooster.py`) fetches your public profile's embedded roster payload (`__NEXT_DATA__`), filters to owned operators, maps each `char_id` to its exact English name and unlocked base skills at your current Elite/Level, and saves it locally. In the desktop GUI, fetched and imported rosters are automatically indexed under `profiles/` (automatically git-ignored) for instant offline reuse — use **Sync from Krooster** anytime you promote new operators.
 4. **Offline Exports:** If you prefer working offline, `convert_krooster.py` and the GUI also accept local Krooster JSON exports as well as manual `.csv`/`.json` roster files.
 
 **Data & Asset Credits:**
@@ -42,23 +41,18 @@ This tool integrates directly with **[Krooster](https://krooster.com)**, a commu
 - **[ArknightsAssets/ArknightsGamedata](https://github.com/ArknightsAssets/ArknightsGamedata)** — Official Global/EN game data tables (`building_data.json`, `character_table.json`, `item_table.json`).
 - **[ArknightsGameResource](https://github.com/yuanyan3060/ArknightsGameResource)** — Closure square avatar icon used for `SimplexIsland.exe`.
 
-## Configurable Base Layouts & Rotation Rules
+## Configurable Base Layouts
 
-**Simplex Island** defaults to the standard **2-5-2 Max Right** layout (`TP [3, 3]`, `Gold [2, 2, 1]`, `EXP [3, 3]`, 17 operator slots per shift — using exact `540/540` Power alongside maxed Lv.3 Workshop/Reception/Office/Training and 4× Lv.1 Dormitories @ `2.0` morale/hr) and lets you configure any other Trading Post, Gold Factory, and EXP Factory counts and individual room levels (`Lv.1`, `Lv.2`, `Lv.3`):
+**Simplex Island** defaults to the standard **2-5-2 Max Right** layout (`TP [3, 3]`, `Gold [2, 2, 1]`, `EXP [3, 3]`, `Power [3, 3]`, `Dorms [1, 1, 1, 1]`, maxed Lv.3 Office/Reception/Workshop/Training — exact `540/540` Power budget and `2.0` morale/hr default dorm recovery) and lets you configure any other facility counts, room levels, and Power budget:
 
-- **GUI:** Defaults to **2-5-2 Max Right (Default)**. Select **Configure...** from **Base Layout** (or click **Configure Base...**) to customize room counts and levels.
-- **CLI:** Defaults to `252_max_right` (`config/base_config.json`). Pass explicit comma-separated levels via `--tp-levels`, `--gold-levels`, and `--exp-levels` (e.g. `--tp-levels 3,3 --gold-levels 3,3 --exp-levels 3,3 --dorm-recovery 3.5` for a 2-4-3 base) to configure a custom base.
-- **Default Config (`config/base_config.json`):** Ships with **2-5-2 Max Right** (`tp_1` & `tp_2` Lv.3; Pure Gold Lv.2, Lv.2, Lv.1; 2× EXP Lv.3; `dorm_recovery_per_hour = 2.0`).
-- **Scope Exclusions:** Control Center and all other facilities (Power Plants, Dormitories, Workshop, Reception Room, Office, Training Room) are ignored, and external facility buffs are excluded.
-- **Two-Shift Rotation Rules:**
-  - **Shift A** runs until the first stationed operator in any Trading Post or Factory reaches `0` morale (`24.0` morale drained), at which point all Shift A operators rotate out to the Dormitories.
-  - **Shift B** runs until every operator from Shift A recovers full morale (`24.0` morale at `dorm_recovery_per_hour`, configurable in [config/base_config.json](config/base_config.json)), at which point Shift A rotates back in.
+- **GUI:** Defaults to **Full Base (Default)**, **3×12h Cyclic (36h)**, and **2-5-2 Max Right (Default)**. Switch **Scope** (`Full Base (Default)` or `TP + Factory Only`), **Schedule** (`3×12h Cyclic (36h)`, `3×8h Cyclic (24h)`, or `2-Shift Rotation`), or open **Configure Base...** to adjust production rooms, Power Plants, Dormitory levels (`Lv.1`–`Lv.5`), and right-side rooms with a live Power budget indicator.
+- **CLI:** Defaults to `--scope full_base --schedule 3x12h` (or `--schedule 2shift` when using `--scope tp_factory`) on `252_max_right` (`config/base_config.json`). Override rooms via `--tp-levels`, `--gold-levels`, `--exp-levels`, `--power-levels`, `--dorm-levels`, `--office-level`, `--reception-level`, `--workshop-level`, and `--training-level`.
 
 ## Quick Start — Desktop GUI (Windows Executable & Cross-Platform Python)
 
 1. **Windows:** Download **`SimplexIsland.exe`** from the **[Latest Release](https://github.com/tsfaen/Arknights-Simplex-Island/releases/latest)** and double-click to launch (Windows-only standalone executable — no Python install needed). **macOS / Linux / from source:** Clone the repo, install dependencies (`pip install -r requirements.txt`), and run `python gui_app.py`.
-2. Paste your public **Krooster profile link** (e.g. `https://krooster.com/u/<username>`, or just your Krooster username) — or browse to a local `.csv`/`.json` roster file.
-3. Keep the default **2-5-2 Max Right (Default)** layout or select **Configure...** (**Configure Base...**), choose **Mode**, **Gold Balance**, **Focus** (`Parity (Default)`, `Gold Focus`, or `EXP Focus`), and **Dorm Recovery**, then click **Fetch & Optimize** to view KPI metrics, Shift A & Shift B station tables, and a copyable report.
+2. Paste your public **Krooster profile link** (e.g. `https://krooster.com/u/<username>`, or just your Krooster username) — or browse to a local `.csv`/`.json` roster file. Once fetched or imported, it is automatically saved in the **Saved Profile** dropdown (`profiles/`, git-ignored) so future runs work offline without re-fetching Krooster; click **Sync from Krooster** to refresh your saved profile after promoting operators.
+3. Choose **Scope**, **Schedule** (`3×12h Cyclic (36h)`, `3×8h Cyclic (24h)`, or `2-Shift Rotation`), **Mode** (2-shift only), **Gold Balance**, **Focus**, **Dorm Recovery**, and **Base Layout**, then click **Optimize** to view KPI cards, per-shift station tabs (including Control Center, Power Plants, HR Office, Reception Room, Trading Posts, Factories, and Dormitories), and a copyable report.
 
 To rebuild the Windows executable (`SimplexIsland.exe`) from source (Windows PowerShell):
 ```powershell
@@ -71,24 +65,27 @@ powershell -ExecutionPolicy Bypass -File scripts/build_exe.ps1
 # Install Python dependencies (Windows / macOS / Linux)
 pip install -r requirements.txt
 
-# One-command fetch from public Krooster URL + convert + optimize
+# One-command fetch from public Krooster URL + convert + optimize (Full Base 3x12h cyclic)
 python optimize_base.py --krooster-url https://krooster.com/u/<username>
 
-# Standalone Krooster converter (accepts profile URL or local JSON export)
-python convert_krooster.py https://krooster.com/u/<username> -o config/my_roster.csv
+# Explicit cyclic 3-shift schedules (exact 20-slot Dormitory cap + 10-cycle morale verification)
+python optimize_base.py --roster config/my_roster.csv --schedule 3x12h
+python optimize_base.py --roster config/my_roster.csv --schedule 3x8h
 
-# Run optimizer on an existing CSV/JSON roster
-python optimize_base.py --roster config/my_roster.csv
+# Legacy Trading Post + Factory only scope (defaults to 2-shift)
+python optimize_base.py --roster config/my_roster.csv --scope tp_factory
 
-# Custom facility layouts and dorm recovery (e.g. 2-4-3 with Lv.5 dorms, or custom levels)
-python optimize_base.py --roster config/my_roster.csv --tp-levels 3,3 --gold-levels 3,3 --exp-levels 3,3 --dorm-recovery 3.5
-python optimize_base.py --roster config/my_roster.csv --tp-levels 3,3 --gold-levels 3,2 --exp-levels 3,2
+# Custom 2-4-3 All Max layout with Lv.5 Dorms (3.5 morale/hr auto-derived from --dorm-levels)
+python optimize_base.py --roster config/my_roster.csv --tp-levels 3,3 --gold-levels 3,3 --exp-levels 3,3 --power-levels 3,3,3 --dorm-levels 5,5,5,5 --schedule 3x12h
 
-# Greedy Shift-A-first mode, self-sustaining Pure Gold balance mode, or Production Focus
-python optimize_base.py --roster config/my_roster.csv --mode greedy_shift_a
+# Greedy Shift-A-first mode (2-shift), balanced Pure Gold mode, or Production Focus
+python optimize_base.py --roster config/my_roster.csv --schedule 2shift --mode greedy_shift_a
 python optimize_base.py --roster config/my_roster.csv --gold-mode balanced
 python optimize_base.py --roster config/my_roster.csv --focus gold
 python optimize_base.py --roster config/my_roster.csv --focus exp
+
+# Export JSON schedule
+python optimize_base.py --roster config/my_roster.csv --schedule 3x12h --output schedule_3x12h.json
 
 # Run test suite
 python -m unittest discover -s tests -v
