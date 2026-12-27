@@ -4,6 +4,8 @@ An exact combinatorial optimization tool and desktop application (prebuilt Windo
 
 > [!NOTE]
 > **Current Scope:** **Simplex Island** currently models and optimizes **only Trading Posts and Factories**, ignoring the Control Center, Power Plants, Dormitories (beyond the configured morale recovery rate), Workshop, Reception Room, Office, Training Room, and external facility buffs. Expanding coverage to the rest of the base is planned for the future.
+>
+> **Server Coverage:** Operator and base-skill data currently covers the **Global (EN) server only** and does not include CN-only operators yet.
 
 ## How the Optimizer Works
 

@@ -276,6 +276,8 @@ class BaseTokens:
     gladiia_cc_active: bool = False
     fiammetta_in_dorm: bool = False
     ebenholz_converts_pi: bool = False
+    logos_in_training: bool = False
+    power_laterano_count: int = 0
     cc_names: frozenset[str] = frozenset()
 
 
@@ -513,6 +515,9 @@ def parse_power_skill(sk: ActiveSkill) -> PowerSkillInfo:
         special_tag = "confess_laterano"
     elif bid == "power_rec_spd&dorm&lv[000]":
         special_tag = "philae_dorm_drone"
+    elif bid == "power_rec_spd&addition[001]":
+        special_tag = "spuria_drone_ramp"
+        drone_pct = 0.0
     else:
         m = _RE_MORALE_CONSUMED.search(desc)
         if m:

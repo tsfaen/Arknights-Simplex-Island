@@ -111,6 +111,28 @@ class FullShiftEvaluation:
     instant_value_per_hour: float
 
 
+@dataclass(frozen=True)
+class FullTwoShiftEvaluation:
+    """Full Shift A + Shift B cycle simulation across all modeled base facilities."""
+
+    shift_a: FullShiftEvaluation
+    shift_b: FullShiftEvaluation
+    shift_a_hours: float
+    shift_b_hours: float
+    cycle_hours: float
+    bottleneck_operators_a: tuple[str, ...]
+    steady_state_feasible: bool
+    max_shift_b_morale_used: float
+    avg_trading_lmd_per_hour: float
+    avg_gold_produced_per_hour: float
+    avg_gold_consumed_per_hour: float
+    avg_net_gold_per_hour: float
+    avg_gold_lmd_equiv_per_hour: float
+    avg_exp_per_hour: float
+    avg_drone_rate_per_hour: float
+    objective_per_hour: float
+
+
 def compute_room_drains(
     room_type: str,
     operators: tuple[OwnedOperator, ...],
@@ -348,6 +370,41 @@ def _compute_cc_drains_internal(
         d = max(0.0, base_drain + cc_all_mod + self_mods[idx])
         drains.append(round(d, 6))
     return (tuple(drains), max(drains))
+
+
+def _compute_power_room_drone_pct(
+    operators: tuple[OwnedOperator, ...],
+    num_power_plants: int,
+    total_dorm_levels: int,
+    cc_names: frozenset[str] | set[str],
+    logos_in_training: bool,
+    power_operation_platforms: int,
+    power_laterano_count: int,
+    duration_hours: float = 24.0,
+) -> float:
+    """Single source of truth for a Power Plant's hourly drone recovery speed bonus (%)."""
+    max_drone_cap = 100 + 50 * num_power_plants
+    drone_pct = 0.0
+    for op in operators:
+        for sk in op.skills_for_room("POWER"):
+            pinfo = parse_power_skill(sk)
+            drone_pct += pinfo.drone_speed_pct
+            tag = pinfo.special_tag
+            if tag == "greyy_max_drone":
+                drone_pct += min(25.0, float(max_drone_cap // 10))
+            elif tag == "friston_kaltsit" and "Kal'tsit" in cc_names:
+                drone_pct += 5.0
+            elif tag == "phonor_logos" and logos_in_training:
+                drone_pct += 5.0
+            elif tag == "gallus_bot_bonus" and power_operation_platforms >= 2:
+                drone_pct += 5.0
+            elif tag == "confess_laterano" and power_laterano_count >= 2:
+                drone_pct += 5.0
+            elif tag == "philae_dorm_drone":
+                drone_pct += 0.5 * total_dorm_levels
+            elif tag == "spuria_drone_ramp":
+                drone_pct += time_avg_linear_ramp(15.0, 1.0, 20.0, duration_hours)
+    return drone_pct
 
 
 def build_full_base_context(
@@ -616,42 +673,22 @@ def build_full_base_context(
         if other_bots == 0:
             effective_power_plants += 1
 
-    # Power Plant drone recovery speed
-    drone_speed_bonus_pct = 0.0
-    max_drone_cap = 100 + 50 * len(power_list)
-    for p_idx, p_ops in enumerate(power_ops_by_room):
-        for op in p_ops:
-            for sk in op.skills_for_room("POWER"):
-                pinfo = parse_power_skill(sk)
-                drone_speed_bonus_pct += pinfo.drone_speed_pct
-                if pinfo.special_tag == "greyy_max_drone":
-                    drone_speed_bonus_pct += min(25.0, float(max_drone_cap // 10))
-                elif pinfo.special_tag == "friston_kaltsit" and "Kal'tsit" in cc_names:
-                    drone_speed_bonus_pct += 5.0
-                elif pinfo.special_tag == "phonor_logos" and any(t.name == "Logos" for t in training_ops):
-                    drone_speed_bonus_pct += 5.0
-                elif pinfo.special_tag == "gallus_bot_bonus":
-                    other_bots = sum(
-                        1
-                        for oi, o_ops in enumerate(power_ops_by_room)
-                        if oi != p_idx
-                        for o in o_ops
-                        if o.name in OPERATION_PLATFORM_NAMES
-                    )
-                    if other_bots > 0:
-                        drone_speed_bonus_pct += 5.0
-                elif pinfo.special_tag == "confess_laterano":
-                    other_lat = sum(
-                        1
-                        for oi, o_ops in enumerate(power_ops_by_room)
-                        if oi != p_idx
-                        for o in o_ops
-                        if o.nation_id == "laterano"
-                    )
-                    if other_lat > 0:
-                        drone_speed_bonus_pct += 5.0
-                elif pinfo.special_tag == "philae_dorm_drone":
-                    drone_speed_bonus_pct += 0.5 * total_dorm_levels
+    # Power Plant drone recovery speed (single source of truth shared with evaluate_power_plant)
+    logos_in_training = any(t.name == "Logos" for t in training_ops)
+    power_laterano_count = sum(1 for p_ops in power_ops_by_room for op in p_ops if op.nation_id == "laterano")
+    drone_speed_bonus_pct = sum(
+        _compute_power_room_drone_pct(
+            p_ops,
+            num_power_plants=len(power_list),
+            total_dorm_levels=total_dorm_levels,
+            cc_names=cc_names,
+            logos_in_training=logos_in_training,
+            power_operation_platforms=power_operation_platforms,
+            power_laterano_count=power_laterano_count,
+            duration_hours=duration_hours,
+        )
+        for p_ops in power_ops_by_room
+    )
 
     # Global & faction CC buffs
     cc_global_tp_eff = 0.0
@@ -821,6 +858,8 @@ def build_full_base_context(
         gladiia_cc_active=gladiia_cc_active,
         fiammetta_in_dorm=fiammetta_in_dorm,
         ebenholz_converts_pi=ebenholz_converts_pi,
+        logos_in_training=logos_in_training,
+        power_laterano_count=power_laterano_count,
         cc_names=frozenset(cc_names),
     )
 
@@ -1178,9 +1217,11 @@ def evaluate_factory(
     has_vermeil = False
     has_bubble = False
     has_zero_others = False
-    zero_others_owner_idx = -1
-    zero_others_owner_buff_id = ""
-    zero_others_mode = ""  # 'power' | 'sc_restruct' | 'workflow'
+    power_automation_rate_per_pp = 0.0
+    has_sc_restruct = False
+    has_workflow = False
+    sc_restruct_owner_idx = -1
+    workflow_owner_idx = -1
 
     std_skill_count = 0
     rhine_skill_count = 0
@@ -1224,17 +1265,20 @@ def evaluate_factory(
                 waai_fu_indices.append(idx)
             elif bid.startswith("manu_prod_spd&power"):
                 has_zero_others = True
-                zero_others_owner_idx = idx
-                zero_others_owner_buff_id = bid
-                zero_others_mode = "power"
+                if bid == "manu_prod_spd&power[020]":
+                    power_automation_rate_per_pp += 15.0
+                elif bid == "manu_prod_spd&power[010]":
+                    power_automation_rate_per_pp += 10.0
+                else:
+                    power_automation_rate_per_pp += 5.0
             elif bid == "manu_prod_spd&manu[000]":
                 has_zero_others = True
-                zero_others_owner_idx = idx
-                zero_others_mode = "sc_restruct"
+                has_sc_restruct = True
+                sc_restruct_owner_idx = idx
             elif bid == "manu_prod_spd&manu[100]":
                 has_zero_others = True
-                zero_others_owner_idx = idx
-                zero_others_mode = "workflow"
+                has_workflow = True
+                workflow_owner_idx = idx
             elif bid in ("manu_skill_spd1[000]", "manu_skill_spd1[010]", "manu_skill_spd1[020]", "manu_skill_limit[000]"):
                 tag_count_skills.append((idx, bid))
 
@@ -1344,8 +1388,10 @@ def evaluate_factory(
         elif bid == "manu_skill_limit[000]":
             cap_mod_by_idx[idx] += 5 * rhine_skill_count
 
-    if zero_others_mode in ("sc_restruct", "workflow"):
-        cap_mod_by_idx[zero_others_owner_idx] += 5 * n
+    if has_sc_restruct:
+        cap_mod_by_idx[sc_restruct_owner_idx] += 5 * n
+    if has_workflow:
+        cap_mod_by_idx[workflow_owner_idx] += 5 * n
 
     # Capacity-to-productivity conversions (Bubble overrides Vermeil)
     if has_bubble:
@@ -1360,22 +1406,10 @@ def evaluate_factory(
 
     # Zero-out rules (Automation / Scientific Restructuring / Workflow Optimization)
     if has_zero_others:
-        if zero_others_mode == "power":
-            if tok is not None:
-                if zero_others_owner_buff_id == "manu_prod_spd&power[020]":
-                    rate_per_pp = 15.0
-                elif zero_others_owner_buff_id == "manu_prod_spd&power[010]":
-                    rate_per_pp = 10.0
-                else:
-                    rate_per_pp = 5.0
-                total_op_prod = rate_per_pp * tok.effective_power_plants
-            else:
-                # Power Plants are excluded per TP+Factory-only scope -> 0% from Power Plants
-                total_op_prod = 0.0
-        elif zero_others_mode == "sc_restruct":
-            total_op_prod = 0.0
-        else:  # workflow (Eunectes)
-            total_op_prod = 10.0 * n
+        if tok is not None and power_automation_rate_per_pp > 0.0:
+            # Automation exempts facility-count productivity, so multiple Automation operators stack
+            facility_prod_bonus += power_automation_rate_per_pp * tok.effective_power_plants
+        total_op_prod = 10.0 * n if has_workflow else 0.0
     else:
         op_prod_by_idx = [static_op_prod_by_idx[i] + time_avg_op_prod_by_idx[i] for i in range(n)]
         # Resolve Waai Fu (Cooperative Will): +5% per 5% other operator productivity, max +40%
@@ -1538,22 +1572,26 @@ def evaluate_power_plant(
     operators: tuple[OwnedOperator, ...],
     base_ctx: BaseContext,
     config: dict[str, Any],
+    duration_hours: float = 24.0,
 ) -> RoomEvaluation:
     """Evaluate a single Power Plant's drone recovery bonus and morale drain."""
     n = len(operators)
     base_drain = float(config["morale"]["base_drain_per_hour"].get(str(n), 1.0)) if n else 0.0
     min_drain = float(config["morale"].get("min_drain_per_hour", 0.05))
     tok = base_ctx.tokens
-    drone_pct = 0.0
+    drone_pct = _compute_power_room_drone_pct(
+        operators,
+        num_power_plants=tok.num_power_plants,
+        total_dorm_levels=tok.total_dorm_levels,
+        cc_names=tok.cc_names,
+        logos_in_training=tok.logos_in_training,
+        power_operation_platforms=tok.power_operation_platforms,
+        power_laterano_count=tok.power_laterano_count,
+        duration_hours=duration_hours,
+    )
     drains: list[float] = []
     for op in operators:
-        d_mod = 0.0
-        for sk in op.skills_for_room("POWER"):
-            pinfo = parse_power_skill(sk)
-            drone_pct += pinfo.drone_speed_pct
-            d_mod += pinfo.self_drain_mod
-            if pinfo.special_tag == "philae_dorm_drone":
-                drone_pct += 0.5 * tok.total_dorm_levels
+        d_mod = sum(parse_power_skill(sk).self_drain_mod for sk in op.skills_for_room("POWER"))
         drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_other_room_drain_mod), 6))
     return RoomEvaluation(
         facility_id=facility["id"],
@@ -1801,7 +1839,7 @@ def evaluate_full_shift(
     if cc_def:
         rooms[cc_def["id"]] = evaluate_control_center(cc_def, assignments.get(cc_def["id"], ()), base_ctx, config)
     for p_def in facs.get("power_plants", []):
-        rooms[p_def["id"]] = evaluate_power_plant(p_def, assignments.get(p_def["id"], ()), base_ctx, config)
+        rooms[p_def["id"]] = evaluate_power_plant(p_def, assignments.get(p_def["id"], ()), base_ctx, config, duration_hours=duration_hours)
     if facs.get("office"):
         o_def = facs["office"]
         rooms[o_def["id"]] = evaluate_office(o_def, assignments.get(o_def["id"], ()), base_ctx, config)
@@ -1842,6 +1880,157 @@ def evaluate_full_shift(
         exp_per_hour=exp_hr,
         drone_rate_per_hour=drone_rate,
         instant_value_per_hour=instant_val,
+    )
+
+
+def evaluate_full_two_shift_schedule(
+    shift_a: dict[str, tuple[OwnedOperator, ...]],
+    shift_b: dict[str, tuple[OwnedOperator, ...]],
+    config: dict[str, Any],
+    gold_mode: str = "uncapped",
+    drone_lmd_value: float = 0.0,
+    allow_immortal_cc_reuse: bool = True,
+) -> FullTwoShiftEvaluation:
+    """Simulate full Shift A -> Shift B cycle across TP, Factory, Power, and Control Center."""
+    morale_cfg = config["morale"]
+    max_morale = float(morale_cfg["max_morale"])
+    dorm_rec = float(morale_cfg["dorm_recovery_per_hour"])
+    weights = config["economics"]["weights"]
+    facs = config["facilities"]
+
+    cc_def = facs.get("control_center")
+    cc_id = cc_def["id"] if cc_def else None
+    active_ids = (
+        {f["id"] for f in facs["trading_posts"]}
+        | {f["id"] for f in facs["factories"]}
+        | {f["id"] for f in facs.get("power_plants", [])}
+        | ({cc_id} if cc_id else set())
+    )
+
+    # Pass 1: determine exact Shift A duration across all active non-dorm rooms
+    eval_a_init = evaluate_full_shift(shift_a, config, duration_hours=24.0)
+    max_drain_a = max(
+        (r.max_drain_per_hour for fid, r in eval_a_init.rooms.items() if fid in active_ids),
+        default=0.0,
+    )
+    t_a = (max_morale / max_drain_a) if max_drain_a > 1e-9 else 24.0
+    t_b = max_morale / dorm_rec
+
+    # Pass 2: re-evaluate time-dependent skills at exact T_A and T_B
+    eval_a = evaluate_full_shift(shift_a, config, duration_hours=t_a)
+    eval_b = evaluate_full_shift(shift_b, config, duration_hours=t_b)
+
+    bottlenecks: list[str] = []
+    for fid in active_ids:
+        room = eval_a.rooms.get(fid)
+        if room is None:
+            continue
+        for op, d in zip(room.operators, room.drains_per_hour):
+            if math.isclose(d, max_drain_a, rel_tol=1e-5, abs_tol=1e-5):
+                bottlenecks.append(f"{op.name} ({room.facility_id}, {d:.2f}/hr)")
+
+    # Check operator disjointness across active rooms (allowing immortal 0-drain CC reuse)
+    disjoint_ok = True
+    seen_a: dict[str, tuple[str, float]] = {}
+    for fid in active_ids:
+        room = eval_a.rooms.get(fid)
+        if room is None:
+            continue
+        for op, d in zip(room.operators, room.drains_per_hour):
+            if op.char_id in seen_a:
+                disjoint_ok = False
+                break
+            seen_a[op.char_id] = (fid, d)
+        if not disjoint_ok:
+            break
+
+    if disjoint_ok:
+        seen_b: set[str] = set()
+        for fid in active_ids:
+            room = eval_b.rooms.get(fid)
+            if room is None:
+                continue
+            for op, d in zip(room.operators, room.drains_per_hour):
+                if op.char_id in seen_b:
+                    disjoint_ok = False
+                    break
+                seen_b.add(op.char_id)
+                if op.char_id in seen_a:
+                    fid_a, d_a = seen_a[op.char_id]
+                    is_immortal_cc = (
+                        allow_immortal_cc_reuse
+                        and cc_id is not None
+                        and fid_a == cc_id
+                        and fid == cc_id
+                        and d_a <= 1e-9
+                        and d <= 1e-9
+                    )
+                    if not is_immortal_cc:
+                        disjoint_ok = False
+                        break
+            if not disjoint_ok:
+                break
+
+    max_drain_b = max(
+        (r.max_drain_per_hour for fid, r in eval_b.rooms.items() if fid in active_ids),
+        default=0.0,
+    )
+    max_b_morale_used = max_drain_b * t_b
+    steady_feasible = (
+        disjoint_ok
+        and (max_b_morale_used <= max_morale + 1e-6)
+        and (dorm_rec * t_a >= max_b_morale_used - 1e-6)
+    )
+
+    cycle_hours = t_a + t_b
+    w_a = t_a / cycle_hours
+    w_b = t_b / cycle_hours
+
+    avg_tp_lmd = w_a * eval_a.trading_lmd_per_hour + w_b * eval_b.trading_lmd_per_hour
+    avg_gold_prod = w_a * eval_a.gold_produced_per_hour + w_b * eval_b.gold_produced_per_hour
+    avg_gold_cons = w_a * eval_a.gold_consumed_per_hour + w_b * eval_b.gold_consumed_per_hour
+    avg_net_gold = avg_gold_prod - avg_gold_cons
+    avg_gold_lmd_eq = w_a * eval_a.gold_lmd_equiv_per_hour + w_b * eval_b.gold_lmd_equiv_per_hour
+    avg_exp = w_a * eval_a.exp_per_hour + w_b * eval_b.exp_per_hour
+    avg_drone_rate = w_a * eval_a.drone_rate_per_hour + w_b * eval_b.drone_rate_per_hour
+
+    effective_tp_lmd = avg_tp_lmd
+    if gold_mode == "balanced":
+        if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
+            effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
+        surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
+        surplus_tiebreak = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus_gold_hr
+        gold_pipe_w = float(weights["factory_gold_lmd_equiv"])
+        objective = (
+            gold_pipe_w * (effective_tp_lmd + surplus_tiebreak)
+            + float(weights["factory_exp"]) * avg_exp
+            + drone_lmd_value * avg_drone_rate
+        )
+    else:
+        objective = (
+            float(weights["trading_lmd"]) * effective_tp_lmd
+            + float(weights["factory_gold_lmd_equiv"]) * avg_gold_lmd_eq
+            + float(weights["factory_exp"]) * avg_exp
+            + drone_lmd_value * avg_drone_rate
+        )
+
+    return FullTwoShiftEvaluation(
+        shift_a=eval_a,
+        shift_b=eval_b,
+        shift_a_hours=t_a,
+        shift_b_hours=t_b,
+        cycle_hours=cycle_hours,
+        bottleneck_operators_a=tuple(bottlenecks),
+        steady_state_feasible=steady_feasible,
+        max_shift_b_morale_used=max_b_morale_used,
+        avg_trading_lmd_per_hour=avg_tp_lmd,
+        avg_gold_produced_per_hour=avg_gold_prod,
+        avg_gold_consumed_per_hour=avg_gold_cons,
+        avg_net_gold_per_hour=avg_net_gold,
+        avg_gold_lmd_equiv_per_hour=avg_gold_lmd_eq,
+        avg_exp_per_hour=avg_exp,
+        avg_drone_rate_per_hour=avg_drone_rate,
+        objective_per_hour=objective,
     )
 
 
