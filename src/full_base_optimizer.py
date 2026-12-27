@@ -828,14 +828,12 @@ def _clean_full_base_context(
     )
 
 
-def _evaluate_team_candidate_full(
+def _build_local_team_context(
     facility: dict[str, Any],
     combo: tuple[OwnedOperator, ...],
     base_ctx: BaseContext,
-    config: dict[str, Any],
-    duration_hours: float,
-) -> TeamCandidate:
-    weights = config["economics"]["weights"]
+) -> BaseContext:
+    """Build exact per-team BaseContext (single source of truth for value and drain helpers)."""
     room_type = facility["room_type"]
     combo_names = frozenset(op.name for op in combo)
     tok = base_ctx.tokens
@@ -909,7 +907,7 @@ def _evaluate_team_candidate_full(
                         extra_local_gold += (cur_lines // 2) * 2
         local_gold_lines = base_local_gold + extra_local_gold
 
-    local_ctx = BaseContext(
+    return BaseContext(
         num_trading_posts=base_ctx.num_trading_posts,
         num_gold_factories=base_ctx.num_gold_factories,
         num_recipe_types=base_ctx.num_recipe_types,
@@ -922,6 +920,20 @@ def _evaluate_team_candidate_full(
         avg_orders_queued=base_ctx.avg_orders_queued,
         tokens=local_tok,
     )
+
+
+def _evaluate_team_candidate_full(
+    facility: dict[str, Any],
+    combo: tuple[OwnedOperator, ...],
+    base_ctx: BaseContext,
+    config: dict[str, Any],
+    duration_hours: float,
+) -> TeamCandidate:
+    weights = config["economics"]["weights"]
+    room_type = facility["room_type"]
+    local_ctx = _build_local_team_context(facility, combo, base_ctx)
+    combo_names = local_ctx.stationed_names
+    local_tok = local_ctx.tokens
 
     if room_type == "TRADING":
         ev: RoomEvaluation = evaluate_trading_post(facility, combo, local_ctx, config)

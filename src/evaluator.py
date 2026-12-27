@@ -133,6 +133,29 @@ class FullTwoShiftEvaluation:
     objective_per_hour: float
 
 
+@dataclass(frozen=True)
+class FullCyclicEvaluation:
+    """Multi-period cyclic full-base schedule verified by forward morale simulation."""
+
+    shifts: tuple[FullShiftEvaluation, ...]
+    num_shifts: int
+    shift_hours: float
+    cycle_hours: float
+    steady_state_feasible: bool
+    min_morale_seen: float
+    max_dorm_used: int
+    dorm_capacity: int
+    morale_violations: tuple[str, ...]
+    avg_trading_lmd_per_hour: float
+    avg_gold_produced_per_hour: float
+    avg_gold_consumed_per_hour: float
+    avg_net_gold_per_hour: float
+    avg_gold_lmd_equiv_per_hour: float
+    avg_exp_per_hour: float
+    avg_drone_rate_per_hour: float
+    objective_per_hour: float
+
+
 def compute_room_drains(
     room_type: str,
     operators: tuple[OwnedOperator, ...],
@@ -2050,6 +2073,188 @@ def evaluate_full_two_shift_schedule(
         bottleneck_operators_a=tuple(bottlenecks),
         steady_state_feasible=steady_feasible,
         max_shift_b_morale_used=max_b_morale_used,
+        avg_trading_lmd_per_hour=avg_tp_lmd,
+        avg_gold_produced_per_hour=avg_gold_prod,
+        avg_gold_consumed_per_hour=avg_gold_cons,
+        avg_net_gold_per_hour=avg_net_gold,
+        avg_gold_lmd_equiv_per_hour=avg_gold_lmd_eq,
+        avg_exp_per_hour=avg_exp,
+        avg_drone_rate_per_hour=avg_drone_rate,
+        objective_per_hour=objective,
+    )
+
+
+def evaluate_full_cyclic_schedule(
+    shifts: list[dict[str, tuple[OwnedOperator, ...]]] | tuple[dict[str, tuple[OwnedOperator, ...]], ...],
+    shift_hours: float,
+    config: dict[str, Any],
+    gold_mode: str = "uncapped",
+    drone_lmd_value: float = 0.0,
+    sim_cycles: int = 10,
+) -> FullCyclicEvaluation:
+    """Evaluate a K-period cyclic full-base schedule via multi-cycle forward morale simulation."""
+    if not shifts:
+        raise ValueError("shifts must be non-empty.")
+    if shift_hours <= 0:
+        raise ValueError("shift_hours must be > 0.")
+    if gold_mode not in ("uncapped", "balanced"):
+        raise ValueError(f"Unknown gold_mode '{gold_mode}'. Use 'uncapped' or 'balanced'.")
+    if sim_cycles < 2:
+        raise ValueError("sim_cycles must be >= 2 to verify cyclic steady state.")
+
+    num_shifts = len(shifts)
+    morale_cfg = config["morale"]
+    max_morale = float(morale_cfg["max_morale"])
+    dorm_rec = float(morale_cfg["dorm_recovery_per_hour"])
+    weights = config["economics"]["weights"]
+    facs = config["facilities"]
+
+    cc_def = facs.get("control_center")
+    office_def = facs.get("office")
+    reception_def = facs.get("reception")
+    active_defs: dict[str, dict[str, Any]] = {}
+    for f in facs["trading_posts"]:
+        active_defs[f["id"]] = f
+    for f in facs["factories"]:
+        active_defs[f["id"]] = f
+    for p in facs.get("power_plants", []):
+        active_defs[p["id"]] = p
+    if cc_def:
+        active_defs[cc_def["id"]] = cc_def
+    if office_def:
+        active_defs[office_def["id"]] = office_def
+    if reception_def:
+        active_defs[reception_def["id"]] = reception_def
+    active_ids = set(active_defs.keys())
+    dorm_defs = facs.get("dormitories", [])
+    dorm_capacity = sum(int(d["max_operators"]) for d in dorm_defs)
+
+    evals: list[FullShiftEvaluation] = [
+        evaluate_full_shift(s, config, duration_hours=shift_hours) for s in shifts
+    ]
+
+    struct_ok = True
+    violations: list[str] = []
+    work_drain: list[dict[str, float]] = []
+    dorm_set: list[set[str]] = []
+    name_by_id: dict[str, str] = {}
+    max_dorm_used = 0
+
+    for t, (s_assign, s_ev) in enumerate(zip(shifts, evals)):
+        seen_t: set[str] = set()
+        wd_t: dict[str, float] = {}
+        ds_t: set[str] = set()
+
+        for fid, fdef in active_defs.items():
+            ops = s_assign.get(fid, ())
+            if len(ops) > int(fdef["max_operators"]):
+                struct_ok = False
+                if len(violations) < 10:
+                    violations.append(f"Room {fid} over cap in shift {t}: {len(ops)}/{fdef['max_operators']}")
+            room = s_ev.rooms[fid]
+            for op, d in zip(room.operators, room.drains_per_hour):
+                name_by_id[op.char_id] = op.name
+                if op.char_id in seen_t:
+                    struct_ok = False
+                    if len(violations) < 10:
+                        violations.append(f"{op.name} double-booked in shift {t} ({fid})")
+                seen_t.add(op.char_id)
+                wd_t[op.char_id] = d
+
+        dorm_count_t = 0
+        for d_def in dorm_defs:
+            did = d_def["id"]
+            d_ops = s_assign.get(did, ())
+            dorm_count_t += len(d_ops)
+            if len(d_ops) > int(d_def["max_operators"]):
+                struct_ok = False
+                if len(violations) < 10:
+                    violations.append(f"Dorm {did} over cap in shift {t}: {len(d_ops)}/{d_def['max_operators']}")
+            for op in d_ops:
+                name_by_id[op.char_id] = op.name
+                if op.char_id in seen_t:
+                    struct_ok = False
+                    if len(violations) < 10:
+                        violations.append(f"{op.name} in both work/dorm or duplicated in shift {t} ({did})")
+                seen_t.add(op.char_id)
+                ds_t.add(op.char_id)
+
+        max_dorm_used = max(max_dorm_used, dorm_count_t)
+        work_drain.append(wd_t)
+        dorm_set.append(ds_t)
+
+    # Forward multi-cycle morale simulation across every working operator
+    morale: dict[str, float] = {cid: max_morale for wd in work_drain for cid in wd}
+    min_morale_seen = max_morale
+    cycle_start: dict[str, float] = dict(morale)
+
+    for cycle in range(sim_cycles):
+        if cycle == sim_cycles - 1:
+            cycle_start = dict(morale)
+        for t in range(num_shifts):
+            wd_t = work_drain[t]
+            ds_t = dorm_set[t]
+            for cid in morale:
+                if cid in wd_t:
+                    morale[cid] -= wd_t[cid] * shift_hours
+                    if morale[cid] < min_morale_seen:
+                        min_morale_seen = morale[cid]
+                    if morale[cid] < -1e-6 and len(violations) < 10:
+                        violations.append(
+                            f"{name_by_id.get(cid, cid)} (cycle {cycle}, shift {t}, morale {morale[cid]:.2f})"
+                        )
+                elif cid in ds_t:
+                    morale[cid] = min(max_morale, morale[cid] + dorm_rec * shift_hours)
+
+    # Infinite-horizon steady-state periodicity check on the final cycle
+    for cid, m_end in morale.items():
+        m_start = cycle_start.get(cid, max_morale)
+        if m_end < m_start - 1e-6 and len(violations) < 10:
+            violations.append(
+                f"{name_by_id.get(cid, cid)} (secular drift: {m_start:.2f} -> {m_end:.2f})"
+            )
+
+    steady_feasible = struct_ok and (len(violations) == 0) and (max_dorm_used <= dorm_capacity)
+
+    w = 1.0 / num_shifts
+    avg_tp_lmd = sum(w * ev.trading_lmd_per_hour for ev in evals)
+    avg_gold_prod = sum(w * ev.gold_produced_per_hour for ev in evals)
+    avg_gold_cons = sum(w * ev.gold_consumed_per_hour for ev in evals)
+    avg_net_gold = avg_gold_prod - avg_gold_cons
+    avg_gold_lmd_eq = sum(w * ev.gold_lmd_equiv_per_hour for ev in evals)
+    avg_exp = sum(w * ev.exp_per_hour for ev in evals)
+    avg_drone_rate = sum(w * ev.drone_rate_per_hour for ev in evals)
+
+    effective_tp_lmd = avg_tp_lmd
+    if gold_mode == "balanced":
+        if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
+            effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
+        surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
+        surplus_tiebreak = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus_gold_hr
+        gold_pipe_w = float(weights["factory_gold_lmd_equiv"])
+        objective = (
+            gold_pipe_w * (effective_tp_lmd + surplus_tiebreak)
+            + float(weights["factory_exp"]) * avg_exp
+            + drone_lmd_value * avg_drone_rate
+        )
+    else:
+        objective = (
+            float(weights["trading_lmd"]) * effective_tp_lmd
+            + float(weights["factory_gold_lmd_equiv"]) * avg_gold_lmd_eq
+            + float(weights["factory_exp"]) * avg_exp
+            + drone_lmd_value * avg_drone_rate
+        )
+
+    return FullCyclicEvaluation(
+        shifts=tuple(evals),
+        num_shifts=num_shifts,
+        shift_hours=shift_hours,
+        cycle_hours=num_shifts * shift_hours,
+        steady_state_feasible=steady_feasible,
+        min_morale_seen=min_morale_seen,
+        max_dorm_used=max_dorm_used,
+        dorm_capacity=dorm_capacity,
+        morale_violations=tuple(violations),
         avg_trading_lmd_per_hour=avg_tp_lmd,
         avg_gold_produced_per_hour=avg_gold_prod,
         avg_gold_consumed_per_hour=avg_gold_cons,

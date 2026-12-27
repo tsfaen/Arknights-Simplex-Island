@@ -7,8 +7,10 @@ import unittest
 from itertools import permutations
 from pathlib import Path
 
+from src.cyclic_optimizer import optimize_cyclic_three_shifts
 from src.evaluator import (
     _compute_cc_drains_internal,
+    evaluate_full_cyclic_schedule,
     evaluate_full_shift,
 )
 from src.full_base_optimizer import (
@@ -490,6 +492,31 @@ class FullBaseInvariantTests(unittest.TestCase):
                     self.assertNotIn(op.char_id, work_ids, msg=f"Shift {sh_label}: {op.name} in both work and dorm")
                     self.assertNotIn(op.char_id, dorm_ids, msg=f"Shift {sh_label}: {op.name} duplicated in dorms")
                     dorm_ids.add(op.char_id)
+
+    def test_cyclic_3shift_morale_and_dorm_cap_invariants(self) -> None:
+        dorm_defs = self.cfg_243["facilities"]["dormitories"]
+        dorm_cap = sum(int(d["max_operators"]) for d in dorm_defs)
+        for sh in (12.0, 8.0):
+            ev = optimize_cyclic_three_shifts(self.all_ops, self.cfg_243, shift_hours=sh)
+            self.assertTrue(ev.steady_state_feasible, f"3x{sh:.0f}h infeasible: {ev.morale_violations}")
+            self.assertGreaterEqual(ev.min_morale_seen, -1e-6)
+            self.assertLessEqual(ev.max_dorm_used, dorm_cap)
+
+            # Re-verify exact periodicity across 20 cycles from the raw Shift evaluations
+            raw_shifts = [
+                {fid: room.operators for fid, room in s_ev.rooms.items()}
+                for s_ev in ev.shifts
+            ]
+            ev20 = evaluate_full_cyclic_schedule(raw_shifts, shift_hours=sh, config=self.cfg_243, sim_cycles=20)
+            self.assertTrue(ev20.steady_state_feasible, f"3x{sh:.0f}h failed 20-cycle check: {ev20.morale_violations}")
+            self.assertGreaterEqual(ev20.min_morale_seen, -1e-6)
+
+            for t, s_ev in enumerate(ev.shifts):
+                seen_t: set[str] = set()
+                for fid, room in s_ev.rooms.items():
+                    for op in room.operators:
+                        self.assertNotIn(op.char_id, seen_t, f"3x{sh:.0f}h shift {t}: duplicate {op.name} in {fid}")
+                        seen_t.add(op.char_id)
 
 
 if __name__ == "__main__":
