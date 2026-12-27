@@ -241,7 +241,7 @@ def build_text_report(
     lines.append(f"  Battle Records : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)")
     lines.append(f"  Combined Score : {ev.objective_per_hour:,.1f} value/hr")
 
-    all_facs = list(config["facilities"]["trading_posts"]) + list(config["facilities"]["factories"])
+    all_facs = list(config["facilities"]["factories"]) + list(config["facilities"]["trading_posts"])
     for label, sh, hrs in (
         ("Shift A", ev.shift_a, ev.shift_a_hours),
         ("Shift B", ev.shift_b, ev.shift_b_hours),
@@ -1710,7 +1710,7 @@ class OptimizerApp(tk.Tk):
     def _fill_tree(self, tree: ttk.Treeview, shift: ShiftEvaluation, config: dict[str, Any]) -> None:
         for item in tree.get_children():
             tree.delete(item)
-        all_facs = list(config["facilities"]["trading_posts"]) + list(config["facilities"]["factories"])
+        all_facs = list(config["facilities"]["factories"]) + list(config["facilities"]["trading_posts"])
         for fac in all_facs:
             r = shift.rooms[fac["id"]]
             eff_str, out_str = _format_room_output(r)

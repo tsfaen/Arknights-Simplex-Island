@@ -181,6 +181,22 @@ class CliAndGuiHelperTests(unittest.TestCase):
         cfg_fb = build_full_base_config(
             self.base_config, [2], [2], [2], power_levels=[3], dorm_levels=[1, 1, 1, 1]
         )
+        self.assertEqual(
+            [f["room_type"] for f in optimize_base._ordered_full_facilities(cfg_fb)],
+            [
+                "CONTROL",
+                "MEETING",
+                "MANUFACTURE",
+                "MANUFACTURE",
+                "TRADING",
+                "POWER",
+                "HIRE",
+                "DORMITORY",
+                "DORMITORY",
+                "DORMITORY",
+                "DORMITORY",
+            ],
+        )
         ev_fb = optimize_two_shifts_stage2(self.owned_ops, cfg_fb)
         self.assertEqual(ev_fb.dorm_capacity, 20)
         self.assertTrue(ev_fb.dorm_capacity_feasible)

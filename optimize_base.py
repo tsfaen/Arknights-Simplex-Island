@@ -54,18 +54,18 @@ def _parse_dorm_levels(spec: str) -> list[int]:
 
 
 def _ordered_full_facilities(config: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return all modeled facilities in clean display order."""
+    """Return all modeled facilities in in-game RIIC overview order."""
     facs = config["facilities"]
     ordered: list[dict[str, Any]] = []
     if facs.get("control_center"):
         ordered.append(facs["control_center"])
+    if facs.get("reception"):
+        ordered.append(facs["reception"])
+    ordered.extend(facs.get("factories", []))
+    ordered.extend(facs.get("trading_posts", []))
     ordered.extend(facs.get("power_plants", []))
     if facs.get("office"):
         ordered.append(facs["office"])
-    if facs.get("reception"):
-        ordered.append(facs["reception"])
-    ordered.extend(facs.get("trading_posts", []))
-    ordered.extend(facs.get("factories", []))
     ordered.extend(facs.get("dormitories", []))
     return ordered
 
