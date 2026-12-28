@@ -540,6 +540,147 @@ class FullBaseCCPowerTests(unittest.TestCase):
             working_b_ids = set(rb.reserved_ids) - dorm_ids_b
             self.assertEqual(working_a_ids & working_b_ids, set())
 
+    def test_two_shift_milp_jointly_optimizes_unlocked_support_and_faction_synergy(self) -> None:
+        from src.full_base_optimizer import optimize_two_shifts_stage2
+        from src.roster import ActiveSkill
+
+        def _sk(buff_id: str, room_type: str, eff: float, buff_name: str = "Skill") -> ActiveSkill:
+            return ActiveSkill(
+                slot_index=0,
+                buff_id=buff_id,
+                buff_name=buff_name,
+                room_type=room_type,
+                buff_category=room_type,
+                unlock_phase="PHASE_0",
+                unlock_level=1,
+                base_efficiency=eff,
+                targets=(),
+                description="",
+            )
+
+        cfg_small = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[2],
+            exp_levels=[2],
+            power_levels=[3],
+            dorm_levels=[1, 1],
+        )
+        cfg_small["morale"] = dict(self.base_config["morale"], dorm_recovery_per_hour=2.0)
+
+        mantra = _make_op(self.db, "Mantra", elite=2)
+        elite_support = OwnedOperator(
+            char_id="syn_elite_pwr",
+            name="SynElitePower",
+            rarity=6,
+            profession="CASTER",
+            nation_id="rhodes",
+            group_id="elite",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_sk("power_rec_spd[000]", "POWER", 10.0, "Elite Power"),),
+        )
+        # Dual-role op who is high-value in Gold Factory AND moderately fast in HR Office
+        dual_role = OwnedOperator(
+            char_id="syn_dual_role",
+            name="SynDualRole",
+            rarity=5,
+            profession="SUPPORTER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(
+                _sk("manu_prod_spd[002]", "MANUFACTURE", 35.0, "Strong Fac"),
+                _sk("hire_spd[000]", "HIRE", 45.0, "Fast Office"),
+            ),
+        )
+        spare_office = OwnedOperator(
+            char_id="syn_off_only",
+            name="SynOfficeOnly",
+            rarity=4,
+            profession="GUARD",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_sk("hire_spd[000]", "HIRE", 30.0, "Office"),),
+        )
+        spare_pwr = OwnedOperator(
+            char_id="syn_pwr_high",
+            name="SynPowerHigh",
+            rarity=4,
+            profession="CASTER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_sk("power_rec_spd[000]", "POWER", 20.0, "Strong Power"),),
+        )
+        named = [
+            mantra,
+            elite_support,
+            dual_role,
+            spare_office,
+            spare_pwr,
+            _make_op(self.db, "Swire", elite=2),
+            _make_op(self.db, "Kal'tsit", elite=2),
+            _make_op(self.db, "Ascalon", elite=2),
+            _make_op(self.db, "Mon3tr", elite=2),
+        ]
+        used = {o.char_id for o in named}
+        r6 = {"Ash", "Blitz", "Frost", "Tachanka", "Ela", "Doc", "Fuze"}
+        fillers = [op for op in self.all_ops if op.char_id not in used and op.name not in r6][:30]
+        roster = named + fillers
+
+        ev = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", gold_mode="uncapped")
+        self.assertTrue(ev.steady_state_feasible)
+
+        dorm_ids = {d["id"] for d in cfg_small["facilities"]["dormitories"]}
+        work_a = {
+            op.char_id
+            for fid, rm in ev.shift_a.rooms.items()
+            if fid not in dorm_ids
+            for op in rm.operators
+        }
+        work_b = {
+            op.char_id
+            for fid, rm in ev.shift_b.rooms.items()
+            if fid not in dorm_ids
+            for op in rm.operators
+        }
+        # No non-immortal working operator reused across Shift A and Shift B
+        self.assertEqual(work_a & work_b, set())
+
+        # Unlocked Power, Office, and Reception slots are filled on both shifts
+        for sh_label, sh in (("A", ev.shift_a), ("B", ev.shift_b)):
+            self.assertGreaterEqual(len(sh.rooms["power_1"].operators), 1, f"Shift {sh_label} Power empty")
+            self.assertGreaterEqual(len(sh.rooms["office"].operators), 1, f"Shift {sh_label} Office empty")
+            self.assertGreaterEqual(len(sh.rooms["reception"].operators), 1, f"Shift {sh_label} Reception empty")
+
+        # Joint MILP should pair SynElitePower (only +10% drone, lower than +20% SynPowerHigh) with Mantra's TP shift
+        # and place SynDualRole in Factory rather than sacrificing +35% Factory for +45% Office.
+        mantra_shift = ev.shift_a if any(o.name == "Mantra" for o in ev.shift_a.rooms["tp_1"].operators) else ev.shift_b
+        if any(o.name == "Mantra" for o in mantra_shift.rooms["tp_1"].operators):
+            pwr_names = {o.name for o in mantra_shift.rooms["power_1"].operators}
+            self.assertIn("SynElitePower", pwr_names)
+        dual_in_fac = any(
+            o.char_id == "syn_dual_role"
+            for sh in (ev.shift_a, ev.shift_b)
+            for fid, rm in sh.rooms.items()
+            if fid.startswith("fac_")
+            for o in rm.operators
+        )
+        self.assertTrue(dual_in_fac, "Expected dual-role op in Factory rather than pre-locked in Office")
+
 
 if __name__ == "__main__":
     unittest.main()
