@@ -475,6 +475,30 @@ def _stage2_token_signature(reg: CCPowerRegime) -> tuple[Any, ...]:
     )
 
 
+def _cc_only_token_signature(reg: CCPowerRegime) -> tuple[Any, ...]:
+    t = reg.tokens
+    return (
+        round(t.cc_global_tp_eff, 2),
+        round(t.cc_global_fac_eff, 2),
+        round(t.cc_global_gold_eff, 2),
+        round(t.cc_blacksteel_fac_eff, 2),
+        round(t.cc_pinus_exp_eff, 2),
+        round(t.cc_pinus_gold_eff, 2),
+        round(t.cc_knight_fac_eff, 2),
+        round(t.cc_glasgow_tp_eff, 2),
+        round(t.cc_siracusa_tp_eff, 2),
+        round(t.cc_kjerag_tp_eff, 2),
+        t.cc_kjerag_tp_limit,
+        round(t.cc_kjerag_3op_tp_eff, 2),
+        t.cc_hoederer_tp_limit,
+        round(t.cc_other_room_drain_mod, 3),
+        t.felvine,
+        t.ursus_beverage,
+        t.worldly_plight,
+        t.passion,
+    )
+
+
 def _discover_cc_groups(pool: list[OwnedOperator]) -> dict[str, list[OwnedOperator]]:
     """Discover Control Center archetype operator groups strictly from skill tags, buff_ids, and factions."""
     groups: dict[str, list[OwnedOperator]] = {
@@ -1429,18 +1453,24 @@ def generate_room_teams_full(
     max_teams: int = 140,
     regime_elite_facs: int = 0,
     regime_sui_facs: int = 0,
+    max_candidates: int | None = None,
 ) -> list[TeamCandidate]:
     """Generate candidate teams for one room template under fixed CC/Power BaseTokens."""
+    cand_kwargs: dict[str, Any] = {
+        "excluded_ids": excluded_ids,
+        "config": config,
+        "duration_hours": duration_hours,
+        "regime_elite_facs": regime_elite_facs,
+        "regime_sui_facs": regime_sui_facs,
+    }
+    if max_candidates is not None:
+        cand_kwargs["max_candidates"] = max_candidates
     candidates = select_candidates_for_facility_full(
         owned_ops,
         facility,
         tokens,
         syn_flags,
-        excluded_ids=excluded_ids,
-        config=config,
-        duration_hours=duration_hours,
-        regime_elite_facs=regime_elite_facs,
-        regime_sui_facs=regime_sui_facs,
+        **cand_kwargs,
     )
     slots = int(facility["max_operators"])
     team_size = min(slots, len(candidates))
@@ -3275,6 +3305,7 @@ def _build_shift_b_stage2_regimes(
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     allow_immortal_cc_reuse: bool,
+    max_shift_b: int | None = None,
 ) -> list[CCPowerRegime]:
     facs = config["facilities"]
     power_list = facs.get("power_plants", [])
@@ -3332,7 +3363,7 @@ def _build_shift_b_stage2_regimes(
         config,
         forbidden_ids=frozenset(working_a_ids),
         reusable_dorm_ops=dorm_holders_a,
-        max_regimes=8,
+        max_regimes=None,
     )
     if not b_regs:
         return [
@@ -3366,7 +3397,9 @@ def _build_shift_b_stage2_regimes(
         )
 
     b_regs.sort(key=_b2_rank)
-    return b_regs[:1]
+    if max_shift_b is None:
+        return b_regs
+    return b_regs[:max_shift_b]
 
 
 def _refine_two_shift_support(
@@ -3638,8 +3671,96 @@ def optimize_two_shifts_stage2(
     # Phase 2: joint two-shift MILP across shortlisted regimes
     best_eval: FullTwoShiftEvaluation | None = None
 
-    for reg_a in shortlist:
-        b_regimes = _build_shift_b_stage2_regimes(reg_a, owned_ops, effective_config, allow_immortal_cc_reuse)
+    for reg_idx, reg_a in enumerate(shortlist):
+        all_b_regimes = _build_shift_b_stage2_regimes(
+            reg_a,
+            owned_ops,
+            effective_config,
+            allow_immortal_cc_reuse,
+            max_shift_b=None,
+        )
+        if len(all_b_regimes) > 1:
+            max_b_cap = max_morale / t_b
+            feasible_b = [rb for rb in all_b_regimes if rb.combined_max_drain <= max_b_cap + 1e-6]
+            if not feasible_b:
+                feasible_b = all_b_regimes
+            scored_b: list[tuple[float, CCPowerRegime]] = []
+            for rb in feasible_b:
+                prod_excl_b = reg_a.reserved_ids | rb.reserved_ids
+                teams_b_fast = {
+                    tpl.key: generate_room_teams_full(
+                        owned_ops,
+                        tpl.representative,
+                        rb.tokens,
+                        effective_config,
+                        syn_flags,
+                        excluded_ids=prod_excl_b,
+                        duration_hours=t_b,
+                        max_teams=90,
+                        regime_elite_facs=rb.regime_elite_facs,
+                        regime_sui_facs=rb.regime_sui_facs,
+                    )
+                    for tpl in templates
+                }
+                extras_b_fast = {
+                    tpl.key: _compute_stage2_team_extras(
+                        teams_b_fast[tpl.key],
+                        tpl.representative,
+                        rb.tokens,
+                        effective_config,
+                        duration_hours=t_b,
+                        regime_elite_facs=rb.regime_elite_facs,
+                        regime_sui_facs=rb.regime_sui_facs,
+                    )
+                    for tpl in templates
+                }
+                solved_b_fast = _solve_milp_model_stage2(
+                    templates,
+                    teams_b_fast,
+                    teams_b_fast,
+                    extras_b_fast,
+                    extras_b_fast,
+                    w_a=1.0,
+                    w_b=0.0,
+                    config=effective_config,
+                    gold_mode=gold_mode,
+                    solve_a=True,
+                    solve_b=False,
+                    time_limit_ms=4000,
+                )
+                prod_b_fast = solved_b_fast[0] if solved_b_fast else {f["id"]: () for f in facilities_ordered}
+                used_b_fast = set(prod_excl_b) | {op.char_id for ops in prod_b_fast.values() for op in ops}
+                prod_b_fast = _fill_partial_rooms(prod_b_fast, facilities_ordered, owned_ops, used_b_fast)
+                ev_b_fast = evaluate_full_shift(
+                    _merge_stage2_assignment(rb, prod_b_fast, owned_ops, effective_config),
+                    effective_config,
+                    t_b,
+                )
+                sc_b = _single_shift_score(ev_b_fast, effective_config, gold_mode, drone_lmd_value)
+                scored_b.append((sc_b, rb))
+
+            scored_b.sort(key=lambda x: -x[0])
+            max_b_keep = 3 if reg_idx < 2 else 2
+            b_regimes: list[CCPowerRegime] = []
+            seen_b_cc: set[tuple[Any, ...]] = set()
+            chosen_b_ids: set[int] = set()
+            for _sc_b, rb in scored_b:
+                if len(b_regimes) >= max_b_keep:
+                    break
+                cc_sig = _cc_only_token_signature(rb)
+                if cc_sig not in seen_b_cc:
+                    seen_b_cc.add(cc_sig)
+                    b_regimes.append(rb)
+                    chosen_b_ids.add(id(rb))
+            if len(b_regimes) < max_b_keep:
+                for _sc_b, rb in scored_b:
+                    if len(b_regimes) >= max_b_keep:
+                        break
+                    if id(rb) not in chosen_b_ids:
+                        b_regimes.append(rb)
+                        chosen_b_ids.add(id(rb))
+        else:
+            b_regimes = all_b_regimes
         for reg_b in b_regimes:
             prod_excluded = reg_a.reserved_ids | reg_b.reserved_ids
             teams_a_base = {

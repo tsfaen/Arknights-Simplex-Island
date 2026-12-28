@@ -310,6 +310,146 @@ class CyclicOptimizerTests(unittest.TestCase):
         cc_counts = [len(sh.rooms["control"].operators) for sh in ev.shifts]
         self.assertEqual(cc_counts, [5, 5, 5], f"Expected all 3 CC shifts full (5/5), got {cc_counts}")
 
+    def test_cyclic_support_triples_discovers_multiple_distinct_alt_cc_rotations(self) -> None:
+        from src.cyclic_optimizer import _build_cyclic_support_triples
+        from src.full_base_optimizer import _cc_only_token_signature, generate_stage2_regimes
+        from src.roster import ActiveSkill, OwnedOperator
+
+        regs = generate_stage2_regimes(self.all_ops, self.cfg_243, max_regimes=None)
+        reg_main = next(r for r in regs if r.name.startswith("global_babel"))
+        triples = _build_cyclic_support_triples(
+            reg_main,
+            self.all_ops,
+            self.cfg_243,
+            shift_hours=12.0,
+            allow_immortal_cc_reuse=True,
+            max_dorm_holders=4,
+            max_alt_variants=None,
+        )
+        self.assertGreaterEqual(len(triples), 3)
+        cc2_sigs = [_cc_only_token_signature(tr[2]) for tr in triples]
+        self.assertGreaterEqual(len(set(cc2_sigs)), 3)
+
+        # Synthetic unseen Karlan/Babel-tagged operators should be discovered and paired without name matching
+        def _ctrl_sk(buff_id: str, room_type: str = "CONTROL", eff: float = 0.0) -> ActiveSkill:
+            return ActiveSkill(
+                slot_index=0,
+                buff_id=buff_id,
+                buff_name="Synthetic",
+                room_type=room_type,
+                buff_category=room_type,
+                unlock_phase="PHASE_0",
+                unlock_level=1,
+                base_efficiency=eff,
+                targets=(),
+                description="",
+            )
+
+        syn_main_ops = [
+            OwnedOperator(
+                char_id=f"syn_m_{i}",
+                name=f"SynMain{i}",
+                rarity=6,
+                profession="GUARD",
+                nation_id="",
+                group_id="",
+                team_id="",
+                elite=2,
+                level=30,
+                max_morale=24.0,
+                active_skills=(_ctrl_sk("control_tra_spd[000]" if i == 0 else "control_prod_spd[000]" if i == 1 else "control_mp_cost[000]"),),
+            )
+            for i in range(5)
+        ]
+        syn_k1 = OwnedOperator(
+            char_id="syn_k1",
+            name="UnseenAlpha",
+            rarity=6,
+            profession="SUPPORTER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_ctrl_sk("control_tra_limit&spd[000]"),),
+        )
+        syn_k2 = OwnedOperator(
+            char_id="syn_k2",
+            name="UnseenBeta",
+            rarity=6,
+            profession="VANGUARD",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_ctrl_sk("control_tra_limit&spd3[000]"),),
+        )
+        syn_b1 = OwnedOperator(
+            char_id="syn_b1",
+            name="UnseenGamma",
+            rarity=6,
+            profession="SNIPER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_ctrl_sk("control_mp_expand_double[000]"),),
+        )
+        syn_b2 = OwnedOperator(
+            char_id="syn_b2",
+            name="UnseenDelta",
+            rarity=6,
+            profession="SUPPORTER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_ctrl_sk("control_mp_cost_double[001]"),),
+        )
+        syn_fillers = [
+            OwnedOperator(
+                char_id=f"syn_f_{i}",
+                name=f"SynFiller{i}",
+                rarity=4,
+                profession="DEFENDER",
+                nation_id="",
+                group_id="",
+                team_id="",
+                elite=1,
+                level=1,
+                max_morale=24.0,
+                active_skills=(_ctrl_sk("control_mp_cost[000]"),),
+            )
+            for i in range(6)
+        ]
+        syn_roster = syn_main_ops + [syn_k1, syn_k2, syn_b1, syn_b2] + syn_fillers
+        syn_regs = generate_stage2_regimes(syn_roster, self.cfg_243, max_regimes=None)
+        syn_main_reg = max(syn_regs, key=lambda r: len({o.char_id for o in r.cc_ops} & {o.char_id for o in syn_main_ops}))
+        syn_triples = _build_cyclic_support_triples(
+            syn_main_reg,
+            syn_roster,
+            self.cfg_243,
+            shift_hours=12.0,
+            allow_immortal_cc_reuse=True,
+            max_dorm_holders=0,
+            max_alt_variants=None,
+        )
+        self.assertGreaterEqual(len(syn_triples), 1)
+        pair_kept = False
+        for tr in syn_triples:
+            cc1_ids = {o.char_id for o in tr[1].cc_ops}
+            if {"syn_k1", "syn_k2"} <= cc1_ids or {"syn_b1", "syn_b2"} <= cc1_ids:
+                pair_kept = True
+                break
+        self.assertTrue(pair_kept, "Expected synthetic Karlan or Babel pair to stay together in alternate CC rotation")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,9 +27,11 @@ from src.full_base_optimizer import (
     Stage2TeamExtras,
     _add_stage2_cross_room_terms,
     _build_local_team_context,
+    _cc_only_token_signature,
     _clean_full_base_context,
     _collect_stage1_syn_flags,
     _compute_stage2_team_extras,
+    _discover_cc_groups,
     _discover_dorm_token_ops,
     _discover_office_op,
     _discover_reception_ops,
@@ -1046,6 +1048,14 @@ def _estimate_cc_extra_value(
     )
 
 
+def _is_eunectes_power_bot(op: OwnedOperator) -> bool:
+    return any(
+        parse_control_skill(sk).special_tag == "eunectes_power_bot"
+        or sk.buff_id.startswith("control_pow_bot")
+        for sk in op.skills_for_room("CONTROL")
+    )
+
+
 def _build_cyclic_support_triples(
     reg_main: CCPowerRegime,
     owned_ops: list[OwnedOperator],
@@ -1053,7 +1063,7 @@ def _build_cyclic_support_triples(
     shift_hours: float,
     allow_immortal_cc_reuse: bool = True,
     max_dorm_holders: int | None = None,
-    max_alt_variants: int = 2,
+    max_alt_variants: int | None = 2,
 ) -> list[tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime]]:
     """Build up to max_alt_variants 3-period support triples with valid staggered rest."""
     facs = config["facilities"]
@@ -1124,7 +1134,7 @@ def _build_cyclic_support_triples(
             config,
             forbidden_ids=frozenset(cc_b_forbidden),
             reusable_dorm_ops=active_dorm,
-            max_regimes=8,
+            max_regimes=None,
         )
 
         # Rank Shift B CC archetypes strictly by CC-only synergy value (Power is staggered separately)
@@ -1144,7 +1154,18 @@ def _build_cyclic_support_triples(
             )
             return (is_unbacked_eun, not has_karlan, -cc_val, r.cc_max_drain, r.name)
 
-        alt_regs_sorted = sorted(alt_regs, key=_alt_cc_rank)
+        best_by_cc_sig: dict[tuple[Any, ...], CCPowerRegime] = {}
+        for r in alt_regs:
+            cc_sig = _cc_only_token_signature(r)
+            prev = best_by_cc_sig.get(cc_sig)
+            if prev is None:
+                best_by_cc_sig[cc_sig] = r
+            else:
+                r_key = (r.cc_max_drain, _alt_cc_rank(r))
+                p_key = (prev.cc_max_drain, _alt_cc_rank(prev))
+                if r_key < p_key:
+                    best_by_cc_sig[cc_sig] = r
+        alt_regs_dedup = sorted(best_by_cc_sig.values(), key=_alt_cc_rank)
         seen_cc_sigs: set[tuple[frozenset[str], frozenset[str], frozenset[str]]] = set()
 
         def _build_cc_variant(alt_cc_ops: tuple[OwnedOperator, ...]) -> None:
@@ -1153,7 +1174,7 @@ def _build_cyclic_support_triples(
                 for op in alt_cc_ops
                 if op.char_id not in active_dorm_ids
                 and op.char_id not in cc_main_ids
-                and (has_lancet_in_main or op.name != "Eunectes")
+                and (has_lancet_in_main or not _is_eunectes_power_bot(op))
             ]
             if len(cc_main) >= 4 and len(alt_disjoint) >= 2:
                 core_3 = cc_main[:3]
@@ -1166,26 +1187,24 @@ def _build_cyclic_support_triples(
                     for sk in op.skills_for_room("CONTROL")
                 )
 
-                disjoint_names = {op.name for op in alt_disjoint}
-                has_karlan_pair = (
-                    "Gnosis" in disjoint_names and "SilverAsh the Reignfrost" in disjoint_names
-                )
-                has_babel_pair = (
-                    "Civilight Eterna" in disjoint_names and "Wiš'adel" in disjoint_names
-                )
+                alt_groups = _discover_cc_groups(alt_disjoint)
+                karlan_ids = {o.char_id for o in alt_groups["karlan"]}
+                babel_ids = {o.char_id for o in alt_groups["babel"]}
+                has_karlan_pair = len(karlan_ids) >= 2
+                has_babel_pair = len(babel_ids) >= 2
 
                 def _alt_key(op: OwnedOperator) -> tuple[int, bool, bool, bool, str]:
                     if core_has_global:
-                        if has_babel_pair and op.name in ("Civilight Eterna", "Wiš'adel"):
+                        if has_babel_pair and op.char_id in babel_ids:
                             pair_rank = 0
-                        elif has_karlan_pair and op.name in ("Gnosis", "SilverAsh the Reignfrost"):
+                        elif has_karlan_pair and op.char_id in karlan_ids:
                             pair_rank = 1
                         else:
                             pair_rank = 2
                     else:
-                        if has_karlan_pair and op.name in ("Gnosis", "SilverAsh the Reignfrost"):
+                        if has_karlan_pair and op.char_id in karlan_ids:
                             pair_rank = 0
-                        elif has_babel_pair and op.name in ("Civilight Eterna", "Wiš'adel"):
+                        elif has_babel_pair and op.char_id in babel_ids:
                             pair_rank = 1
                         else:
                             pair_rank = 2
@@ -1194,7 +1213,7 @@ def _build_cyclic_support_triples(
                         i.special_tag in ("wisadel_babel", "mlynar_business", "gnosis_karlan", "reignfrost_karlan")
                         for i in infos
                     )
-                    is_synergy = op.name == "Civilight Eterna" or any(
+                    is_synergy = op.char_id in babel_ids or op.char_id in karlan_ids or any(
                         i.special_tag in ("wisadel_babel", "mlynar_business", "gnosis_karlan", "reignfrost_karlan")
                         for i in infos
                     )
@@ -1213,10 +1232,10 @@ def _build_cyclic_support_triples(
                     | cc2_seed_ids
                     | locked_off_ids
                 )
-                alt_rest = [op for op in alt_disjoint[2:] if op.name != "Eunectes" and op.char_id not in excl_extra]
+                alt_rest = [op for op in alt_disjoint[2:] if not _is_eunectes_power_bot(op) and op.char_id not in excl_extra]
                 seen_extra = {op.char_id for op in alt_rest}
                 for op in work_pool:
-                    if op.char_id in excl_extra or op.char_id in seen_extra or _has_tf_skill(op) or op.name == "Eunectes":
+                    if op.char_id in excl_extra or op.char_id in seen_extra or _has_tf_skill(op) or _is_eunectes_power_bot(op):
                         continue
                     if not op.skills_for_room("CONTROL"):
                         continue
@@ -1263,8 +1282,8 @@ def _build_cyclic_support_triples(
                 seen_cc_sigs.add(sig)
                 cc_triples.append((cc_0, cc_1, cc_2))
 
-        for alt_r in alt_regs_sorted:
-            if len(cc_triples) >= max(1, max_alt_variants):
+        for alt_r in alt_regs_dedup:
+            if max_alt_variants is not None and len(cc_triples) >= max(1, max_alt_variants):
                 break
             _build_cc_variant(alt_r.cc_ops)
         if not cc_triples:
@@ -2177,16 +2196,87 @@ def optimize_cyclic_three_shifts(
     demand = _owned_token_demand(owned_ops)
     demanded_dorm_holders = _discover_dorm_token_ops(owned_ops, demand=demand)
     n_dh = len(demanded_dorm_holders)
-    base_caps = list(dict.fromkeys(c for c in (n_dh, 3, 2, 0) if 0 <= c <= n_dh))
     best_eval: FullCyclicEvaluation | None = None
     facs_cfg = effective_config["facilities"]
     power_list_cfg = facs_cfg.get("power_plants", [])
     office_def_cfg = facs_cfg.get("office")
     rec_def_cfg = facs_cfg.get("reception")
+    single_period_score_cache: dict[tuple[BaseTokens, frozenset[str], int, int], float] = {}
+
+    def _score_single_period_fast(reg_t: CCPowerRegime) -> float:
+        ckey = (reg_t.tokens, reg_t.reserved_ids, reg_t.regime_elite_facs, reg_t.regime_sui_facs)
+        cached_sc = single_period_score_cache.get(ckey)
+        if cached_sc is not None:
+            return cached_sc
+        tm = {
+            tpl.key: generate_room_teams_full(
+                owned_ops,
+                tpl.representative,
+                reg_t.tokens,
+                effective_config,
+                syn_flags,
+                excluded_ids=reg_t.reserved_ids,
+                duration_hours=shift_hours,
+                max_teams=60,
+                max_candidates=28,
+                regime_elite_facs=reg_t.regime_elite_facs,
+                regime_sui_facs=reg_t.regime_sui_facs,
+            )
+            for tpl in templates
+        }
+        ex = {
+            tpl.key: _compute_stage2_team_extras(
+                tm[tpl.key],
+                tpl.representative,
+                reg_t.tokens,
+                effective_config,
+                duration_hours=shift_hours,
+                regime_elite_facs=reg_t.regime_elite_facs,
+                regime_sui_facs=reg_t.regime_sui_facs,
+            )
+            for tpl in templates
+        }
+        solved_fast = _solve_milp_model_stage2(
+            templates,
+            tm,
+            tm,
+            ex,
+            ex,
+            w_a=1.0,
+            w_b=0.0,
+            config=effective_config,
+            gold_mode=gold_mode,
+            solve_a=True,
+            solve_b=False,
+            time_limit_ms=2000,
+        )
+        prod_fast = solved_fast[0] if solved_fast else {f["id"]: () for f in facilities_ordered}
+        used_fast = set(reg_t.reserved_ids) | {op.char_id for ops in prod_fast.values() for op in ops}
+        prod_fast = _fill_partial_rooms(prod_fast, facilities_ordered, owned_ops, used_fast)
+        full_fast = _pack_cyclic_period_assignment(reg_t, prod_fast, set(), owned_ops, effective_config)
+        ev_t = evaluate_full_shift(full_fast, effective_config, duration_hours=shift_hours)
+        sc_t = _single_shift_score(ev_t, effective_config, gold_mode, drone_lmd_value)
+        single_period_score_cache[ckey] = sc_t
+        return sc_t
+
     seen_triple_sigs: set[tuple[Any, ...]] = set()
 
-    for reg_main in shortlist:
-        for holder_cap in base_caps:
+    for reg_idx, reg_main in enumerate(shortlist):
+        target_k = 2 if reg_idx < 2 else 1
+        caps_for_reg = list(
+            dict.fromkeys(
+                c
+                for c in ((n_dh, 2, 0) if reg_idx < 2 else (n_dh, 0))
+                if 0 <= c <= n_dh
+            )
+        )
+        winning_cc_pairs: list[tuple[frozenset[str], frozenset[str]]] | None = None
+        for holder_cap in caps_for_reg:
+            k_keep = (
+                target_k
+                if (reg_idx < 2 and (winning_cc_pairs is None or holder_cap == 0))
+                else 1
+            )
             triples = _build_cyclic_support_triples(
                 reg_main,
                 owned_ops,
@@ -2194,8 +2284,16 @@ def optimize_cyclic_three_shifts(
                 shift_hours=shift_hours,
                 allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 max_dorm_holders=holder_cap,
-                max_alt_variants=1,
+                max_alt_variants=None,
             )
+            feasible_entries: list[
+                tuple[
+                    tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime],
+                    tuple[Any, ...],
+                    list[dict[str, float]],
+                    list[int],
+                ]
+            ] = []
             for triple in triples:
                 tsig = tuple(
                     (
@@ -2209,7 +2307,6 @@ def optimize_cyclic_three_shifts(
                 )
                 if tsig in seen_triple_sigs:
                     continue
-                seen_triple_sigs.add(tsig)
 
                 support_drains_by_t = [
                     _compute_regime_support_drains(reg_t, effective_config, shift_hours) for reg_t in triple
@@ -2241,6 +2338,74 @@ def optimize_cyclic_three_shifts(
                     and sum(free_after_forced) - flex_support_rest < int(math.ceil(1.5 * prod_slots))
                 ):
                     continue
+                feasible_entries.append((triple, tsig, support_drains_by_t, dorm_free_cap_by_t))
+
+            if len(feasible_entries) > k_keep:
+                if winning_cc_pairs is None:
+                    scored_entries = [
+                        (_score_single_period_fast(entry[0][2]), entry)
+                        for entry in feasible_entries
+                    ]
+                    scored_entries.sort(key=lambda x: -x[0])
+                    selected_entries: list[
+                        tuple[
+                            tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime],
+                            tuple[Any, ...],
+                            list[dict[str, float]],
+                            list[int],
+                        ]
+                    ] = []
+                    seen_alt_cc: set[tuple[Any, ...]] = set()
+                    chosen_ids: set[int] = set()
+                    for _sc_e, entry in scored_entries:
+                        if len(selected_entries) >= target_k:
+                            break
+                        cc2_sig = _cc_only_token_signature(entry[0][2])
+                        if cc2_sig not in seen_alt_cc:
+                            seen_alt_cc.add(cc2_sig)
+                            selected_entries.append(entry)
+                            chosen_ids.add(id(entry))
+                    if len(selected_entries) < target_k:
+                        for _sc_e, entry in scored_entries:
+                            if len(selected_entries) >= target_k:
+                                break
+                            if id(entry) not in chosen_ids:
+                                selected_entries.append(entry)
+                                chosen_ids.add(id(entry))
+                    winning_cc_pairs = [
+                        (
+                            frozenset(o.char_id for o in entry[0][1].cc_ops),
+                            frozenset(o.char_id for o in entry[0][2].cc_ops),
+                        )
+                        for entry in selected_entries
+                    ]
+                    selected_entries = selected_entries[:k_keep]
+                else:
+                    matched_entries = [
+                        entry
+                        for entry in feasible_entries
+                        if (
+                            frozenset(o.char_id for o in entry[0][1].cc_ops),
+                            frozenset(o.char_id for o in entry[0][2].cc_ops),
+                        )
+                        in winning_cc_pairs
+                    ]
+                    matched_entries.sort(
+                        key=lambda entry: winning_cc_pairs.index(
+                            (
+                                frozenset(o.char_id for o in entry[0][1].cc_ops),
+                                frozenset(o.char_id for o in entry[0][2].cc_ops),
+                            )
+                        )
+                    )
+                    selected_entries = matched_entries[:k_keep] if matched_entries else feasible_entries[:k_keep]
+            else:
+                selected_entries = feasible_entries
+
+            for triple, tsig, support_drains_by_t, dorm_free_cap_by_t in selected_entries:
+                if tsig in seen_triple_sigs:
+                    continue
+                seen_triple_sigs.add(tsig)
 
                 teams_by_t: list[dict[str, list[TeamCandidate]]] = []
                 extras_by_t: list[dict[str, dict[frozenset[str], Stage2TeamExtras]]] = []

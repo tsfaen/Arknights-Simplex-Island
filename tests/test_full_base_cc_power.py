@@ -513,6 +513,33 @@ class FullBaseCCPowerTests(unittest.TestCase):
         self.assertIn("syn_mujica_01", {op.char_id for op in groups["ave_mujica"]})
         self.assertIn("syn_eun_01", {op.char_id for op in groups["eunectes"]})
 
+    def test_shift_b_stage2_regimes_returns_multiple_distinct_cc_archetypes(self) -> None:
+        from src.full_base_optimizer import (
+            _build_shift_b_stage2_regimes,
+            _cc_only_token_signature,
+            generate_stage2_regimes,
+        )
+
+        regs_a = generate_stage2_regimes(self.all_ops, self.cfg_243, max_regimes=None)
+        reg_a = next(r for r in regs_a if r.name.startswith("karlan_"))
+        dorm_ids_a = {op.char_id for ops in reg_a.dorm_token_ops.values() for op in ops}
+        working_a_ids = set(reg_a.reserved_ids) - dorm_ids_a
+
+        b_regs = _build_shift_b_stage2_regimes(
+            reg_a,
+            self.all_ops,
+            self.cfg_243,
+            allow_immortal_cc_reuse=True,
+            max_shift_b=None,
+        )
+        self.assertGreaterEqual(len(b_regs), 3)
+        distinct_cc_sigs = {_cc_only_token_signature(r) for r in b_regs}
+        self.assertGreaterEqual(len(distinct_cc_sigs), 3)
+        for rb in b_regs:
+            dorm_ids_b = {op.char_id for ops in rb.dorm_token_ops.values() for op in ops}
+            working_b_ids = set(rb.reserved_ids) - dorm_ids_b
+            self.assertEqual(working_a_ids & working_b_ids, set())
+
 
 if __name__ == "__main__":
     unittest.main()
