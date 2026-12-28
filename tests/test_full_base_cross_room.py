@@ -250,8 +250,11 @@ class FullBaseCrossRoomTests(unittest.TestCase):
             ev_greedy.shift_a.instant_value_per_hour + 1e-6,
             ev_cycle.shift_a.instant_value_per_hour,
         )
-        # Fallback Office operator in 2-4-3 Shift B should pick a negative-drain operator (<= 0.60/hr with Babel)
-        self.assertLessEqual(ev_cycle.shift_b.rooms["office"].max_drain_per_hour, 0.60)
+        # Shift B (6.86h on 2-4-3 Lv.5 Dorms) has ample morale headroom, so exact support refinement
+        # should pick a high-speed HR Office operator (>= +45%) rather than sacrificing speed for low drain.
+        off_b = ev_cycle.shift_b.rooms["office"]
+        self.assertGreaterEqual(off_b.efficiency_pct, 45.0)
+        self.assertLessEqual(off_b.max_drain_per_hour * ev_cycle.shift_b_hours, 24.0 + 1e-6)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from itertools import combinations
 from typing import Any
 
 from src.evaluator import (
+    FullCyclicEvaluation,
     FullShiftEvaluation,
     FullTwoShiftEvaluation,
     RoomEvaluation,
@@ -137,6 +138,71 @@ def _op_drone_score(op: OwnedOperator) -> float:
     return sum(parse_power_skill(sk).drone_speed_pct for sk in op.skills_for_room("POWER"))
 
 
+def _eval_power_op_score(
+    op: OwnedOperator,
+    p_def: dict[str, Any],
+    base_ctx: BaseContext,
+    config: dict[str, Any],
+    duration_hours: float = 12.0,
+) -> tuple[float, float]:
+    """Return exact (drone_speed_pct, drain_per_hour) via evaluate_power_plant."""
+    ev = evaluate_power_plant(p_def, (op,), base_ctx, config, duration_hours=duration_hours)
+    return (ev.efficiency_pct, ev.max_drain_per_hour)
+
+
+def _owned_token_demand(pool: list[OwnedOperator]) -> set[str]:
+    """Return token categories ('pi', 'sr', 'mm', 'wp') actually consumed by any operator in pool."""
+    demand: set[str] = set()
+    for op in pool:
+        for sk in op.active_skills:
+            bid = sk.buff_id
+            if bid in ("manu_prod_spd_bd[000]", "manu_prod_spd_bd[010]"):
+                demand.add("pi")
+            elif bid in ("trade_ord_spd_bd[000]", "trade_ord_spd_bd[010]"):
+                demand.add("pi")
+                demand.add("sr")
+            elif bid in ("trade_ord_spd_bd[100]", "manu_prod_spd_bd[400]"):
+                demand.add("mm")
+            elif bid in (
+                "trade_ord_spd_bd_n2[000]",
+                "manu_prod_spd_bd[300]",
+                "manu_prod_spd_bd[200]",
+                "manu_prod_spd_bd[201]",
+            ):
+                demand.add("wp")
+    return demand
+
+
+def _schedule_rank_key(ev: FullTwoShiftEvaluation | FullCyclicEvaluation) -> tuple[float, float, float, float]:
+    """Lexicographic key: primary objective, then drone rate, HR Office speed, and Reception speed."""
+    if isinstance(ev, FullTwoShiftEvaluation):
+        shifts_w = [
+            (ev.shift_a_hours / ev.cycle_hours, ev.shift_a),
+            (ev.shift_b_hours / ev.cycle_hours, ev.shift_b),
+        ]
+    else:
+        w = 1.0 / len(ev.shifts)
+        shifts_w = [(w, sh) for sh in ev.shifts]
+    avg_off = sum(
+        wt * r.efficiency_pct
+        for wt, sh in shifts_w
+        for r in sh.rooms.values()
+        if r.room_type == "HIRE"
+    )
+    avg_rec = sum(
+        wt * r.efficiency_pct
+        for wt, sh in shifts_w
+        for r in sh.rooms.values()
+        if r.room_type == "MEETING"
+    )
+    return (
+        round(ev.objective_per_hour, 2),
+        round(ev.avg_drone_rate_per_hour, 3),
+        round(avg_off, 2),
+        round(avg_rec, 2),
+    )
+
+
 def _op_cc_recovery_score(op: OwnedOperator) -> float:
     score = 0.0
     for sk in op.skills_for_room("CONTROL"):
@@ -157,6 +223,10 @@ def _pick_power_preset(
     power_list: list[dict[str, Any]],
     mode: str,
     exclude_ids: set[str] | None = None,
+    *,
+    config: dict[str, Any] | None = None,
+    base_ctx: BaseContext | None = None,
+    duration_hours: float = 12.0,
 ) -> dict[str, tuple[OwnedOperator, ...]] | None:
     """Build a Power Plant assignment matching one named Power archetype."""
     num_pp = len(power_list)
@@ -168,10 +238,23 @@ def _pick_power_preset(
         return None
     by_name = {op.name: op for op in avail}
 
+    score_cache: dict[str, float] = {}
+
+    def _drone_val(op: OwnedOperator) -> float:
+        cached = score_cache.get(op.char_id)
+        if cached is not None:
+            return cached
+        if config is not None and base_ctx is not None:
+            val, _d = _eval_power_op_score(op, power_list[0], base_ctx, config, duration_hours=duration_hours)
+        else:
+            val = _op_drone_score(op)
+        score_cache[op.char_id] = val
+        return val
+
     def _top_drone(candidates: list[OwnedOperator], count: int, used: set[str]) -> list[OwnedOperator]:
         ranked = sorted(
             (op for op in candidates if op.char_id not in used),
-            key=lambda o: (-_op_drone_score(o), _has_tf_skill(o), -o.rarity, o.name),
+            key=lambda o: (-_drone_val(o), _has_tf_skill(o), -o.rarity, o.name),
         )
         return ranked[:count]
 
@@ -1772,7 +1855,18 @@ def _pack_dormitories(
     return {d["id"]: tuple(buckets[d["id"]]) for d in dorm_list}
 
 
-def _discover_dorm_token_ops(pool: list[OwnedOperator]) -> list[OwnedOperator]:
+_DORM_TOKEN_TO_DEMAND: dict[str, str] = {
+    "iris_pi": "pi",
+    "czerny_pi": "pi",
+    "senshi_monster_meal": "mm",
+    "virtuosa_sr": "sr",
+}
+
+
+def _discover_dorm_token_ops(
+    pool: list[OwnedOperator],
+    demand: set[str] | None = None,
+) -> list[OwnedOperator]:
     """Discover dedicated Dormitory token producers data-driven from parsed skills."""
     found: list[OwnedOperator] = []
     seen: set[str] = set()
@@ -1786,6 +1880,8 @@ def _discover_dorm_token_ops(pool: list[OwnedOperator]) -> list[OwnedOperator]:
         for sk in op.skills_for_room("DORMITORY"):
             tag = parse_dorm_skill(sk).special_tag
             if tag in tag_order:
+                if demand is not None and _DORM_TOKEN_TO_DEMAND[tag] not in demand:
+                    continue
                 best_rank = min(best_rank, tag_order[tag])
         if best_rank < 99:
             ranked.append((best_rank, op))
@@ -1800,8 +1896,12 @@ def _discover_office_op(
     pool: list[OwnedOperator],
     preferred_tag: str,
     exclude_ids: set[str],
+    *,
+    base_ctx: BaseContext | None = None,
+    config: dict[str, Any] | None = None,
+    max_drain: float | None = None,
 ) -> tuple[OwnedOperator, ...]:
-    """Pick an Office operator matching preferred_tag, else best low-drain non-TP/Factory op."""
+    """Pick an Office operator matching preferred_tag, else exact-evaluated best speed within drain."""
     avail = [op for op in pool if op.char_id not in exclude_ids and op.skills_for_room("HIRE")]
     if not avail:
         return ()
@@ -1814,14 +1914,59 @@ def _discover_office_op(
         if matching:
             return (matching[0],)
 
-    # Fallback: prefer lowest drain (including negative-drain modifiers), non-TP/Factory, high contacting speed
-    def _off_key(op: OwnedOperator) -> tuple[float, bool, float, int, str]:
+    office_def = config["facilities"].get("office") if config is not None else None
+    if office_def is not None and base_ctx is not None:
+        scored: list[tuple[Any, OwnedOperator]] = []
+        for op in avail:
+            ev = evaluate_office(office_def, (op,), base_ctx, config)
+            d = ev.max_drain_per_hour
+            spd = ev.efficiency_pct
+            if max_drain is not None:
+                over = d > max_drain + 1e-6
+                key: Any = (over, _has_tf_skill(op), -spd, d, -op.rarity, op.name)
+            else:
+                key = (d > 1.0 + 1e-6, _has_tf_skill(op), -spd, d, -op.rarity, op.name)
+            scored.append((key, op))
+        scored.sort(key=lambda x: x[0])
+        return (scored[0][1],)
+
+    # Fallback without config/context: avoid extra drain, prefer non-TP/Factory, highest speed
+    def _off_key(op: OwnedOperator) -> tuple[bool, bool, float, float, int, str]:
         d_mod = sum(parse_office_skill(sk).self_drain_mod for sk in op.skills_for_room("HIRE"))
         spd = sum(parse_office_skill(sk).contact_speed_pct for sk in op.skills_for_room("HIRE"))
-        return (d_mod, _has_tf_skill(op), -spd, -op.rarity, op.name)
+        return (d_mod > 1e-6, _has_tf_skill(op), -spd, d_mod, -op.rarity, op.name)
 
     avail.sort(key=_off_key)
     return (avail[0],)
+
+
+def _reception_synergy_pairs(pool: list[OwnedOperator]) -> list[tuple[OwnedOperator, OwnedOperator]]:
+    """Build explicit pair-synergy Reception teams (Suzuran/Vulpisfoglia, Typhon/Valarqvin, Sami, Blacksteel)."""
+    by_name = {op.name: op for op in pool}
+    pairs: list[tuple[OwnedOperator, OwnedOperator]] = []
+    seen: set[frozenset[str]] = set()
+
+    def _add_pair(a: OwnedOperator, b: OwnedOperator) -> None:
+        if a.char_id == b.char_id:
+            return
+        k = frozenset((a.char_id, b.char_id))
+        if k not in seen:
+            seen.add(k)
+            pairs.append((a, b))
+
+    for n1, n2 in (("Vulpisfoglia", "Suzuran"), ("Valarqvin", "Typhon")):
+        if n1 in by_name and n2 in by_name:
+            _add_pair(by_name[n1], by_name[n2])
+
+    sami_ops = [op for op in pool if op.nation_id == "sami"]
+    if "Typhon" in by_name:
+        for s in sami_ops:
+            _add_pair(by_name["Typhon"], s)
+    bs_ops = [op for op in pool if op.group_id == "blacksteel"]
+    if "Surfer" in by_name:
+        for b in bs_ops:
+            _add_pair(by_name["Surfer"], b)
+    return pairs
 
 
 def _discover_reception_ops(
@@ -1829,13 +1974,54 @@ def _discover_reception_ops(
     max_ops: int,
     exclude_ids: set[str],
     prefer_names: tuple[str, ...] = (),
+    *,
+    base_ctx: BaseContext | None = None,
+    config: dict[str, Any] | None = None,
+    max_drain: float | None = None,
 ) -> tuple[OwnedOperator, ...]:
-    """Pick up to max_ops low-drain Reception operators without stealing TP/Factory stars."""
+    """Pick up to max_ops Reception operators maximizing exact clue speed without hurting drain/production."""
     if max_ops <= 0:
         return ()
     avail = [op for op in pool if op.char_id not in exclude_ids and op.skills_for_room("MEETING")]
     if not avail:
         return ()
+
+    rec_def = config["facilities"].get("reception") if config is not None else None
+    if rec_def is not None and base_ctx is not None and not prefer_names:
+        non_tf = [op for op in avail if not _has_tf_skill(op)]
+        search_pool = non_tf if len(non_tf) >= max_ops else avail
+
+        def _solo_score(op: OwnedOperator) -> tuple[bool, float, float, int, str]:
+            ev = evaluate_reception(rec_def, (op,), base_ctx, config)
+            bad = ev.max_drain_per_hour > (max_drain + 1e-6 if max_drain is not None else 1.0 + 1e-6)
+            return (bad, -ev.efficiency_pct, ev.max_drain_per_hour, -op.rarity, op.name)
+
+        ranked_solo = sorted(search_pool, key=_solo_score)
+        cands: list[tuple[OwnedOperator, ...]] = [(op,) for op in ranked_solo[:14]]
+        if max_ops >= 2:
+            top_slice = ranked_solo[:14]
+            for a, b in combinations(top_slice, 2):
+                cands.append((a, b))
+            for a, b in _reception_synergy_pairs(search_pool):
+                cands.append((a, b))
+        seen_c: set[frozenset[str]] = set()
+        best_key: tuple[Any, ...] | None = None
+        best_team: tuple[OwnedOperator, ...] = ()
+        for team in cands:
+            if len(team) > max_ops:
+                continue
+            sig = frozenset(op.char_id for op in team)
+            if sig in seen_c:
+                continue
+            seen_c.add(sig)
+            ev = evaluate_reception(rec_def, team, base_ctx, config)
+            over = ev.max_drain_per_hour > (max_drain + 1e-6 if max_drain is not None else 1.0 + 1e-6)
+            key = (over, -ev.efficiency_pct, -len(team), ev.max_drain_per_hour, tuple(sorted(op.name for op in team)))
+            if best_key is None or key < best_key:
+                best_key = key
+                best_team = team
+        return best_team
+
     chosen: list[OwnedOperator] = []
     used: set[str] = set()
     by_name = {op.name: op for op in avail}
@@ -1996,7 +2182,8 @@ def generate_stage2_regimes(
         for op in reusable_dorm_ops:
             if op.char_id not in seen_dp:
                 dorm_search_pool.append(op)
-    dorm_token_holders = _discover_dorm_token_ops(dorm_search_pool)
+    demand = _owned_token_demand(pool)
+    dorm_token_holders = _discover_dorm_token_ops(dorm_search_pool, demand=demand)
     dorm_token_ids = {op.char_id for op in dorm_token_holders}
     # Cap dedicated dorm holders to assumed_dorm_count so tiny rosters stay honest
     active_dorm_holders = dorm_token_holders[:assumed_dorm_count] if total_dorm_slots > 0 else []
@@ -2016,10 +2203,19 @@ def generate_stage2_regimes(
                 seen.add(op.char_id)
         return out
 
-    # Power presets from work_pool
+    # Power presets from work_pool using exact evaluator scoring (captures Philae/Spuria/etc.)
+    total_dorm_levels = sum(int(d["level"]) for d in dorm_list)
+    pwr_eval_ctx = _clean_full_base_context(
+        config,
+        BaseTokens(
+            full_base_active=True,
+            num_power_plants=len(power_list),
+            total_dorm_levels=total_dorm_levels,
+        ),
+    )
     power_presets: dict[str, dict[str, tuple[OwnedOperator, ...]]] = {}
     for mode in ("max_drone", "eunectes_lancet_drone", "eunectes_lancet_robots", "greyy_alt_pp", "all_robots"):
-        pa = _pick_power_preset(work_pool, power_list, mode)
+        pa = _pick_power_preset(work_pool, power_list, mode, config=config, base_ctx=pwr_eval_ctx)
         if pa is not None:
             power_presets[mode] = pa
     if not power_presets and power_list:
@@ -2053,48 +2249,44 @@ def generate_stage2_regimes(
     for sr in s1_regs:
         if sr.name.startswith("sui_wp"):
             has_sui_in_s1 = True
-            off_tag = "mulberry_wp"
-            rec_prefs: tuple[str, ...] = ("Ch'en the Dawnstreak", "Laios")
-        elif sr.name.startswith("r6_immortal"):
-            off_tag = "whisperain_pi"
-            rec_prefs = ("Iana", "Laios")
+            off_tag = "mulberry_wp" if "wp" in demand else ""
         elif sr.name.startswith("minimal_clean"):
-            off_tag = "whisperain_pi"
-            rec_prefs = ("Laios", "Iana")
+            off_tag = ""
         else:
-            off_tag = "whisperain_pi"
-            rec_prefs = ("Laios", "Iana")
+            off_tag = "whisperain_pi" if "pi" in demand else ""
+        rec_prefs: tuple[str, ...] = ()
 
-        inherited_specs.append((sr.name, sr.cc_ops, sr.power_assignments, off_tag, rec_prefs, True))
+        inherited_specs.append((sr.name, sr.cc_ops, sr.power_assignments, off_tag, rec_prefs, bool(active_dorm_holders)))
         if top_eun_sr is None and sr.name.startswith("automation_eunectes"):
             top_eun_sr = sr
         if top_karlan_sr is None and sr.name.startswith("karlan_"):
             top_karlan_sr = sr
 
     # Ensure WP (Mulberry + Sui) is always represented even if Stage 1 ranked sui_wp outside top 8
-    if sui and not has_sui_in_s1:
+    if sui and not has_sui_in_s1 and "wp" in demand:
         base_global_cc = next(
             (list(sr.cc_ops) for sr in s1_regs if sr.name.startswith(("global_babel", "global_no_babel"))),
             [],
         )
-        specs.append(("wp_sui_mulberry", sui + base_global_cc, default_pwr, "mulberry_wp", ("Ch'en the Dawnstreak", "Laios"), True))
-    if sui and eunectes:
+        specs.append(("wp_sui_mulberry", sui + base_global_cc, default_pwr, "mulberry_wp", (), bool(active_dorm_holders)))
+    if sui and eunectes and "wp" in demand:
         base_global_cc = next(
             (list(sr.cc_ops) for sr in s1_regs if sr.name.startswith(("global_babel", "global_no_babel"))),
             [],
         )
-        specs.append(("wp_eunectes_mulberry", sui + eunectes + base_global_cc[:2], eun_pwr, "mulberry_wp", ("Ch'en the Dawnstreak", "Laios"), True))
+        specs.append(("wp_eunectes_mulberry", sui + eunectes + base_global_cc[:2], eun_pwr, "mulberry_wp", (), bool(active_dorm_holders)))
 
     # SR Universe (Bassline + Virtuosa) paired with top automation_eunectes / karlan
-    if has_bassline:
+    if has_bassline and "sr" in demand:
         if top_eun_sr is not None:
-            inherited_specs.append(("sr_bassline_eunectes", top_eun_sr.cc_ops, top_eun_sr.power_assignments, "bassline_sr", ("Laios", "Iana"), True))
+            inherited_specs.append(("sr_bassline_eunectes", top_eun_sr.cc_ops, top_eun_sr.power_assignments, "bassline_sr", (), bool(active_dorm_holders)))
         if top_karlan_sr is not None:
-            inherited_specs.append(("sr_bassline_karlan", top_karlan_sr.cc_ops, top_karlan_sr.power_assignments, "bassline_sr", ("Laios", "Iana"), True))
+            inherited_specs.append(("sr_bassline_karlan", top_karlan_sr.cc_ops, top_karlan_sr.power_assignments, "bassline_sr", (), bool(active_dorm_holders)))
 
     # Ave Mujica Passion
     if len(ave_mujica) >= 3:
-        specs.append(("ave_mujica_passion", ave_mujica, default_pwr, "whisperain_pi", ("Laios", "Iana"), True))
+        pi_tag = "whisperain_pi" if "pi" in demand else ""
+        specs.append(("ave_mujica_passion", ave_mujica, default_pwr, pi_tag, (), bool(active_dorm_holders)))
 
     # Clean fallback
     if not any(sr.name.startswith("minimal_clean") for sr in s1_regs):
@@ -2113,9 +2305,19 @@ def generate_stage2_regimes(
     ) -> None:
         pwr_ids = {op.char_id for ops in pa.values() for op in ops}
         used_so_far = set(pwr_ids) | {op.char_id for op in cc_ops}
-        office_ops = _discover_office_op(work_pool, off_tag, used_so_far) if office_def else ()
+        dt_list = active_dorm_holders if use_dt else []
+        prelim_assign: dict[str, tuple[OwnedOperator, ...]] = dict(pa)
+        if cc_def:
+            prelim_assign[cc_def["id"]] = cc_ops
+        if dt_list and dorm_list:
+            prelim_assign.update(_pack_dormitories(dorm_list, dt_list, []))
+        prelim_ctx = build_full_base_context(prelim_assign, config)
+        office_ops = _discover_office_op(work_pool, off_tag, used_so_far, base_ctx=prelim_ctx, config=config) if office_def else ()
         used_so_far.update(op.char_id for op in office_ops)
-        rec_ops = _discover_reception_ops(work_pool, rec_slots, used_so_far, prefer_names=rec_prefs) if reception_def else ()
+        if office_def and office_ops:
+            prelim_assign[office_def["id"]] = office_ops
+            prelim_ctx = build_full_base_context(prelim_assign, config)
+        rec_ops = _discover_reception_ops(work_pool, rec_slots, used_so_far, prefer_names=rec_prefs, base_ctx=prelim_ctx, config=config) if reception_def else ()
         dt_list = active_dorm_holders if use_dt else []
         sig = (
             frozenset(op.char_id for op in cc_ops),
@@ -2799,11 +3001,33 @@ def _build_shift_b_stage2_regimes(
 
     if allow_immortal_cc_reuse and reg_a.cc_max_drain == 0.0 and len(reg_a.cc_ops) > 0:
         pool_b = [op for op in owned_ops if op.char_id not in working_a_ids and op.char_id not in dorm_holder_ids_a]
-        pa_b = _pick_power_preset(pool_b, power_list, "max_drone") or {p["id"]: () for p in power_list}
+        demand = _owned_token_demand(owned_ops)
+        dorm_list = facs.get("dormitories", [])
+        total_dorm_levels = sum(int(d["level"]) for d in dorm_list)
+        pwr_ctx = _clean_full_base_context(
+            config,
+            BaseTokens(
+                full_base_active=True,
+                num_power_plants=len(power_list),
+                total_dorm_levels=total_dorm_levels,
+            ),
+        )
+        pa_b = _pick_power_preset(pool_b, power_list, "max_drone", config=config, base_ctx=pwr_ctx) or {p["id"]: () for p in power_list}
         used_b = {op.char_id for ops in pa_b.values() for op in ops}
-        off_b = _discover_office_op(pool_b, "whisperain_pi", used_b) if office_def else ()
+        prelim_b: dict[str, tuple[OwnedOperator, ...]] = dict(pa_b)
+        cc_def = facs.get("control_center")
+        if cc_def:
+            prelim_b[cc_def["id"]] = reg_a.cc_ops
+        if dorm_holders_a and dorm_list:
+            prelim_b.update(_pack_dormitories(dorm_list, dorm_holders_a, []))
+        prelim_ctx_b = build_full_base_context(prelim_b, config)
+        off_tag_b = "whisperain_pi" if "pi" in demand else ""
+        off_b = _discover_office_op(pool_b, off_tag_b, used_b, base_ctx=prelim_ctx_b, config=config) if office_def else ()
         used_b.update(op.char_id for op in off_b)
-        rec_b = _discover_reception_ops(pool_b, int(reception_def["max_operators"]), used_b, ("Iana", "Laios")) if reception_def else ()
+        if office_def and off_b:
+            prelim_b[office_def["id"]] = off_b
+            prelim_ctx_b = build_full_base_context(prelim_b, config)
+        rec_b = _discover_reception_ops(pool_b, int(reception_def["max_operators"]), used_b, base_ctx=prelim_ctx_b, config=config) if reception_def else ()
         reg_b = _evaluate_stage2_regime(
             f"{reg_a.name}_immortal_b",
             reg_a.cc_ops,
@@ -2856,6 +3080,170 @@ def _build_shift_b_stage2_regimes(
 
     b_regs.sort(key=_b2_rank)
     return b_regs[:1]
+
+
+def _refine_two_shift_support(
+    shift_a: dict[str, tuple[OwnedOperator, ...]],
+    shift_b: dict[str, tuple[OwnedOperator, ...]],
+    reg_a: CCPowerRegime,
+    reg_b: CCPowerRegime,
+    owned_ops: list[OwnedOperator],
+    config: dict[str, Any],
+    *,
+    gold_mode: str,
+    drone_lmd_value: float,
+    allow_immortal_cc_reuse: bool,
+) -> FullTwoShiftEvaluation:
+    """Upgrade non-token Office, Reception, and Power slots using spare ops without hurting primary/morale."""
+    facs = config["facilities"]
+    office_def = facs.get("office")
+    rec_def = facs.get("reception")
+    power_list = facs.get("power_plants", [])
+    dorm_list = facs.get("dormitories", [])
+    dorm_ids = {d["id"] for d in dorm_list}
+    demand = _owned_token_demand(owned_ops)
+
+    cur_a = dict(shift_a)
+    cur_b = dict(shift_b)
+    best_ev = evaluate_full_two_shift_schedule(
+        cur_a,
+        cur_b,
+        config,
+        gold_mode=gold_mode,
+        drone_lmd_value=drone_lmd_value,
+        allow_immortal_cc_reuse=allow_immortal_cc_reuse,
+    )
+    if not best_ev.steady_state_feasible:
+        return best_ev
+
+    max_morale = float(config["morale"]["max_morale"])
+    dorm_rec = float(config["morale"]["dorm_recovery_per_hour"])
+    t_a = best_ev.shift_a_hours
+    t_b = best_ev.shift_b_hours
+    max_a_drain = max_morale / t_a if t_a > 1e-6 else 1.0
+    max_b_drain = min(max_morale / t_b, (dorm_rec * t_a) / t_b) if t_b > 1e-6 else 1.0
+
+    def _is_locked_office(ops: tuple[OwnedOperator, ...]) -> bool:
+        for op in ops:
+            for sk in op.skills_for_room("HIRE"):
+                tag = parse_office_skill(sk).special_tag
+                if (tag == "whisperain_pi" and "pi" in demand) or (
+                    tag == "mulberry_wp" and "wp" in demand
+                ) or (tag == "bassline_sr" and "sr" in demand):
+                    return True
+        return False
+
+    def _is_locked_power_op(op: OwnedOperator, reg: CCPowerRegime) -> bool:
+        if op.name in ("Lancet-2", "Greyy the Lightningbearer"):
+            return True
+        if op.name == "'Justice Knight'" and any(o.name == "Wild Mane" for o in owned_ops):
+            return True
+        if op.name in OPERATION_PLATFORM_NAMES and reg.tokens.effective_power_plants > len(power_list):
+            return True
+        return False
+
+    def _work_ids(s_map: dict[str, tuple[OwnedOperator, ...]]) -> set[str]:
+        return {op.char_id for fid, ops in s_map.items() if fid not in dorm_ids for op in ops}
+
+    for is_a, target_map, other_map, reg, max_d in (
+        (True, cur_a, cur_b, reg_a, max_a_drain),
+        (False, cur_b, cur_a, reg_b, max_b_drain),
+    ):
+        # 1. Refine HR Office if not token-locked
+        if office_def:
+            oid = office_def["id"]
+            cur_off = target_map.get(oid, ())
+            if not _is_locked_office(cur_off):
+                excl = (_work_ids(target_map) - {op.char_id for op in cur_off}) | _work_ids(other_map) | {
+                    op.char_id for ops in reg.dorm_token_ops.values() for op in ops
+                }
+                ctx = build_full_base_context(target_map, config, duration_hours=t_a if is_a else t_b)
+                cand_off = _discover_office_op(owned_ops, "", excl, base_ctx=ctx, config=config, max_drain=max_d)
+                if cand_off and {o.char_id for o in cand_off} != {o.char_id for o in cur_off}:
+                    trial_map = dict(target_map)
+                    trial_map[oid] = cand_off
+                    trial_ev = evaluate_full_two_shift_schedule(
+                        trial_map if is_a else cur_a,
+                        cur_b if is_a else trial_map,
+                        config,
+                        gold_mode=gold_mode,
+                        drone_lmd_value=drone_lmd_value,
+                        allow_immortal_cc_reuse=allow_immortal_cc_reuse,
+                    )
+                    if trial_ev.steady_state_feasible and _schedule_rank_key(trial_ev) > _schedule_rank_key(best_ev):
+                        target_map[oid] = cand_off
+                        best_ev = trial_ev
+
+        # 2. Refine Reception Room
+        if rec_def:
+            rid = rec_def["id"]
+            cur_rec = target_map.get(rid, ())
+            excl = (_work_ids(target_map) - {op.char_id for op in cur_rec}) | _work_ids(other_map) | {
+                op.char_id for ops in reg.dorm_token_ops.values() for op in ops
+            }
+            ctx = build_full_base_context(target_map, config, duration_hours=t_a if is_a else t_b)
+            cand_rec = _discover_reception_ops(
+                owned_ops, int(rec_def["max_operators"]), excl, base_ctx=ctx, config=config, max_drain=max_d
+            )
+            if cand_rec and {o.char_id for o in cand_rec} != {o.char_id for o in cur_rec}:
+                trial_map = dict(target_map)
+                trial_map[rid] = cand_rec
+                trial_ev = evaluate_full_two_shift_schedule(
+                    trial_map if is_a else cur_a,
+                    cur_b if is_a else trial_map,
+                    config,
+                    gold_mode=gold_mode,
+                    drone_lmd_value=drone_lmd_value,
+                    allow_immortal_cc_reuse=allow_immortal_cc_reuse,
+                )
+                if trial_ev.steady_state_feasible and _schedule_rank_key(trial_ev) > _schedule_rank_key(best_ev):
+                    target_map[rid] = cand_rec
+                    best_ev = trial_ev
+
+        # 3. Refine non-token Power Plant slots
+        has_greyy = any(
+            op.name == "Greyy the Lightningbearer" for p in power_list for op in target_map.get(p["id"], ())
+        )
+        for p_def in power_list:
+            pid = p_def["id"]
+            cur_p = target_map.get(pid, ())
+            if any(_is_locked_power_op(op, reg) for op in cur_p):
+                continue
+            excl = (_work_ids(target_map) - {op.char_id for op in cur_p}) | _work_ids(other_map) | {
+                op.char_id for ops in reg.dorm_token_ops.values() for op in ops
+            }
+            dur = t_a if is_a else t_b
+            ctx = build_full_base_context(target_map, config, duration_hours=dur)
+            cur_score = evaluate_power_plant(p_def, cur_p, ctx, config, duration_hours=dur).efficiency_pct if cur_p else 0.0
+            best_p_op: OwnedOperator | None = None
+            best_p_sc = cur_score
+            for op in owned_ops:
+                if op.char_id in excl or not op.skills_for_room("POWER"):
+                    continue
+                if has_greyy and op.name in OPERATION_PLATFORM_NAMES:
+                    continue
+                if op.name in ("Lancet-2", "Greyy the Lightningbearer"):
+                    continue
+                sc, d = _eval_power_op_score(op, p_def, ctx, config, duration_hours=dur)
+                if d <= max_d + 1e-6 and sc > best_p_sc + 1e-6:
+                    best_p_sc = sc
+                    best_p_op = op
+            if best_p_op is not None:
+                trial_map = dict(target_map)
+                trial_map[pid] = (best_p_op,)
+                trial_ev = evaluate_full_two_shift_schedule(
+                    trial_map if is_a else cur_a,
+                    cur_b if is_a else trial_map,
+                    config,
+                    gold_mode=gold_mode,
+                    drone_lmd_value=drone_lmd_value,
+                    allow_immortal_cc_reuse=allow_immortal_cc_reuse,
+                )
+                if trial_ev.steady_state_feasible and _schedule_rank_key(trial_ev) > _schedule_rank_key(best_ev):
+                    target_map[pid] = (best_p_op,)
+                    best_ev = trial_ev
+
+    return best_ev
 
 
 def optimize_two_shifts_stage2(
@@ -2933,7 +3321,7 @@ def optimize_two_shifts_stage2(
             gold_mode=gold_mode,
             solve_a=True,
             solve_b=False,
-            time_limit_ms=2500,
+            time_limit_ms=8000,
         )
         prod_a = solved[0] if solved else {f["id"]: () for f in facilities_ordered}
         used = set(reg.reserved_ids) | {op.char_id for ops in prod_a.values() for op in ops}
@@ -3156,7 +3544,7 @@ def optimize_two_shifts_stage2(
                     gold_mode=gold_mode,
                     solve_a=True,
                     solve_b=True,
-                    time_limit_ms=2500,
+                    time_limit_ms=30000,
                 )
                 if solved is None:
                     continue
@@ -3183,7 +3571,18 @@ def optimize_two_shifts_stage2(
                 )
                 if not ev.steady_state_feasible:
                     continue
-                if best_eval is None or ev.objective_per_hour > best_eval.objective_per_hour + 1e-6:
+                ev = _refine_two_shift_support(
+                    shift_a_full,
+                    shift_b_full,
+                    reg_a,
+                    reg_b,
+                    owned_ops,
+                    effective_config,
+                    gold_mode=gold_mode,
+                    drone_lmd_value=drone_lmd_value,
+                    allow_immortal_cc_reuse=allow_immortal_cc_reuse,
+                )
+                if best_eval is None or _schedule_rank_key(ev) > _schedule_rank_key(best_eval):
                     best_eval = ev
 
     if best_eval is None:
