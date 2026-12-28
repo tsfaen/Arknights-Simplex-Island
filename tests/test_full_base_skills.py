@@ -1277,6 +1277,56 @@ class FullBaseSkillsTests(unittest.TestCase):
         ev_tailor = evaluate_full_shift({"tp_1": (proviso, bibeak)}, cfg_lv2_tp, duration_hours=12.0)
         self.assertLess(ev_tailor.rooms["tp_1"].lmd_per_hour, ev_plain.rooms["tp_1"].lmd_per_hour)
 
+    def test_consecutive_shift_continuity_ramps_mechanist_and_dusk(self) -> None:
+        from src.evaluator import evaluate_full_cyclic_schedule
+
+        mechanist = _make_op(self.db, "Mechanist", elite=2)
+        aroma = _make_op(self.db, "Aroma", elite=2)
+        dusk = _make_op(self.db, "Dusk", elite=2)
+        filler = _make_op(self.db, "12F", elite=0)
+        cc_fillers = tuple(_make_op(self.db, n, elite=0) for n in ("Yato", "Noir Corne", "Durin", "Rangers"))
+
+        # Mechanist works 2 consecutive 12h shifts in fac_4 (EXP), rests shift 3 -> +30% then +40% (+1% innate)
+        # Aroma works 2 consecutive 12h shifts in fac_1 (Gold), rests shift 3 -> 35.833% then 45.0% (+1% innate)
+        # Dusk works 2 consecutive 12h shifts in CC (with 4 fillers -> drain = 0.75 + 0.50 - 0.05 = 1.20/hr):
+        #   Shift 1 starts at 24.0 -> crosses 12.0 at 10.0h (frac_high = 10/12)
+        #   Shift 2 starts at 9.6 -> already below 12.0 (frac_high = 0.0 -> full WP +15, PI = 0!)
+        s1 = {"control": (dusk, *cc_fillers), "fac_1": (aroma,), "fac_4": (mechanist,)}
+        s2 = {"control": (dusk, *cc_fillers), "fac_1": (aroma,), "fac_4": (mechanist,)}
+        s3 = {"dorm_1": (dusk, aroma, mechanist, *cc_fillers[:2]), "dorm_2": (cc_fillers[2], cc_fillers[3], filler)}
+        ev = evaluate_full_cyclic_schedule([s1, s2, s3], 12.0, self.cfg_252, sim_cycles=4)
+        self.assertAlmostEqual(ev.shifts[0].rooms["fac_4"].efficiency_pct, 31.0, places=3)
+        self.assertAlmostEqual(ev.shifts[1].rooms["fac_4"].efficiency_pct, 41.0, places=3)
+        self.assertAlmostEqual(ev.shifts[0].rooms["fac_1"].efficiency_pct, 36.833, places=3)
+        self.assertAlmostEqual(ev.shifts[1].rooms["fac_1"].efficiency_pct, 46.0, places=3)
+        # Dusk starting Shift 2 below 12 morale gives WP=15, PI=0
+        self.assertEqual(ev.shifts[1].tokens.worldly_plight, 15)
+        self.assertEqual(ev.shifts[1].tokens.perception_info, 0)
+
+        # Direct test: Dusk starting at 15.0 morale with 0.75/hr drain crosses 12.0 after exactly 4.0h (frac_high = 1/3)
+        ling = _make_op(self.db, "Ling", elite=2)
+        ev_d = evaluate_full_shift(
+            {"control": (dusk, ling, *cc_fillers[:3])},
+            self.cfg_252,
+            duration_hours=12.0,
+            op_start_morale={dusk.char_id: 15.0, ling.char_id: 24.0},
+        )
+        # Dusk (frac_high=1/3): WP += round(15 * 2/3) = 10, PI += round(10 * 1/3) = 3
+        # Ling (start 24.0, d=0.75, 12h stays >12): WP += 15, PI += 0
+        self.assertEqual(ev_d.tokens.worldly_plight, 25)
+        self.assertEqual(ev_d.tokens.perception_info, 3)
+
+        # Tailoring carry-over: Bibeak E2 (5h ramp) starting with prior_hours=5.0 is fully saturated (alpha=1.0)
+        bibeak = _make_op(self.db, "Bibeak", elite=2)
+        ev_t0 = evaluate_full_shift({"tp_1": (bibeak,)}, self.cfg_252, duration_hours=5.0)
+        ev_t5 = evaluate_full_shift(
+            {"tp_1": (bibeak,)},
+            self.cfg_252,
+            duration_hours=5.0,
+            op_prior_room_hours={bibeak.char_id: 5.0},
+        )
+        self.assertGreater(ev_t5.rooms["tp_1"].lmd_per_hour, ev_t0.rooms["tp_1"].lmd_per_hour)
+
 
 if __name__ == "__main__":
     unittest.main()

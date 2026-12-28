@@ -435,6 +435,7 @@ def _compute_power_room_drone_pct(
     rhine_in_base: int = 0,
     stationed_names: frozenset[str] | set[str] = frozenset(),
     max_drone_cap: int = 235,
+    op_prior_room_hours: dict[str, float] | None = None,
 ) -> float:
     """Single source of truth for a Power Plant's hourly drone recovery speed bonus (%)."""
     drone_pct = 5.0 * len(operators) if operators else 0.0
@@ -460,7 +461,8 @@ def _compute_power_room_drone_pct(
             elif tag == "philae_dorm_drone":
                 drone_pct += 0.5 * total_dorm_levels
             elif tag == "spuria_drone_ramp":
-                drone_pct += time_avg_linear_ramp(15.0, 1.0, 20.0, duration_hours)
+                prior_h = op_prior_room_hours.get(op.char_id, 0.0) if op_prior_room_hours else 0.0
+                drone_pct += time_avg_linear_ramp(15.0, 1.0, 20.0, duration_hours, prior_hours=prior_h)
     return drone_pct
 
 
@@ -468,6 +470,8 @@ def build_full_base_context(
     assignments: dict[str, tuple[OwnedOperator, ...]],
     config: dict[str, Any],
     duration_hours: float = 24.0,
+    op_start_morale: dict[str, float] | None = None,
+    op_prior_room_hours: dict[str, float] | None = None,
 ) -> BaseContext:
     """Compute cross-facility BaseContext + full BaseTokens across every modeled room."""
     facs = config["facilities"]
@@ -706,11 +710,12 @@ def build_full_base_context(
     cc_drains, _ = _compute_cc_drains_internal(cc_ops, passion, abyssal_non_dorm, config)
     for idx, op in enumerate(cc_ops):
         d = cc_drains[idx]
+        m0 = op_start_morale.get(op.char_id, 24.0) if op_start_morale else 24.0
         if duration_hours > 0 and d > 1e-9:
-            t_half = 12.0 / d
+            t_half = max(0.0, (m0 - 12.0) / d)
             frac_high = min(1.0, t_half / duration_hours)
         else:
-            frac_high = 1.0
+            frac_high = 1.0 if m0 > 12.0 else 0.0
         for sk in op.skills_for_room("CONTROL"):
             if sk.buff_id == "control_costToBD[000]":
                 # Ling: >12 -> WP +15; <12 -> PI +10
@@ -755,6 +760,7 @@ def build_full_base_context(
             rhine_in_base=rhine_in_base,
             stationed_names=stationed_names,
             max_drone_cap=max_drone_cap,
+            op_prior_room_hours=op_prior_room_hours,
         )
         for p_ops in power_ops_by_room
     )
@@ -978,6 +984,7 @@ def evaluate_trading_post(
     base_ctx: BaseContext,
     config: dict[str, Any],
     duration_hours: float = 24.0,
+    op_prior_room_hours: dict[str, float] | None = None,
 ) -> RoomEvaluation:
     """Evaluate expected LMD/hr, Gold/hr, and morale drain for one Trading Post."""
     level = int(facility["level"])
@@ -1223,12 +1230,23 @@ def evaluate_trading_post(
                 target = {2: 0.15, 3: 0.30, 4: 0.55}
                 ramp_h = 3.0
         if target is not None:
-            if duration_hours <= 0:
+            active_tailor_bids = TRADING_TAILORING_HIGH if tailoring_high_count >= 1 else TRADING_TAILORING_SLIGHT
+            prior_tailor_h = 0.0
+            if op_prior_room_hours:
+                matching_priors = [
+                    op_prior_room_hours.get(op.char_id, 0.0)
+                    for op in operators
+                    if any(sk.buff_id in active_tailor_bids for sk in op.trading_skills)
+                ]
+                if matching_priors:
+                    prior_tailor_h = min(ramp_h, min(matching_priors))
+            t_sat = max(0.0, ramp_h - prior_tailor_h)
+            if duration_hours <= 0 or t_sat <= 0:
                 alpha = 1.0
-            elif duration_hours <= ramp_h:
-                alpha = 0.5 * (duration_hours / ramp_h)
+            elif duration_hours <= t_sat:
+                alpha = (prior_tailor_h + 0.5 * duration_hours) / ramp_h
             else:
-                alpha = 1.0 - 0.5 * (ramp_h / duration_hours)
+                alpha = ((prior_tailor_h + 0.5 * t_sat) / ramp_h * t_sat + (duration_hours - t_sat)) / duration_hours
             probs = {
                 b: (1.0 - alpha) * order_probs[b] + alpha * target[b]
                 for b in order_probs
@@ -1333,6 +1351,8 @@ def evaluate_factory(
     base_ctx: BaseContext,
     config: dict[str, Any],
     duration_hours: float = 24.0,
+    op_start_morale: dict[str, float] | None = None,
+    op_prior_room_hours: dict[str, float] | None = None,
 ) -> RoomEvaluation:
     """Evaluate productivity, output/hr, and morale drain for one Factory."""
     level = int(facility["level"])
@@ -1439,26 +1459,38 @@ def evaluate_factory(
                 facility_prod_bonus += 3.0 * base_ctx.num_trading_posts
                 continue
             elif bid in ("manu_prod_spd_addition[030]", "manu_prod_spd_addition[031]"):
-                time_avg_op_prod_by_idx[idx] += time_avg_linear_ramp(20.0, 1.0, 25.0, duration_hours)
-                time_varying_specs.append((idx, "ramp", (20.0, 1.0, 25.0)))
+                prior_h = op_prior_room_hours.get(op.char_id, 0.0) if op_prior_room_hours else 0.0
+                time_avg_op_prod_by_idx[idx] += time_avg_linear_ramp(20.0, 1.0, 25.0, duration_hours, prior_hours=prior_h)
+                time_varying_specs.append((idx, "ramp", (20.0, 1.0, 25.0, prior_h)))
                 continue
             elif bid in ("manu_prod_spd_addition[040]", "manu_prod_spd_addition[041]"):
-                time_avg_op_prod_by_idx[idx] += time_avg_linear_ramp(15.0, 2.0, 25.0, duration_hours)
-                time_varying_specs.append((idx, "ramp", (15.0, 2.0, 25.0)))
+                prior_h = op_prior_room_hours.get(op.char_id, 0.0) if op_prior_room_hours else 0.0
+                time_avg_op_prod_by_idx[idx] += time_avg_linear_ramp(15.0, 2.0, 25.0, duration_hours, prior_hours=prior_h)
+                time_varying_specs.append((idx, "ramp", (15.0, 2.0, 25.0, prior_h)))
                 continue
             elif bid == "manu_prod_spd_addition[100]":
-                time_avg_op_prod_by_idx[idx] += time_avg_linear_ramp(0.0, 2.0, 20.0, duration_hours)
-                time_varying_specs.append((idx, "ramp", (0.0, 2.0, 20.0)))
+                prior_h = op_prior_room_hours.get(op.char_id, 0.0) if op_prior_room_hours else 0.0
+                time_avg_op_prod_by_idx[idx] += time_avg_linear_ramp(0.0, 2.0, 20.0, duration_hours, prior_hours=prior_h)
+                time_varying_specs.append((idx, "ramp", (0.0, 2.0, 20.0, prior_h)))
                 continue
             elif bid == "manu_prod_spd_reduce[000]":
                 has_blizzard = any(s.buff_id == "manu_prod_spd_addition&cost[000]" for s in op.factory_skills)
-                time_avg_op_prod_by_idx[idx] += time_avg_totter_efficiency(drains[idx], duration_hours, has_blizzard)
-                time_varying_specs.append((idx, "totter", (drains[idx], has_blizzard)))
+                m0 = op_start_morale.get(op.char_id, 24.0) if op_start_morale else 24.0
+                start_lost = max(0.0, 24.0 - m0)
+                time_avg_op_prod_by_idx[idx] += time_avg_totter_efficiency(
+                    drains[idx], duration_hours, has_blizzard, start_morale_lost=start_lost
+                )
+                time_varying_specs.append((idx, "totter", (drains[idx], has_blizzard, start_lost)))
                 continue
             elif bid == "manu_prod_cost_min[001]":
-                if duration_hours > 12.0:
-                    time_avg_op_prod_by_idx[idx] += 10.0 * (duration_hours - 12.0) / duration_hours
-                    time_varying_specs.append((idx, "step_after", (12.0, 10.0)))
+                prior_h = op_prior_room_hours.get(op.char_id, 0.0) if op_prior_room_hours else 0.0
+                rem_wait = max(0.0, 12.0 - prior_h)
+                if duration_hours > rem_wait:
+                    time_avg_op_prod_by_idx[idx] += 10.0 * (duration_hours - rem_wait) / duration_hours
+                    if rem_wait <= 0.0:
+                        time_varying_specs.append((idx, "step_after", (0.0, 10.0)))
+                    else:
+                        time_varying_specs.append((idx, "step_after", (rem_wait, 10.0)))
                 continue
 
             static_op_prod_by_idx[idx] += eff
@@ -1566,18 +1598,22 @@ def evaluate_factory(
                     bps: set[float] = {0.0, duration_hours}
                     for _oidx, kind, params in other_tv:
                         if kind == "ramp":
-                            for h in range(1, int(math.ceil(duration_hours))):
-                                if 0.0 < float(h) < duration_hours:
-                                    bps.add(float(h))
+                            _s, _st, _m, prior_h = params
+                            first_int = int(math.floor(prior_h)) + 1
+                            last_int = int(math.ceil(prior_h + duration_hours))
+                            for h in range(first_int, last_int):
+                                t_cross = float(h) - prior_h
+                                if 0.0 < t_cross < duration_hours:
+                                    bps.add(t_cross)
                         elif kind == "step_after":
                             threshold_h, _bonus_val = params
                             if 0.0 < threshold_h < duration_hours:
                                 bps.add(threshold_h)
                         elif kind == "totter":
-                            d_rate, _has_bliz = params
+                            d_rate, _has_bliz, start_lost = params
                             if d_rate > 1e-9:
                                 for m in (4.0, 8.0, 12.0, 16.0, 20.0, 24.0):
-                                    t_cross = m / d_rate
+                                    t_cross = (m - start_lost) / d_rate
                                     if 0.0 < t_cross < duration_hours:
                                         bps.add(t_cross)
                     sorted_bps = sorted(bps)
@@ -1594,16 +1630,16 @@ def evaluate_factory(
                         other_inst = other_static
                         for _oidx, kind, params in other_tv:
                             if kind == "ramp":
-                                s_eff, step_eff, m_eff = params
-                                hour_idx = int(math.floor(t_mid))
+                                s_eff, step_eff, m_eff, prior_h = params
+                                hour_idx = int(math.floor(prior_h + t_mid))
                                 other_inst += min(m_eff, s_eff + hour_idx * step_eff)
                             elif kind == "step_after":
                                 threshold_h, bonus_val = params
                                 if t_mid >= threshold_h:
                                     other_inst += bonus_val
                             elif kind == "totter":
-                                d_rate, has_bliz = params
-                                m_lost = t_mid * d_rate
+                                d_rate, has_bliz, start_lost = params
+                                m_lost = start_lost + t_mid * d_rate
                                 t_eff = 30.0 - 5.0 * int(m_lost // 4.0)
                                 if has_bliz and m_lost > 12.0:
                                     t_eff += 10.0
@@ -1736,6 +1772,7 @@ def evaluate_power_plant(
     base_ctx: BaseContext,
     config: dict[str, Any],
     duration_hours: float = 24.0,
+    op_prior_room_hours: dict[str, float] | None = None,
 ) -> RoomEvaluation:
     """Evaluate a single Power Plant's drone recovery bonus and morale drain."""
     n = len(operators)
@@ -1755,6 +1792,7 @@ def evaluate_power_plant(
         rhine_in_base=tok.rhine_in_base,
         stationed_names=base_ctx.stationed_names,
         max_drone_cap=max_drone_cap,
+        op_prior_room_hours=op_prior_room_hours,
     )
     drains: list[float] = []
     for op in operators:
@@ -1826,6 +1864,7 @@ def evaluate_reception(
     base_ctx: BaseContext,
     config: dict[str, Any],
     duration_hours: float = 24.0,
+    op_prior_room_hours: dict[str, float] | None = None,
 ) -> RoomEvaluation:
     """Evaluate Reception Room clue search speed and morale drain."""
     n = len(operators)
@@ -1846,7 +1885,8 @@ def evaluate_reception(
             d_mod += rinfo.self_drain_mod
             tag = rinfo.special_tag
             if tag == "ines_ramp":
-                clue_pct += time_avg_linear_ramp(20.0, 2.0, 30.0, duration_hours)
+                prior_h = op_prior_room_hours.get(op.char_id, 0.0) if op_prior_room_hours else 0.0
+                clue_pct += time_avg_linear_ramp(20.0, 2.0, 30.0, duration_hours, prior_hours=prior_h)
             elif tag == "iana_intel":
                 clue_pct += 5.0 * tok.intelligence_reserve
             elif tag == "laios_monster_meal":
@@ -2000,29 +2040,66 @@ def evaluate_full_shift(
     assignments: dict[str, tuple[OwnedOperator, ...]],
     config: dict[str, Any],
     duration_hours: float = 24.0,
+    op_start_morale: dict[str, float] | None = None,
+    op_prior_room_hours: dict[str, float] | None = None,
 ) -> FullShiftEvaluation:
     """Evaluate every modeled facility in a full base shift with unified BaseTokens."""
-    base_ctx = build_full_base_context(assignments, config, duration_hours=duration_hours)
+    base_ctx = build_full_base_context(
+        assignments,
+        config,
+        duration_hours=duration_hours,
+        op_start_morale=op_start_morale,
+        op_prior_room_hours=op_prior_room_hours,
+    )
     facs = config["facilities"]
     rooms: dict[str, RoomEvaluation] = {}
     weights = config["economics"]["weights"]
 
     for tp in facs["trading_posts"]:
-        rooms[tp["id"]] = evaluate_trading_post(tp, assignments.get(tp["id"], ()), base_ctx, config, duration_hours=duration_hours)
+        rooms[tp["id"]] = evaluate_trading_post(
+            tp,
+            assignments.get(tp["id"], ()),
+            base_ctx,
+            config,
+            duration_hours=duration_hours,
+            op_prior_room_hours=op_prior_room_hours,
+        )
     for fac in facs["factories"]:
-        rooms[fac["id"]] = evaluate_factory(fac, assignments.get(fac["id"], ()), base_ctx, config, duration_hours=duration_hours)
+        rooms[fac["id"]] = evaluate_factory(
+            fac,
+            assignments.get(fac["id"], ()),
+            base_ctx,
+            config,
+            duration_hours=duration_hours,
+            op_start_morale=op_start_morale,
+            op_prior_room_hours=op_prior_room_hours,
+        )
 
     cc_def = facs.get("control_center")
     if cc_def:
         rooms[cc_def["id"]] = evaluate_control_center(cc_def, assignments.get(cc_def["id"], ()), base_ctx, config)
     for p_def in facs.get("power_plants", []):
-        rooms[p_def["id"]] = evaluate_power_plant(p_def, assignments.get(p_def["id"], ()), base_ctx, config, duration_hours=duration_hours)
+        rooms[p_def["id"]] = evaluate_power_plant(
+            p_def,
+            assignments.get(p_def["id"], ()),
+            base_ctx,
+            config,
+            duration_hours=duration_hours,
+            op_prior_room_hours=op_prior_room_hours,
+        )
     if facs.get("office"):
         o_def = facs["office"]
         rooms[o_def["id"]] = evaluate_office(o_def, assignments.get(o_def["id"], ()), base_ctx, config)
     if facs.get("reception"):
         r_def = facs["reception"]
-        rooms[r_def["id"]] = evaluate_reception(r_def, assignments.get(r_def["id"], ()), base_ctx, config, duration_hours=duration_hours)
+        rooms[r_def["id"]] = evaluate_reception(
+            r_def,
+            assignments.get(r_def["id"], ()),
+            base_ctx,
+            config,
+            duration_hours=duration_hours,
+            op_prior_room_hours=op_prior_room_hours,
+        )
     for d_def in facs.get("dormitories", []):
         rooms[d_def["id"]] = evaluate_dormitory(d_def, assignments.get(d_def["id"], ()), base_ctx, config)
 
@@ -2349,11 +2426,14 @@ def evaluate_full_cyclic_schedule(
     morale: dict[str, float] = {cid: max_morale for wd in work_drain for cid in wd}
     min_morale_seen = max_morale
     cycle_start: dict[str, float] = dict(morale)
+    steady_start_morale: list[dict[str, float]] = [{} for _ in range(num_shifts)]
 
     for cycle in range(sim_cycles):
         if cycle == sim_cycles - 1:
             cycle_start = dict(morale)
         for t in range(num_shifts):
+            if cycle == sim_cycles - 1:
+                steady_start_morale[t] = dict(morale)
             wd_t = work_drain[t]
             ds_t = dorm_set[t]
             for cid in morale:
@@ -2377,6 +2457,39 @@ def evaluate_full_cyclic_schedule(
             )
 
     steady_feasible = struct_ok and (len(violations) == 0) and (max_dorm_used <= dorm_capacity)
+
+    # Compute periodic consecutive-shift room tenure for ramp/step carry-over (5.5 preset rule)
+    room_by_t: list[dict[str, str]] = []
+    for s_assign in shifts:
+        rmap: dict[str, str] = {}
+        for fid in active_defs:
+            for op in s_assign.get(fid, ()):
+                rmap[op.char_id] = fid
+        room_by_t.append(rmap)
+
+    prior_room_hours: list[dict[str, float]] = [{} for _ in range(num_shifts)]
+    for t in range(num_shifts):
+        for cid, fid in room_by_t[t].items():
+            consec = 0
+            for step in range(1, num_shifts + 1):
+                prev_t = (t - step) % num_shifts
+                if room_by_t[prev_t].get(cid) == fid:
+                    consec += 1
+                else:
+                    break
+            prior_room_hours[t][cid] = 24.0 if consec >= num_shifts else consec * shift_hours
+
+    # Pass 2: re-evaluate shifts with converged steady-state morale and consecutive-shift tenure
+    evals = [
+        evaluate_full_shift(
+            s,
+            config,
+            duration_hours=shift_hours,
+            op_start_morale=steady_start_morale[t],
+            op_prior_room_hours=prior_room_hours[t],
+        )
+        for t, s in enumerate(shifts)
+    ]
 
     w = 1.0 / num_shifts
     avg_tp_lmd = sum(w * ev.trading_lmd_per_hour for ev in evals)

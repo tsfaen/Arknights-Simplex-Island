@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -853,26 +854,32 @@ def time_avg_linear_ramp(
     step_eff: float,
     max_eff: float,
     duration_hours: float,
+    prior_hours: float = 0.0,
 ) -> float:
-    """Compute time-averaged efficiency over [0, duration_hours] for hourly step skills.
+    """Compute time-averaged efficiency over [prior_hours, prior_hours + duration_hours] for hourly step skills.
 
     During hour k (1-indexed, t in [k-1, k)), efficiency is min(max_eff, start_eff + (k-1)*step_eff).
     """
     if duration_hours <= 0:
-        return start_eff
-    elapsed = 0.0
+        hour_idx = int(math.floor(max(0.0, prior_hours)))
+        return min(max_eff, start_eff + hour_idx * step_eff)
+    t0 = max(0.0, prior_hours)
+    t1 = t0 + duration_hours
+    bps: list[float] = [t0]
+    first_int = int(math.floor(t0)) + 1
+    last_int = int(math.ceil(t1))
+    for h in range(first_int, last_int):
+        fh = float(h)
+        if t0 < fh < t1:
+            bps.append(fh)
+    bps.append(t1)
     weighted = 0.0
-    hour_idx = 0
-    while elapsed < duration_hours - 1e-9:
-        chunk = min(1.0, duration_hours - elapsed)
+    for a, b in zip(bps, bps[1:]):
+        if b - a <= 1e-12:
+            continue
+        hour_idx = int(math.floor(0.5 * (a + b)))
         eff = min(max_eff, start_eff + hour_idx * step_eff)
-        weighted += chunk * eff
-        elapsed += chunk
-        hour_idx += 1
-        if eff >= max_eff and elapsed < duration_hours - 1e-9:
-            rem = duration_hours - elapsed
-            weighted += rem * max_eff
-            break
+        weighted += (b - a) * eff
     return weighted / duration_hours
 
 
@@ -880,28 +887,31 @@ def time_avg_totter_efficiency(
     drain_per_hour: float,
     duration_hours: float,
     has_blizzard_outside: bool,
+    start_morale_lost: float = 0.0,
 ) -> float:
     """Compute time-averaged efficiency for Totter's Blurry Vision (+Blizzard Outside).
 
     Blurry Vision: +30% - 5% * floor(morale_lost / 4).
     Blizzard Outside (E2): +10% when morale_lost > 12.
     """
-    if duration_hours <= 0:
-        return 30.0
-    if drain_per_hour <= 1e-9:
-        return 30.0
+    s_lost = max(0.0, start_morale_lost)
+    if duration_hours <= 0 or drain_per_hour <= 1e-9:
+        eff = 30.0 - 5.0 * int(s_lost // 4.0)
+        if has_blizzard_outside and s_lost > 12.0:
+            eff += 10.0
+        return eff
 
     # Breakpoints occur whenever morale_lost crosses 4, 8, 12, 16, 20, 24.
     breakpoints = [0.0]
     for m in (4.0, 8.0, 12.0, 16.0, 20.0, 24.0):
-        t = m / drain_per_hour
+        t = (m - s_lost) / drain_per_hour
         if 0.0 < t < duration_hours:
             breakpoints.append(t)
     breakpoints.append(duration_hours)
 
     weighted = 0.0
     for a, b in zip(breakpoints, breakpoints[1:]):
-        mid_morale = 0.5 * (a + b) * drain_per_hour
+        mid_morale = s_lost + 0.5 * (a + b) * drain_per_hour
         eff = 30.0 - 5.0 * int(mid_morale // 4.0)
         if has_blizzard_outside and mid_morale > 12.0:
             eff += 10.0

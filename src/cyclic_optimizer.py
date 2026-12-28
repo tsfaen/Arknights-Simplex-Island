@@ -1566,7 +1566,7 @@ def _solve_cyclic_milp_model(
             for pc, vp in pwr_vars_by_t[t]:
                 sec_terms.append((sw * w_drone * pc.drone_delta) * vp)
             for oc, vo in off_vars_by_t[t]:
-                sec_terms.append((sw * (w_office * oc.contact_speed_pct + 0.0005)) * vo)
+                sec_terms.append((sw * (w_office * oc.contact_speed_pct + w_rec * oc.office_clue_speed_pct + 0.0005)) * vo)
             for rc, vr in rec_vars_by_t[t]:
                 sec_terms.append((sw * (w_rec * rc.clue_speed_pct + 0.0005)) * vr)
 

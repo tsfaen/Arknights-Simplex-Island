@@ -150,8 +150,10 @@ def _owned_token_demand(pool: list[OwnedOperator]) -> set[str]:
             elif bid in ("trade_ord_spd_bd[000]", "trade_ord_spd_bd[010]"):
                 demand.add("pi")
                 demand.add("sr")
-            elif bid in ("trade_ord_spd_bd[100]", "manu_prod_spd_bd[400]"):
+            elif bid in ("trade_ord_spd_bd[100]", "manu_prod_spd_bd[400]", "meet_spd_bd[001]"):
                 demand.add("mm")
+            elif bid == "meet_spd_ext&P[000]":
+                demand.add("fiammetta")
             elif bid in (
                 "trade_ord_spd_bd_n2[000]",
                 "manu_prod_spd_bd[300]",
@@ -2215,6 +2217,7 @@ _DORM_TOKEN_TO_DEMAND: dict[str, str] = {
     "czerny_pi": "pi",
     "senshi_monster_meal": "mm",
     "virtuosa_sr": "sr",
+    "fiammetta_swap": "fiammetta",
 }
 
 
@@ -2225,8 +2228,8 @@ def _discover_dorm_token_ops(
     """Discover dedicated Dormitory token producers data-driven from parsed skills."""
     found: list[OwnedOperator] = []
     seen: set[str] = set()
-    # Priority order: PI scalers & Monster Meal & Soundless Resonance
-    tag_order = {"iris_pi": 0, "czerny_pi": 1, "senshi_monster_meal": 2, "virtuosa_sr": 3}
+    # Priority order: PI scalers, Monster Meal, Soundless Resonance, and Fiammetta
+    tag_order = {"iris_pi": 0, "czerny_pi": 1, "senshi_monster_meal": 2, "virtuosa_sr": 3, "fiammetta_swap": 4}
     ranked: list[tuple[int, OwnedOperator]] = []
     for op in pool:
         if op.char_id in seen:
@@ -3058,6 +3061,7 @@ class SupportPowerCand:
     rhine_count: int = 0
     durin_count: int = 0
     abyssal_count: int = 0
+    is_operation_platform: bool = False
 
 
 @dataclass(frozen=True)
@@ -3071,6 +3075,7 @@ class SupportOfficeCand:
     rhine_count: int = 0
     durin_count: int = 0
     abyssal_count: int = 0
+    office_clue_speed_pct: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -3161,10 +3166,20 @@ def _build_free_support_candidates(
                         rhine_count=(1 if op.group_id == "rhine" and not is_alter_operator(op.char_id) else 0),
                         durin_count=(1 if op.name in DURIN_OPERATOR_NAMES else 0),
                         abyssal_count=(1 if op.group_id == "abyssal" and not is_alter_operator(op.char_id) else 0),
+                        is_operation_platform=(op.name in OPERATION_PLATFORM_NAMES),
                     )
                 )
         scored_p.sort(key=lambda c: (-c.drone_delta, c.drain_per_hour, c.op.name))
-        pwr_cands = [c for idx, c in enumerate(scored_p) if idx < 20 or c.drone_delta >= 1.5]
+        need_bots = (not disallow_bots_in_power) and any(
+            sk.buff_id in ("manu_token_prod_spd[000]", "manu_token_prod_spd[010]")
+            for op in owned_ops
+            for sk in op.factory_skills
+        )
+        pwr_cands = [
+            c
+            for idx, c in enumerate(scored_p)
+            if idx < 20 or c.drone_delta >= 1.5 or (need_bots and c.is_operation_platform)
+        ]
 
     off_cands: list[SupportOfficeCand] = []
     if has_free_office and office_def is not None:
@@ -3174,6 +3189,17 @@ def _build_free_support_candidates(
                 continue
             ev_o = evaluate_office(office_def, (op,), base_ctx, config)
             if ev_o.efficiency_pct > 1e-6:
+                off_clue = sum(
+                    5.0 * base_ctx.tokens.office_extra_slots
+                    for sk in op.skills_for_room("HIRE")
+                    if sk.buff_id in (
+                        "hire_spd&clue[100]",
+                        "hire_spd&clue[101]",
+                        "hire_spd&clue[110]",
+                        "hire_spd&clue[120]",
+                        "hire_spd&clue[121]",
+                    )
+                )
                 scored_o.append(
                     SupportOfficeCand(
                         op=op,
@@ -3185,6 +3211,7 @@ def _build_free_support_candidates(
                         rhine_count=(1 if op.group_id == "rhine" and not is_alter_operator(op.char_id) else 0),
                         durin_count=(1 if op.name in DURIN_OPERATOR_NAMES else 0),
                         abyssal_count=(1 if op.group_id == "abyssal" and not is_alter_operator(op.char_id) else 0),
+                        office_clue_speed_pct=off_clue,
                     )
                 )
         scored_o.sort(key=lambda c: (-c.contact_speed_pct, c.drain_per_hour, c.op.name))
@@ -3287,6 +3314,7 @@ def _add_support_faction_terms(
     )
     need_poz_or_tuye = False
     need_ah_fac = False
+    need_bot_fac = False
     for k, pairs in rvars.items():
         rt = tpl_by_key[k].representative["room_type"]
         prod = tpl_by_key[k].representative.get("product", "LMD")
@@ -3310,12 +3338,14 @@ def _add_support_faction_terms(
                                 need_bs = True
                             elif sk.buff_id == "manu_formula_spd&cost_bd[100]":
                                 need_rh_fac = True
+                            elif sk.buff_id in ("manu_token_prod_spd[000]", "manu_token_prod_spd[010]"):
+                                need_bot_fac = True
                 if reg_t.tokens.gladiia_cc_rate > 0.0 and any(
                     op.group_id == "abyssal" and not is_alter_operator(op.char_id) for op in tc.operators
                 ):
                     need_ah_fac = True
     need_rh = need_rh_fac or need_rh_pp
-    if not (need_elite or need_sui or need_bs or need_rh or need_poz_or_tuye or need_ah_fac):
+    if not (need_elite or need_sui or need_bs or need_rh or need_poz_or_tuye or need_ah_fac or need_bot_fac):
         return lmd_terms, gold_prod_terms, gold_lmd_eq_terms, gold_cons_terms, exp_terms, sec_terms
 
     elite_room_vars: list[Any] = []
@@ -3324,6 +3354,7 @@ def _add_support_faction_terms(
     rh_terms: list[Any] = []
     durin_terms: list[Any] = []
     ah_fac_terms: list[Any] = []
+    bot_vars: list[Any] = []
     poz_tp_vars: list[Any] = []
     elite_upper = 0
     sui_upper = 0
@@ -3339,6 +3370,8 @@ def _add_support_faction_terms(
             rh_terms.append(pc.rhine_count * vp)
         if need_poz_or_tuye and pc.durin_count > 0:
             durin_terms.append(pc.durin_count * vp)
+        if need_bot_fac and pc.is_operation_platform:
+            bot_vars.append(vp)
     if need_elite and any(pc.has_elite for pc, _ in pwr_vars):
         elite_upper += max(0, n_free_power_slots)
     if need_sui and any(pc.has_sui for pc, _ in pwr_vars):
@@ -3417,6 +3450,7 @@ def _add_support_faction_terms(
     s_bs = solver.Sum(bs_terms) if bs_terms else None
     s_rh = solver.Sum(rh_terms) if rh_terms else None
     s_ah_fac = solver.Sum(ah_fac_terms) if ah_fac_terms else None
+    s_bot = solver.Sum(bot_vars) if bot_vars else None
 
     d_lines_var: Any | None = None
     if poz_tp_vars:
@@ -3638,16 +3672,37 @@ def _add_support_faction_terms(
                 f_bids = {sk.buff_id for op in tc.operators for sk in op.factory_skills}
                 has_bs_sk = product == "F_GOLD" and s_bs is not None and "manu_formula_spd&cost_bd[000]" in f_bids
                 has_rh_sk = product == "F_GOLD" and s_rh is not None and "manu_formula_spd&cost_bd[100]" in f_bids
+                has_bot_sk = product == "F_GOLD" and s_bot is not None and bool(
+                    f_bids & {"manu_token_prod_spd[000]", "manu_token_prod_spd[010]"}
+                )
                 has_zero_others = any(b.startswith(("manu_prod_spd&power", "manu_prod_spd&manu")) for b in f_bids)
                 c_ah = (
                     sum(1 for op in tc.operators if op.group_id == "abyssal" and not is_alter_operator(op.char_id))
                     if (s_ah_fac is not None and reg_t.tokens.gladiia_cc_rate > 0.0 and not has_zero_others)
                     else 0
                 )
-                if not (has_bs_sk or has_rh_sk or c_ah > 0):
+                if not (has_bs_sk or has_rh_sk or has_bot_sk or c_ah > 0):
                     continue
                 local_ctx = _build_local_team_context(facility, tc.operators, clean_ctx)
                 ev0 = evaluate_factory(facility, tc.operators, local_ctx, config, duration_hours=shift_hours)
+                if has_bot_sk and s_bot is not None and not has_zero_others:
+                    rem_bots = max(0, len(config["facilities"].get("power_plants", [])) - local_ctx.tokens.power_operation_platforms)
+                    if rem_bots > 0:
+                        tok1 = replace(local_ctx.tokens, power_operation_platforms=local_ctx.tokens.power_operation_platforms + 1)
+                        ev1 = evaluate_factory(
+                            facility, tc.operators, replace(local_ctx, tokens=tok1), config, duration_hours=shift_hours
+                        )
+                        d_gp = max(0.0, ev1.gold_produced_per_hour - ev0.gold_produced_per_hour)
+                        d_gl = max(0.0, ev1.gold_lmd_equiv_per_hour - ev0.gold_lmd_equiv_per_hour)
+                        if d_gp > 1e-6 or d_gl > 1e-6:
+                            z_idx += 1
+                            z = solver.NumVar(0.0, float(rem_bots), f"{shift_tag}_sf_bot_{k}_{z_idx}")
+                            solver.Add(z <= float(rem_bots) * x)
+                            solver.Add(z <= s_bot)
+                            if d_gp > 1e-6:
+                                gold_prod_terms.append((sw * d_gp) * z)
+                            if d_gl > 1e-6:
+                                gold_lmd_eq_terms.append((sw * d_gl) * z)
                 if has_bs_sk and s_bs is not None:
                     self_bs = sum(1 for op in tc.operators if op.group_id == "blacksteel" and not is_alter_operator(op.char_id))
                     rem_bs = max(0, 3 - local_ctx.tokens.blacksteel_in_base)
@@ -3724,6 +3779,11 @@ def _strip_unlocked_support(
     power_list = facs.get("power_plants", [])
     has_wild_mane = any(op.name == "Wild Mane" for op in owned_ops)
     is_eff_pp_boosted = reg.tokens.effective_power_plants > len(power_list)
+    has_pudding_in_cc = any(
+        parse_control_skill(sk).special_tag == "pudding_overclock"
+        for op in reg.cc_ops
+        for sk in op.skills_for_room("CONTROL")
+    )
 
     locked_off = tuple(
         op
@@ -3751,14 +3811,19 @@ def _strip_unlocked_support(
             elif op.name == "'Justice Knight'" and has_wild_mane:
                 kept.append(op)
             elif (
-                is_eff_pp_boosted
-                and op.name in OPERATION_PLATFORM_NAMES
-                and reg.name.startswith((
-                    "automation_eunectes",
-                    "wp_eunectes",
-                    "sr_bassline_eunectes",
-                    "automation_pudding",
-                ))
+                op.name in OPERATION_PLATFORM_NAMES
+                and (
+                    (has_pudding_in_cc and reg.tokens.power_operation_platforms >= 2)
+                    or (
+                        is_eff_pp_boosted
+                        and reg.name.startswith((
+                            "automation_eunectes",
+                            "wp_eunectes",
+                            "sr_bassline_eunectes",
+                            "automation_pudding",
+                        ))
+                    )
+                )
             ):
                 kept.append(op)
         locked_pa[pid] = tuple(kept)
@@ -3979,7 +4044,7 @@ def _solve_milp_model_stage2(
             for pc, vp in pv:
                 sec_terms.append((sw * w_drone * pc.drone_delta) * vp)
             for oc, vo in ov:
-                sec_terms.append((sw * (w_office * oc.contact_speed_pct + 0.0005)) * vo)
+                sec_terms.append((sw * (w_office * oc.contact_speed_pct + w_rec * oc.office_clue_speed_pct + 0.0005)) * vo)
             for rc, vr in rv:
                 sec_terms.append((sw * (w_rec * rc.clue_speed_pct + 0.0005)) * vr)
 

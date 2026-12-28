@@ -368,6 +368,109 @@ class FullBaseCrossRoomTests(unittest.TestCase):
         if any(o.name == "Muelsyse" for o in ev.rooms["power_1"].operators):
             self.assertGreaterEqual(ev.rooms["power_1"].efficiency_pct, 21.0)
 
+    def test_alanna_bots_pudding_fiammetta_and_office_clue_couplings(self) -> None:
+        from src.full_base_optimizer import (
+            _build_free_support_candidates,
+            _discover_dorm_token_ops,
+            _evaluate_stage2_regime,
+            _owned_token_demand,
+            _solve_milp_model_stage2,
+            _strip_unlocked_support,
+            generate_room_teams_full,
+        )
+        from src.optimizer import _group_room_templates
+
+        # 1. Fiammetta demand for Sankta Miksaparato + Monster Meal demand for Laios
+        miksa = _make_op(self.db, "Sankta Miksaparato", elite=2)
+        fiam = _make_op(self.db, "Fiammetta", elite=2)
+        laios = _make_op(self.db, "Laios", elite=2)
+        senshi = _make_op(self.db, "Senshi", elite=2)
+        dem = _owned_token_demand([miksa, fiam, laios, senshi])
+        self.assertIn("fiammetta", dem)
+        self.assertIn("mm", dem)
+        dorm_holders = _discover_dorm_token_ops([miksa, fiam, laios, senshi], demand=dem)
+        holder_names = {o.name for o in dorm_holders}
+        self.assertIn("Fiammetta", holder_names)
+        self.assertIn("Senshi", holder_names)
+
+        # 2. Pudding in CC preserves 2 Operation Platforms in _strip_unlocked_support
+        cfg_2pp = build_full_base_config(
+            self.base_config,
+            tp_levels=[3],
+            gold_levels=[3],
+            exp_levels=[],
+            power_levels=[3, 3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        pudding = _make_op(self.db, "Pudding", elite=1)
+        lancet = _make_op(self.db, "Lancet-2", elite=0)
+        castle = _make_op(self.db, "Castle-3", elite=0)
+        reg_pud = _evaluate_stage2_regime(
+            name="pudding_2bot",
+            cc_ops=(pudding,),
+            power_assignments={"power_1": (lancet,), "power_2": (castle,)},
+            office_ops=(),
+            reception_ops=(),
+            dorm_dedicated=[],
+            assumed_dorm_count=0,
+            config=cfg_2pp,
+        )
+        stripped = _strip_unlocked_support(reg_pud, [pudding, lancet, castle], cfg_2pp, set())
+        self.assertEqual(stripped.tokens.power_operation_platforms, 2)
+        self.assertAlmostEqual(stripped.tokens.cc_global_fac_eff, 2.0)
+
+        # 3. Alanna Gold FAC couples with free Operation Platforms in PP
+        alanna = _make_op(self.db, "Alanna", elite=2)
+        cfg_1pp = build_full_base_config(
+            self.base_config,
+            tp_levels=[],
+            gold_levels=[3],
+            exp_levels=[],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        greyy = _make_op(self.db, "Greyy", elite=0)
+        roster_al = [alanna, castle, greyy] + _generic_fillers(self.db, {"Alanna", "Castle-3", "Greyy"}, 6)
+        reg_empty = _evaluate_stage2_regime(
+            name="al_test",
+            cc_ops=(),
+            power_assignments={"power_1": ()},
+            office_ops=(),
+            reception_ops=(),
+            dorm_dedicated=[],
+            assumed_dorm_count=0,
+            config=cfg_1pp,
+        )
+        tpls = _group_room_templates(cfg_1pp["facilities"]["factories"])
+        teams_a = {
+            tpl.key: generate_room_teams_full(roster_al, tpl.representative, reg_empty.tokens, cfg_1pp, {}, duration_hours=12.0, max_teams=40)
+            for tpl in tpls
+        }
+        fp, fo, fr = _build_free_support_candidates(
+            reg_empty, roster_al, cfg_1pp, 12.0,
+            has_free_office=True, has_free_rec=False, free_power_ids=["power_1"], disallow_bots_in_power=False,
+        )
+        self.assertTrue(any(c.is_operation_platform for c in fp))
+        sol = _solve_milp_model_stage2(
+            tpls, teams_a, teams_a, {}, {}, w_a=1.0, w_b=0.0, config=cfg_1pp, gold_mode="uncapped",
+            solve_a=True, solve_b=False,
+            free_power_a=fp, free_power_slots_a=["power_1"], free_office_a=fo, free_rec_a=fr,
+            reg_a=reg_empty, duration_a=12.0, time_limit_ms=4000, return_support=True,
+        )
+        self.assertIsNotNone(sol)
+        assign_a, _b, sup_a, _sb = sol
+        self.assertIn("Alanna", {o.name for o in assign_a["fac_1"]})
+        self.assertIn("Castle-3", {o.name for o in sup_a["power_1"]})
+
+        # 4. HR Office clue speed breaks ties in favor of Tsukinogi over equal-speed non-clue operator
+        tsukinogi = _make_op(self.db, "Tsukinogi", elite=2)  # 35% + 5% innate + 10% RR in Lv3 Office
+        fp_o, fo_o, _fr_o = _build_free_support_candidates(
+            reg_empty, [tsukinogi], cfg_1pp, 12.0,
+            has_free_office=True, has_free_rec=False, free_power_ids=[], disallow_bots_in_power=False,
+        )
+        self.assertEqual(len(fo_o), 1)
+        self.assertAlmostEqual(fo_o[0].office_clue_speed_pct, 10.0)
+
 
 if __name__ == "__main__":
     unittest.main()
