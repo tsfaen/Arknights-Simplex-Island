@@ -286,6 +286,7 @@ class BaseTokens:
     cc_kjerag_tp_limit: int = 0
     cc_kjerag_3op_tp_eff: float = 0.0
     cc_hoederer_tp_limit: int = 0
+    cc_innate_drain_mod: float = 0.0
     cc_other_room_drain_mod: float = 0.0
     cc_support_room_drain_mod: float = 0.0
     cc_dorm_all_rec: float = 0.0

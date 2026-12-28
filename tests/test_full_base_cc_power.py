@@ -231,8 +231,9 @@ class FullBaseCCPowerTests(unittest.TestCase):
         )
         ev = optimize_two_shifts_stage1(roster, cfg, mode="cycle_avg")
         self.assertTrue(ev.steady_state_feasible)
-        self.assertAlmostEqual(ev.shift_a.tokens.cc_other_room_drain_mod, -0.20)
-        self.assertGreater(ev.shift_a_hours, 26.7)
+        self.assertAlmostEqual(ev.shift_a.tokens.cc_innate_drain_mod, -0.25)
+        self.assertAlmostEqual(ev.shift_a.tokens.cc_other_room_drain_mod, -0.10)
+        self.assertGreater(ev.shift_a_hours, 36.0)
 
     def test_multiple_automation_operators_stack_order_independently(self) -> None:
         weedy = _make_op(self.db, "Weedy")

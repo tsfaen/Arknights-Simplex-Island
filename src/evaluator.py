@@ -231,7 +231,7 @@ def compute_room_drains(
                     room_mod_by_idx[idx] -= 0.02 * (tok.worldly_plight // 10)
 
     total_room_mod = sum(room_mod_by_idx)
-    global_drain_mod = tok.cc_other_room_drain_mod if tok is not None else 0.0
+    global_drain_mod = (tok.cc_innate_drain_mod + tok.cc_other_room_drain_mod) if tok is not None else 0.0
     drains: list[float] = []
     for idx in range(n):
         if ignore_others_by_idx[idx]:
@@ -773,6 +773,7 @@ def build_full_base_context(
     cc_kjerag_tp_limit = 0
     cc_kjerag_3op_tp_eff = 0.0
     cc_hoederer_tp_limit = 0
+    cc_innate_drain_mod = -0.05 * len(cc_ops)
     cc_other_room_drain_mod = 0.0
     cc_support_room_drain_mod = 0.0
     cc_dorm_all_rec = 0.0
@@ -898,6 +899,7 @@ def build_full_base_context(
         cc_kjerag_tp_limit=cc_kjerag_tp_limit,
         cc_kjerag_3op_tp_eff=cc_kjerag_3op_tp_eff,
         cc_hoederer_tp_limit=cc_hoederer_tp_limit,
+        cc_innate_drain_mod=cc_innate_drain_mod,
         cc_other_room_drain_mod=cc_other_room_drain_mod,
         cc_support_room_drain_mod=cc_support_room_drain_mod,
         cc_dorm_all_rec=cc_dorm_all_rec,
@@ -1728,7 +1730,7 @@ def evaluate_power_plant(
 ) -> RoomEvaluation:
     """Evaluate a single Power Plant's drone recovery bonus and morale drain."""
     n = len(operators)
-    base_drain = float(config["morale"]["base_drain_per_hour"].get(str(n), 1.0)) if n else 0.0
+    base_drain = 1.0 if n > 0 else 0.0
     min_drain = float(config["morale"].get("min_drain_per_hour", 0.05))
     tok = base_ctx.tokens
     max_drone_cap = int(config.get("economics", {}).get("max_drone_cap", 235))
@@ -1748,7 +1750,7 @@ def evaluate_power_plant(
     drains: list[float] = []
     for op in operators:
         d_mod = sum(parse_power_skill(sk).self_drain_mod for sk in op.skills_for_room("POWER"))
-        drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_support_room_drain_mod), 6))
+        drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_innate_drain_mod + tok.cc_support_room_drain_mod), 6))
     return RoomEvaluation(
         facility_id=facility["id"],
         room_type="POWER",
@@ -1769,7 +1771,7 @@ def evaluate_office(
 ) -> RoomEvaluation:
     """Evaluate HR Office contacting speed and morale drain."""
     n = len(operators)
-    base_drain = float(config["morale"]["base_drain_per_hour"].get(str(n), 1.0)) if n else 0.0
+    base_drain = 1.0 if n > 0 else 0.0
     min_drain = float(config["morale"].get("min_drain_per_hour", 0.05))
     speed_pct = 0.0
     drains: list[float] = []
@@ -1793,7 +1795,7 @@ def evaluate_office(
                 speed_pct += step * tok.total_dorm_levels
             elif oinfo.special_tag == "kaltsit_alt_elite_facs":
                 speed_pct += 4.0 * min(5, base_ctx.num_elite_facilities)
-        drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_support_room_drain_mod), 6))
+        drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_innate_drain_mod + tok.cc_support_room_drain_mod), 6))
     speed_pct += (5.0 if n > 0 else 0.0) + tok.cc_hire_speed_pct
     if tok.cc_saileach_hire_active and n > 0 and speed_pct < 30.0:
         speed_pct += 20.0
@@ -1819,7 +1821,7 @@ def evaluate_reception(
     """Evaluate Reception Room clue search speed and morale drain."""
     n = len(operators)
     op_names = {op.name for op in operators}
-    base_drain = float(config["morale"]["base_drain_per_hour"].get(str(n), 1.0)) if n else 0.0
+    base_drain = 1.0 if n > 0 else 0.0
     min_drain = float(config["morale"].get("min_drain_per_hour", 0.05))
     clue_pct = 0.0
     drains: list[float] = []
@@ -1872,7 +1874,7 @@ def evaluate_reception(
                 clue_pct += 10.0
             elif tag == "ri_recon_orchid" and "Violet Mizutsune Orchid" in tok.cc_names:
                 clue_pct += 10.0
-        drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_support_room_drain_mod), 6))
+        drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_innate_drain_mod + tok.cc_support_room_drain_mod), 6))
     if n > 0:
         clue_pct += reception_room_and_ambience_pct(int(facility["level"]), tok.total_dorm_levels)
     clue_pct += tok.cc_clue_speed_pct + tok.office_clue_speed_pct

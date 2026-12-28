@@ -226,7 +226,7 @@ class FullBaseInvariantTests(unittest.TestCase):
             )
             ev = evaluate_full_shift({"reception": (op, neutral)}, self.cfg_243)
             self.assertAlmostEqual(ev.rooms["reception"].efficiency_pct, expected_base, msg=name)
-            self.assertAlmostEqual(ev.rooms["reception"].drains_per_hour[0], 0.95, msg=name)
+            self.assertAlmostEqual(ev.rooms["reception"].drains_per_hour[0], 1.0, msg=name)
 
         # Partner / faction / exchange / token Reception ops without triggers
         untriggered_rec = [

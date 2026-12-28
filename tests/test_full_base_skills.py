@@ -233,9 +233,10 @@ class FullBaseSkillsTests(unittest.TestCase):
         self.assertAlmostEqual(ev.rooms["fac_2"].efficiency_pct, 13.0)  # (31 // 5) * 2 + 1% innate
         self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 33.0)   # 31% + 2% innate
         # Chongyue Solitary Light: -(0.05 + 0.05*(31//20)) = -0.10 to other rooms
+        # CC innate (1 op): -0.05 to all working rooms
         # Wind Chimes E2: -0.10 - 0.02*(31//10) = -0.16 room drain
-        # TP 2-op base drain 0.95 - 0.10 (Chongyue) - 0.16 (Wind Chimes) = 0.69
-        self.assertAlmostEqual(ev.rooms["tp_1"].max_drain_per_hour, 0.69)
+        # TP 2-op base drain 0.95 - 0.05 (CC innate) - 0.10 (Chongyue) - 0.16 (Wind Chimes) = 0.64
+        self.assertAlmostEqual(ev.rooms["tp_1"].max_drain_per_hour, 0.64)
 
     def test_cc_non_stacking_globals_and_faction_buffs(self) -> None:
         amiya = _make_op(self.db, "Amiya")
@@ -627,9 +628,10 @@ class FullBaseSkillsTests(unittest.TestCase):
         self.assertAlmostEqual(ev_pwr.rooms["power_2"].efficiency_pct, 25.0)
 
         # Reception: Harmonie E2 5*(25%) + 12F E0 2*(5% + 20% skill) + Lv3 RR(11%) + 4k amb(15%) = 76%
+        # Reception has flat 1.00/hr base drain (no 2-op discount)
         ev_rec1 = evaluate_full_shift({"reception": (harmonie, filler)}, self.cfg_243)
         self.assertAlmostEqual(ev_rec1.rooms["reception"].efficiency_pct, 76.0)
-        self.assertAlmostEqual(ev_rec1.rooms["reception"].drains_per_hour[0], 0.95)
+        self.assertAlmostEqual(ev_rec1.rooms["reception"].drains_per_hour[0], 1.0)
 
         # Reception: Surfer E2 5*(25%) + 10% skill + Lv3 RR(11%) + 4k amb(15%) = 61%, normal 1-op drain 1.0
         ev_rec2 = evaluate_full_shift({"reception": (surfer,)}, self.cfg_243)
@@ -873,18 +875,19 @@ class FullBaseSkillsTests(unittest.TestCase):
         civilight = _make_op(self.db, "Civilight Eterna", elite=2)
         filler = _make_op(self.db, "12F", elite=0)
 
-        # Młynar solo (1 Smiley: himself) -> -0.05 FAC/TP, -0.15 PP/RR/HR
+        # Młynar solo (1 Smiley: himself) -> -0.05 CC innate, -0.05 FAC/TP skill, -0.15 PP/RR/HR skill
         ev1 = evaluate_full_shift(
             {"control": (mlynar,), "fac_1": (filler,), "power_1": (filler,), "office": (filler,)},
             self.cfg_252,
         )
+        self.assertAlmostEqual(ev1.tokens.cc_innate_drain_mod, -0.05)
         self.assertAlmostEqual(ev1.tokens.cc_other_room_drain_mod, -0.05)
         self.assertAlmostEqual(ev1.tokens.cc_support_room_drain_mod, -0.15)
-        self.assertAlmostEqual(ev1.rooms["fac_1"].drains_per_hour[0], 0.95)
-        self.assertAlmostEqual(ev1.rooms["power_1"].drains_per_hour[0], 0.85)
-        self.assertAlmostEqual(ev1.rooms["office"].drains_per_hour[0], 0.85)
+        self.assertAlmostEqual(ev1.rooms["fac_1"].drains_per_hour[0], 0.90)
+        self.assertAlmostEqual(ev1.rooms["power_1"].drains_per_hour[0], 0.80)
+        self.assertAlmostEqual(ev1.rooms["office"].drains_per_hour[0], 0.80)
 
-        # Młynar + 4 Smileys (5 total) -> -0.25 FAC/TP, -0.35 PP/RR/HR
+        # Młynar + 4 Smileys (5 total) -> -0.25 CC innate, -0.25 FAC/TP skill, -0.35 PP/RR/HR skill
         ev5 = evaluate_full_shift(
             {
                 "control": (mlynar, dobermann, scavenger, red, nearl),
@@ -894,11 +897,12 @@ class FullBaseSkillsTests(unittest.TestCase):
             },
             self.cfg_252,
         )
+        self.assertAlmostEqual(ev5.tokens.cc_innate_drain_mod, -0.25)
         self.assertAlmostEqual(ev5.tokens.cc_other_room_drain_mod, -0.25)
         self.assertAlmostEqual(ev5.tokens.cc_support_room_drain_mod, -0.35)
-        self.assertAlmostEqual(ev5.rooms["fac_1"].drains_per_hour[0], 0.75)
-        self.assertAlmostEqual(ev5.rooms["power_1"].drains_per_hour[0], 0.65)
-        self.assertAlmostEqual(ev5.rooms["reception"].drains_per_hour[0], 0.65)
+        self.assertAlmostEqual(ev5.rooms["fac_1"].drains_per_hour[0], 0.50)
+        self.assertAlmostEqual(ev5.rooms["power_1"].drains_per_hour[0], 0.40)
+        self.assertAlmostEqual(ev5.rooms["reception"].drains_per_hour[0], 0.40)
 
         # Comparison rules: Wiš'adel + Civilight (-0.20 all) vs Młynar + 1 Smiley (-0.10 FAC/TP, -0.20 PP/RR/HR)
         ev_cmp = evaluate_full_shift(
@@ -1116,6 +1120,58 @@ class FullBaseSkillsTests(unittest.TestCase):
             dval * ev1.avg_drone_rate_per_hour,
             places=4,
         )
+
+    def test_cc_innate_base_wide_drain_and_timers(self) -> None:
+        from src.evaluator import evaluate_shift
+
+        cc_fillers = tuple(_make_op(self.db, n, elite=0) for n in ("12F", "Yato", "Noir Corne", "Durin", "Rangers"))
+        vermeil = _make_op(self.db, "Vermeil", elite=1)
+        f2 = _make_op(self.db, "Vanilla", elite=0)
+        f3 = _make_op(self.db, "Steward", elite=1)
+        greyy = _make_op(self.db, "Greyy", elite=0)
+        enforcer = _make_op(self.db, "Enforcer", elite=2)
+        orchid = _make_op(self.db, "Orchid", elite=1)
+        mlynar = _make_op(self.db, "Młynar", elite=2)
+        w1 = _make_op(self.db, "Jessica", elite=0)
+        w2 = _make_op(self.db, "Fang", elite=1)
+
+        ev = evaluate_full_shift(
+            {
+                "control": cc_fillers,
+                "fac_1": (vermeil, f2, f3),
+                "fac_4": (w1, w2),
+                "power_1": (greyy,),
+                "reception": (enforcer, _make_op(self.db, "May", elite=0)),
+                "office": (orchid,),
+            },
+            self.cfg_243,
+        )
+        # 5/5 CC -> -0.25/hr innate across every working room
+        self.assertAlmostEqual(ev.tokens.cc_innate_drain_mod, -0.25)
+        # Lv.3 FAC (3 ops): 0.90 - 0.25 = 0.65/hr (36.92h); Vermeil: 0.65 - 0.25 = 0.40/hr (60.0h)
+        self.assertAlmostEqual(ev.rooms["fac_1"].drains_per_hour[0], 0.40)
+        self.assertAlmostEqual(ev.rooms["fac_1"].drains_per_hour[1], 0.65)
+        self.assertAlmostEqual(24.0 / ev.rooms["fac_1"].drains_per_hour[0], 60.0)
+        # Lv.2 FAC (2 ops): 0.95 - 0.25 = 0.70/hr (34.29h)
+        self.assertAlmostEqual(ev.rooms["fac_4"].drains_per_hour[0], 0.70)
+        # PP/HR/RR flat 1.00 - 0.25 = 0.75/hr (32.0h); Enforcer E2 (+2.0 self MD) -> 2.75/hr (8.73h)
+        self.assertAlmostEqual(ev.rooms["power_1"].drains_per_hour[0], 0.75)
+        self.assertAlmostEqual(ev.rooms["office"].drains_per_hour[0], 0.75)
+        self.assertAlmostEqual(ev.rooms["reception"].drains_per_hour[1], 0.75)
+        self.assertAlmostEqual(ev.rooms["reception"].drains_per_hour[0], 2.75)
+        self.assertAlmostEqual(24.0 / ev.rooms["reception"].drains_per_hour[0], 24.0 / 2.75)
+
+        # Lv.2 FAC with Młynar for 2 of 3 x 12h shifts: 24 * 0.65 + 12 * 0.70 = 24.00 exact (36.0h)
+        ev_ml = evaluate_full_shift(
+            {"control": (mlynar, *cc_fillers[:4]), "fac_4": (w1, w2)},
+            self.cfg_243,
+        )
+        self.assertAlmostEqual(ev_ml.rooms["fac_4"].drains_per_hour[0], 0.65)
+        self.assertAlmostEqual(24.0 * ev_ml.rooms["fac_4"].drains_per_hour[0] + 12.0 * ev.rooms["fac_4"].drains_per_hour[0], 24.0)
+
+        # tp_factory mode (evaluate_shift without CC) remains untouched at 0.90/hr for Lv.3 FAC
+        ev_tf = evaluate_shift({"fac_4": (vermeil, f2, f3)}, self.cfg_252)
+        self.assertAlmostEqual(ev_tf.rooms["fac_4"].drains_per_hour[1], 0.90)
 
 
 if __name__ == "__main__":
