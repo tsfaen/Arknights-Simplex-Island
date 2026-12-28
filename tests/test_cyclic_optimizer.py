@@ -450,6 +450,59 @@ class CyclicOptimizerTests(unittest.TestCase):
                 break
         self.assertTrue(pair_kept, "Expected synthetic Karlan or Babel pair to stay together in alternate CC rotation")
 
+    def test_cyclic_balanced_gold_and_focus_modes(self) -> None:
+        cfg_small = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[2],
+            exp_levels=[2],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        named = [
+            _make_op(self.db, nm, elite=2)
+            for nm in (
+                "Swire",
+                "Kal'tsit",
+                "Ascalon",
+                "Mon3tr",
+                "Vermeil",
+                "Beanstalk",
+                "Cuora",
+                "Bubble",
+                "Vulcan",
+                "Bena",
+                "Waai Fu",
+                "Purestream",
+                "Gravel",
+                "Haze",
+                "Spot",
+                "Jessica",
+                "Vanilla",
+                "Perfumer",
+                "Steward",
+                "Vigna",
+                "Noir Corne",
+                "Proviso",
+                "Texas",
+                "Lappland",
+            )
+        ]
+        used = {o.char_id for o in named}
+        r6 = {"Ash", "Blitz", "Frost", "Tachanka", "Ela", "Doc", "Fuze"}
+        fillers = [op for op in self.all_ops if op.char_id not in used and op.name not in r6][:21]
+        roster = named + fillers
+
+        ev_bal = optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, gold_mode="balanced", focus="parity")
+        ev_gold = optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, gold_mode="uncapped", focus="gold")
+        ev_exp = optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, gold_mode="uncapped", focus="exp")
+
+        self.assertTrue(ev_bal.steady_state_feasible)
+        self.assertTrue(ev_gold.steady_state_feasible)
+        self.assertTrue(ev_exp.steady_state_feasible)
+        self.assertGreater(ev_gold.avg_gold_produced_per_hour, ev_exp.avg_gold_produced_per_hour)
+        self.assertGreater(ev_exp.avg_exp_per_hour, ev_gold.avg_exp_per_hour)
+
 
 if __name__ == "__main__":
     unittest.main()
