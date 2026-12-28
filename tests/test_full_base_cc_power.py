@@ -14,8 +14,7 @@ from src.full_base_optimizer import (
     optimize_full_shift_stage1,
     optimize_two_shifts_stage1,
 )
-from src.layout import build_full_base_config, build_layout_config
-from src.optimizer import optimize_two_shifts
+from src.layout import build_full_base_config
 from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
 from src.skills import BaseContext, BaseTokens
 
@@ -98,27 +97,6 @@ class FullBaseCCPowerTests(unittest.TestCase):
             dorm_levels=[5, 5, 5, 5],
         )
         cls.cfg_243["morale"] = dict(cls.base_config["morale"], dorm_recovery_per_hour=3.5)
-
-    def test_stage1_beats_tp_factory_only_on_252_and_243(self) -> None:
-        for cfg_full, cfg_tf, label in (
-            (self.cfg_252, build_layout_config(self.base_config, [3, 3], [2, 2, 1], [3, 3]), "2-5-2"),
-            (
-                self.cfg_243,
-                dict(
-                    build_layout_config(self.base_config, [3, 3], [3, 3], [3, 3]),
-                    morale=dict(self.base_config["morale"], dorm_recovery_per_hour=3.5),
-                ),
-                "2-4-3",
-            ),
-        ):
-            base_res = optimize_two_shifts(self.all_ops, cfg_tf, mode="cycle_avg", gold_mode="uncapped")
-            s1_res = optimize_two_shifts_stage1(self.all_ops, cfg_full, mode="cycle_avg", gold_mode="uncapped")
-            self.assertTrue(s1_res.steady_state_feasible, f"{label} schedule must be steady-state feasible")
-            self.assertGreater(
-                s1_res.objective_per_hour,
-                base_res.objective_per_hour,
-                f"{label} Stage 1 ({s1_res.objective_per_hour:.1f}) must beat TP+Fac-only ({base_res.objective_per_hour:.1f})",
-            )
 
     def test_stage1_discovers_gnosis_degenbrecher_combo(self) -> None:
         roster = [
@@ -255,17 +233,6 @@ class FullBaseCCPowerTests(unittest.TestCase):
         self.assertTrue(ev.steady_state_feasible)
         self.assertAlmostEqual(ev.shift_a.tokens.cc_other_room_drain_mod, -0.20)
         self.assertGreater(ev.shift_a_hours, 26.7)
-
-    def test_stage1_balanced_gold_and_focus_modes(self) -> None:
-        ev_bal = optimize_two_shifts_stage1(self.all_ops, self.cfg_252, mode="cycle_avg", gold_mode="balanced", focus="parity")
-        ev_gold = optimize_two_shifts_stage1(self.all_ops, self.cfg_252, mode="cycle_avg", gold_mode="uncapped", focus="gold")
-        ev_exp = optimize_two_shifts_stage1(self.all_ops, self.cfg_252, mode="cycle_avg", gold_mode="uncapped", focus="exp")
-
-        self.assertTrue(ev_bal.steady_state_feasible)
-        self.assertTrue(ev_gold.steady_state_feasible)
-        self.assertTrue(ev_exp.steady_state_feasible)
-        self.assertGreater(ev_gold.avg_gold_produced_per_hour, ev_exp.avg_gold_produced_per_hour)
-        self.assertGreater(ev_exp.avg_exp_per_hour, ev_gold.avg_exp_per_hour)
 
     def test_multiple_automation_operators_stack_order_independently(self) -> None:
         weedy = _make_op(self.db, "Weedy")

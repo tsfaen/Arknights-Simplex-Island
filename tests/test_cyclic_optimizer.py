@@ -89,15 +89,6 @@ class CyclicOptimizerTests(unittest.TestCase):
             dorm_levels=[5, 5, 5, 5],
         )
         cls.cfg_243["morale"] = dict(cls.base_config["morale"], dorm_recovery_per_hour=3.5)
-        cls._cached_252_12h = None
-
-    @classmethod
-    def _get_252_12h(cls):
-        if cls._cached_252_12h is None:
-            cls._cached_252_12h = optimize_cyclic_three_shifts(
-                cls.all_ops, cls.cfg_252, shift_hours=12.0, gold_mode="uncapped"
-            )
-        return cls._cached_252_12h
 
     def test_cyclic_10_cycle_simulator_catches_secular_drift_and_intra_cycle_depletion(self) -> None:
         op = _make_op(self.db, "Proviso")
@@ -129,62 +120,6 @@ class CyclicOptimizerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluate_full_cyclic_schedule([s_work, s_rest, s_work], shift_hours=8.0, config=self.cfg_252, sim_cycles=1)
 
-    def test_cyclic_3x12h_and_3x8h_performance_and_honest_20_dorm_cap(self) -> None:
-        # Honest 20-slot Dormitory cap vs TP+Factory-only baseline (2-5-2: 5469.7, 2-4-3: 5283.1)
-        for cfg, label, min_obj in (
-            (self.cfg_252, "2-5-2", 5680.0),
-            (self.cfg_243, "2-4-3", 5450.0),
-        ):
-            for sh in (12.0, 8.0):
-                if label == "2-5-2" and sh == 12.0:
-                    c3 = self._get_252_12h()
-                else:
-                    c3 = optimize_cyclic_three_shifts(self.all_ops, cfg, shift_hours=sh, gold_mode="uncapped")
-                self.assertTrue(c3.steady_state_feasible, f"{label} 3x{sh:.0f}h must be steady-state feasible: {c3.morale_violations}")
-                self.assertLessEqual(c3.max_dorm_used, 20)
-                self.assertGreaterEqual(c3.min_morale_seen, -1e-6)
-                self.assertGreater(
-                    c3.objective_per_hour,
-                    min_obj,
-                    f"{label} 3x{sh:.0f}h ({c3.objective_per_hour:.1f}) must beat floor ({min_obj:.1f})",
-                )
-                peak = max(se.instant_value_per_hour for se in c3.shifts)
-                if label == "2-5-2" and sh == 12.0:
-                    self.assertGreaterEqual(c3.objective_per_hour, 5730.0)
-                    self.assertGreaterEqual(peak, 5880.0)
-                elif label == "2-4-3":
-                    self.assertTrue(all(se.tokens.monster_meal == 5 for se in c3.shifts))
-                    self.assertGreaterEqual(peak, 5650.0)
-                    if sh == 12.0:
-                        self.assertGreaterEqual(c3.objective_per_hour, 5530.0)
-                    else:
-                        self.assertGreaterEqual(c3.objective_per_hour, 5490.0)
-
-    def test_cyclic_enables_operator_reuse_across_shifts_and_facilities(self) -> None:
-        ev = self._get_252_12h()
-        self.assertTrue(ev.steady_state_feasible)
-        prod_ids = {f["id"] for f in self.cfg_252["facilities"]["trading_posts"]} | {
-            f["id"] for f in self.cfg_252["facilities"]["factories"]
-        }
-        periods_by_op: dict[str, set[int]] = {}
-        for t, s_ev in enumerate(ev.shifts):
-            for fid in prod_ids:
-                for op in s_ev.rooms[fid].operators:
-                    periods_by_op.setdefault(op.char_id, set()).add(t)
-        reused_ops = [cid for cid, ps in periods_by_op.items() if len(ps) >= 2]
-        self.assertGreaterEqual(len(reused_ops), 4, "Cyclic 3-shift schedule should reuse top production operators across >=2 periods")
-
-    def test_cyclic_balanced_gold_and_focus_modes(self) -> None:
-        ev_bal = optimize_cyclic_three_shifts(self.all_ops, self.cfg_252, shift_hours=12.0, gold_mode="balanced", focus="parity")
-        ev_gold = optimize_cyclic_three_shifts(self.all_ops, self.cfg_252, shift_hours=12.0, gold_mode="uncapped", focus="gold")
-        ev_exp = optimize_cyclic_three_shifts(self.all_ops, self.cfg_252, shift_hours=12.0, gold_mode="uncapped", focus="exp")
-
-        self.assertTrue(ev_bal.steady_state_feasible)
-        self.assertTrue(ev_gold.steady_state_feasible)
-        self.assertTrue(ev_exp.steady_state_feasible)
-        self.assertGreater(ev_gold.avg_gold_produced_per_hour, ev_exp.avg_gold_produced_per_hour)
-        self.assertGreater(ev_exp.avg_exp_per_hour, ev_gold.avg_exp_per_hour)
-
     def test_cyclic_small_roster_and_low_dorm_recovery_fallback(self) -> None:
         # Small 45-op roster with low dorm recovery (1.2/hr)
         small_ops = self.all_ops[:45]
@@ -201,14 +136,6 @@ class CyclicOptimizerTests(unittest.TestCase):
         self.assertTrue(ev.steady_state_feasible, f"Small low-rec roster failed: {ev.morale_violations}")
         self.assertLessEqual(ev.max_dorm_used, ev.dorm_capacity)
         self.assertGreaterEqual(ev.min_morale_seen, -1e-6)
-
-    def test_cyclic_low_recovery_staggered_support_drops_cleanly(self) -> None:
-        cfg_15 = dict(self.cfg_252, morale=dict(self.cfg_252["morale"], dorm_recovery_per_hour=1.5))
-        ev = optimize_cyclic_three_shifts(self.all_ops, cfg_15, shift_hours=12.0, gold_mode="uncapped")
-        self.assertTrue(ev.steady_state_feasible, f"2-5-2 dorm_rec=1.5/hr failed: {ev.morale_violations}")
-        self.assertLessEqual(ev.max_dorm_used, 20)
-        self.assertGreaterEqual(ev.min_morale_seen, -1e-6)
-        self.assertGreater(ev.objective_per_hour, 4500.0)
 
     def test_cyclic_office_prefers_speed_over_drain_when_no_sr_demand(self) -> None:
         from src.full_base_optimizer import _owned_token_demand

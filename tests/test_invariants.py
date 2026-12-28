@@ -473,19 +473,31 @@ class FullBaseInvariantTests(unittest.TestCase):
             places=3,
         )
 
-        # Verify full two-shift Stage 2 output respects dorm caps & same-shift working-vs-dorm disjointness
-        res = optimize_two_shifts_stage2(self.all_ops, self.cfg_243, mode="cycle_avg")
+        # Verify two-shift Stage 2 output respects dorm caps & same-shift working-vs-dorm disjointness
+        # (fast compact roster here; full 421-op check lives in tests/test_full_roster_benchmarks.py)
+        compact_ops = self.all_ops[:55]
+        cfg_small = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[2],
+            exp_levels=[2],
+            power_levels=[3],
+            dorm_levels=[5, 5, 5, 5],
+        )
+        cfg_small["morale"] = dict(self.base_config["morale"], dorm_recovery_per_hour=3.5)
+        small_dorm_defs = cfg_small["facilities"]["dormitories"]
+        res = optimize_two_shifts_stage2(compact_ops, cfg_small, mode="cycle_avg")
         self.assertTrue(res.steady_state_feasible)
         active_ids = (
-            {f["id"] for f in self.cfg_243["facilities"]["trading_posts"]}
-            | {f["id"] for f in self.cfg_243["facilities"]["factories"]}
-            | set(power_ids)
+            {f["id"] for f in cfg_small["facilities"]["trading_posts"]}
+            | {f["id"] for f in cfg_small["facilities"]["factories"]}
+            | {p["id"] for p in cfg_small["facilities"]["power_plants"]}
             | {"control", "office", "reception"}
         )
         for sh_label, sh in (("A", res.shift_a), ("B", res.shift_b)):
             work_ids = {op.char_id for fid in active_ids for op in sh.rooms[fid].operators}
             dorm_ids: set[str] = set()
-            for d_def in dorm_defs:
+            for d_def in small_dorm_defs:
                 d_ops = sh.rooms[d_def["id"]].operators
                 self.assertLessEqual(len(d_ops), int(d_def["max_operators"]), msg=f"Shift {sh_label} {d_def['id']} over cap")
                 for op in d_ops:
@@ -494,10 +506,21 @@ class FullBaseInvariantTests(unittest.TestCase):
                     dorm_ids.add(op.char_id)
 
     def test_cyclic_3shift_morale_and_dorm_cap_invariants(self) -> None:
-        dorm_defs = self.cfg_243["facilities"]["dormitories"]
+        # Fast compact-roster cyclic invariant check (full 421-op check lives in tests/test_full_roster_benchmarks.py)
+        compact_ops = self.all_ops[:55]
+        cfg_small = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[2],
+            exp_levels=[2],
+            power_levels=[3],
+            dorm_levels=[5, 5, 5, 5],
+        )
+        cfg_small["morale"] = dict(self.base_config["morale"], dorm_recovery_per_hour=3.5)
+        dorm_defs = cfg_small["facilities"]["dormitories"]
         dorm_cap = sum(int(d["max_operators"]) for d in dorm_defs)
         for sh in (12.0, 8.0):
-            ev = optimize_cyclic_three_shifts(self.all_ops, self.cfg_243, shift_hours=sh)
+            ev = optimize_cyclic_three_shifts(compact_ops, cfg_small, shift_hours=sh)
             self.assertTrue(ev.steady_state_feasible, f"3x{sh:.0f}h infeasible: {ev.morale_violations}")
             self.assertGreaterEqual(ev.min_morale_seen, -1e-6)
             self.assertLessEqual(ev.max_dorm_used, dorm_cap)
@@ -507,7 +530,7 @@ class FullBaseInvariantTests(unittest.TestCase):
                 {fid: room.operators for fid, room in s_ev.rooms.items()}
                 for s_ev in ev.shifts
             ]
-            ev20 = evaluate_full_cyclic_schedule(raw_shifts, shift_hours=sh, config=self.cfg_243, sim_cycles=20)
+            ev20 = evaluate_full_cyclic_schedule(raw_shifts, shift_hours=sh, config=cfg_small, sim_cycles=20)
             self.assertTrue(ev20.steady_state_feasible, f"3x{sh:.0f}h failed 20-cycle check: {ev20.morale_violations}")
             self.assertGreaterEqual(ev20.min_morale_seen, -1e-6)
 
