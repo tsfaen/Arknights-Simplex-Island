@@ -35,6 +35,7 @@ from src.full_base_optimizer import (
     _build_local_team_context,
     _cc_only_token_signature,
     _clean_full_base_context,
+    _collect_locked_stationed_names,
     _collect_stage1_syn_flags,
     _compute_stage2_team_extras,
     _discover_cc_groups,
@@ -72,6 +73,7 @@ from src.skills import (
     OPERATION_PLATFORM_NAMES,
     BaseContext,
     BaseTokens,
+    is_alter_operator,
     parse_control_skill,
     parse_office_skill,
     parse_reception_skill,
@@ -1482,6 +1484,34 @@ def _solve_cyclic_milp_model(
                     d_fix = support_drains_by_t[t][cid] * shift_hours
                     if d_fix > 0:
                         total_burn_terms.append(d_fix)
+                    # Dynamic Gladiia morale burn: +0.5/hr per MILP-assigned non-Alter Abyssal Hunter in non-Dorm rooms
+                    if regimes_by_t is not None and t < len(regimes_by_t):
+                        reg_t = regimes_by_t[t]
+                        is_gladiia = any(
+                            op.char_id == cid
+                            and any(sk.buff_id == "control_mp_aegir1[000]" for sk in op.skills_for_room("CONTROL"))
+                            for op in reg_t.cc_ops
+                        )
+                        if is_gladiia:
+                            ah_burn = 0.5 * shift_hours
+                            for pairs_t in vars_by_t[t].values():
+                                for tc, v in pairs_t:
+                                    c_ah = sum(
+                                        1
+                                        for op in tc.operators
+                                        if op.group_id == "abyssal" and not is_alter_operator(op.char_id)
+                                    )
+                                    if c_ah > 0:
+                                        total_burn_terms.append((ah_burn * c_ah) * v)
+                            for pc, vp in pwr_vars_by_t[t]:
+                                if pc.abyssal_count > 0:
+                                    total_burn_terms.append((ah_burn * pc.abyssal_count) * vp)
+                            for oc, vo in off_vars_by_t[t]:
+                                if oc.abyssal_count > 0:
+                                    total_burn_terms.append((ah_burn * oc.abyssal_count) * vo)
+                            for rc, vr in rec_vars_by_t[t]:
+                                if rc.abyssal_count > 0:
+                                    total_burn_terms.append((ah_burn * rc.abyssal_count) * vr)
                 else:
                     r_var = solver.BoolVar(f"r_{cid}_{t}")
                     rest_vars[(cid, t)] = r_var
@@ -1540,7 +1570,29 @@ def _solve_cyclic_milp_model(
             for rc, vr in rec_vars_by_t[t]:
                 sec_terms.append((sw * (w_rec * rc.clue_speed_pct + 0.0005)) * vr)
 
-            x_lmd, x_gcons, x_exp = _add_shift_cross_room_terms(solver, f"c{t}", rvars, tpl_by_key, sw)
+            extra_st_vars: dict[str, list[Any]] = {}
+            for pc, vp in pwr_vars_by_t[t]:
+                extra_st_vars.setdefault(pc.op.name, []).append(vp)
+            for oc, vo in off_vars_by_t[t]:
+                extra_st_vars.setdefault(oc.op.name, []).append(vo)
+            for rc, vr in rec_vars_by_t[t]:
+                for op in rc.ops:
+                    extra_st_vars.setdefault(op.name, []).append(vr)
+            locked_st = (
+                _collect_locked_stationed_names(regimes_by_t[t])
+                if (regimes_by_t is not None and t < len(regimes_by_t))
+                else frozenset()
+            )
+
+            x_lmd, x_gcons, x_exp = _add_shift_cross_room_terms(
+                solver,
+                f"c{t}",
+                rvars,
+                tpl_by_key,
+                sw,
+                extra_stationed_vars=extra_st_vars,
+                locked_stationed_names=locked_st,
+            )
             lmd_terms.extend(x_lmd)
             gold_cons_terms.extend(x_gcons)
             exp_terms.extend(x_exp)
@@ -1556,7 +1608,7 @@ def _solve_cyclic_milp_model(
 
             if regimes_by_t is not None and t < len(regimes_by_t):
                 n_fp = len(free_power_slots_by_t[t]) if (free_power_slots_by_t and t < len(free_power_slots_by_t)) else 0
-                sf_lmd, sf_gp, sf_gl, sf_gc = _add_support_faction_terms(
+                sf_lmd, sf_gp, sf_gl, sf_gc, sf_exp, sf_sec = _add_support_faction_terms(
                     solver=solver,
                     shift_tag=f"c{t}",
                     rvars=rvars,
@@ -1570,11 +1622,14 @@ def _solve_cyclic_milp_model(
                     sw=sw,
                     gold_mode=gold_mode,
                     n_free_power_slots=n_fp,
+                    w_drone=w_drone,
                 )
                 lmd_terms.extend(sf_lmd)
                 gold_prod_terms.extend(sf_gp)
                 gold_lmd_eq_terms.extend(sf_gl)
                 gold_cons_terms.extend(sf_gc)
+                exp_terms.extend(sf_exp)
+                sec_terms.extend(sf_sec)
 
         weights = config["economics"]["weights"]
         w_tr = float(weights["trading_lmd"])

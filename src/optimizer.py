@@ -633,6 +633,8 @@ def _add_shift_cross_room_terms(
     room_vars: dict[str, list[tuple[TeamCandidate, Any]]],
     tpl_by_key: dict[str, RoomTemplate],
     shift_weight: float,
+    extra_stationed_vars: dict[str, list[Any]] | None = None,
+    locked_stationed_names: frozenset[str] = frozenset(),
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Create exact linear indicator expressions for cross-room buffs in one shift."""
     lmd_terms: list[Any] = []
@@ -648,19 +650,25 @@ def _add_shift_cross_room_terms(
             solver.Add(v >= mv)
         return v
 
+    extra = extra_stationed_vars or {}
     tp_keys = {k for k, tpl in tpl_by_key.items() if tpl.representative["room_type"] == "TRADING"}
     gummy_tp_vars = [x for k in tp_keys if k in room_vars for t, x in room_vars[k] if t.has_gummy]
-    ines_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_ines]
-    w_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_w]
-    ulp_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_ulpianus]
-    vigil_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_vigil]
+    ines_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_ines] + list(extra.get("Ines", ()))
+    w_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_w] + list(extra.get("W", ()))
+    ulp_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_ulpianus] + list(extra.get("Ulpianus", ()))
+    vigil_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_vigil] + list(extra.get("Vigil", ()))
     extra_gl_vars = [x for k in tp_keys if k in room_vars for t, x in room_vars[k] if t.adds_two_gold_lines]
 
+    ines_locked = "Ines" in locked_stationed_names
+    ines_or_w_locked = ("Ines" in locked_stationed_names) or ("W" in locked_stationed_names)
+    ulp_locked = "Ulpianus" in locked_stationed_names
+    vigil_locked = "Vigil" in locked_stationed_names
+
     pres_gummy = _make_presence_var("gummy", gummy_tp_vars)
-    pres_ines = _make_presence_var("ines", ines_vars)
-    pres_ines_or_w = _make_presence_var("ines_or_w", ines_vars + w_vars)
-    pres_ulp = _make_presence_var("ulp", ulp_vars)
-    pres_vigil = _make_presence_var("vigil", vigil_vars)
+    pres_ines = None if ines_locked else _make_presence_var("ines", ines_vars)
+    pres_ines_or_w = None if ines_or_w_locked else _make_presence_var("ines_or_w", ines_vars + w_vars)
+    pres_ulp = None if ulp_locked else _make_presence_var("ulp", ulp_vars)
+    pres_vigil = None if vigil_locked else _make_presence_var("vigil", vigil_vars)
     pres_extra_gl = _make_presence_var("extra_gl", extra_gl_vars)
 
     def _add_pair_bonus(
@@ -670,8 +678,17 @@ def _add_shift_cross_room_terms(
         lmd_delta: float = 0.0,
         gold_delta: float = 0.0,
         exp_delta: float = 0.0,
+        is_locked: bool = False,
     ) -> None:
-        if pres_var is None or (lmd_delta <= 0 and gold_delta <= 0 and exp_delta <= 0):
+        if (not is_locked and pres_var is None) or (lmd_delta <= 0 and gold_delta <= 0 and exp_delta <= 0):
+            return
+        if is_locked:
+            if lmd_delta > 0:
+                lmd_terms.append((shift_weight * lmd_delta) * team_var)
+            if gold_delta > 0:
+                gold_cons_terms.append((shift_weight * gold_delta) * team_var)
+            if exp_delta > 0:
+                exp_terms.append((shift_weight * exp_delta) * team_var)
             return
         bv = solver.BoolVar(f"{shift_tag}_x_{tag}")
         solver.Add(bv <= team_var)
@@ -704,6 +721,7 @@ def _add_shift_cross_room_terms(
                     pres_ines,
                     lmd_delta=t.ines_delta_lmd,
                     gold_delta=t.ines_delta_gold_cons,
+                    is_locked=ines_locked,
                 )
             if t.ines_or_w_delta_lmd > 0 or t.ines_or_w_delta_gold_cons > 0:
                 _add_pair_bonus(
@@ -712,6 +730,7 @@ def _add_shift_cross_room_terms(
                     pres_ines_or_w,
                     lmd_delta=t.ines_or_w_delta_lmd,
                     gold_delta=t.ines_or_w_delta_gold_cons,
+                    is_locked=ines_or_w_locked,
                 )
             if t.ulpianus_delta_lmd > 0 or t.ulpianus_delta_gold_cons > 0:
                 _add_pair_bonus(
@@ -720,6 +739,7 @@ def _add_shift_cross_room_terms(
                     pres_ulp,
                     lmd_delta=t.ulpianus_delta_lmd,
                     gold_delta=t.ulpianus_delta_gold_cons,
+                    is_locked=ulp_locked,
                 )
             if t.vigil_delta_lmd > 0 or t.vigil_delta_gold_cons > 0:
                 _add_pair_bonus(
@@ -728,6 +748,7 @@ def _add_shift_cross_room_terms(
                     pres_vigil,
                     lmd_delta=t.vigil_delta_lmd,
                     gold_delta=t.vigil_delta_gold_cons,
+                    is_locked=vigil_locked,
                 )
 
     return lmd_terms, gold_cons_terms, exp_terms

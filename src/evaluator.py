@@ -586,6 +586,12 @@ def build_full_base_context(
     sui_non_dorm = sum(1 for op in non_dorm_ops if op.group_id == "sui")
     abyssal_in_base = sum(1 for op in all_assigned_ops if op.group_id == "abyssal" and not is_alter_operator(op.char_id))
     abyssal_non_dorm = sum(1 for op in non_dorm_ops if op.group_id == "abyssal" and not is_alter_operator(op.char_id))
+    abyssal_in_facs = sum(
+        1
+        for f_def in fac_list
+        for op in assignments.get(f_def["id"], ())
+        if op.group_id == "abyssal" and not is_alter_operator(op.char_id)
+    )
 
     # Facility levels (excluding Activity Rooms)
     training_level = int(training_def["level"]) if training_def else 0
@@ -777,6 +783,7 @@ def build_full_base_context(
     cc_clue_speed_extra = 0.0
     cc_ines_clue_speed_pct = 0.0
     gladiia_cc_active = False
+    gladiia_cc_rate = 0.0
 
     for op in cc_ops:
         for sk in op.skills_for_room("CONTROL"):
@@ -834,6 +841,7 @@ def build_full_base_context(
             elif tag == "jessica_alt_blacksteel":
                 cc_blacksteel_fac_eff = 5.0
             elif tag == "gladiia_group_hunt":
+                gladiia_cc_rate = max(gladiia_cc_rate, 10.0 if sk.buff_id == "control_mp_aegir2[010]" else 5.0)
                 gladiia_cc_active = True
             elif tag == "mutsumi_passion_tp":
                 cc_global_tp_eff = max(cc_global_tp_eff, float(passion // 8))
@@ -919,6 +927,7 @@ def build_full_base_context(
         sui_non_dorm=sui_non_dorm,
         abyssal_in_base=abyssal_in_base,
         abyssal_non_dorm=abyssal_non_dorm,
+        abyssal_in_facs=abyssal_in_facs,
         total_dorm_levels=total_dorm_levels,
         dorm_operators_count=dorm_operators_count,
         reception_level=reception_level,
@@ -927,7 +936,8 @@ def build_full_base_context(
         total_building_levels=total_building_levels,
         drone_speed_bonus_pct=drone_speed_bonus_pct,
         full_base_active=True,
-        gladiia_cc_active=gladiia_cc_active,
+        gladiia_cc_active=(gladiia_cc_rate > 0.0),
+        gladiia_cc_rate=gladiia_cc_rate,
         fiammetta_in_dorm=fiammetta_in_dorm,
         ebenholz_converts_pi=ebenholz_converts_pi,
         logos_in_training=logos_in_training,
@@ -1590,7 +1600,17 @@ def evaluate_factory(
                         wf_inst = min(40.0, float(int(max(0.0, other_inst) // 5.0)) * 5.0)
                         weighted_wf += (b - a) * wf_inst
                     op_prod_by_idx[wf_idx] += weighted_wf / duration_hours
-        total_op_prod = sum(op_prod_by_idx)
+        # Gladiia Abyssal Hunters Factory bonus (excluded from Waai Fu and zeroed by Automation)
+        ah_room_bonus = 0.0
+        if tok is not None and tok.gladiia_cc_rate > 0.0:
+            ah_in_this_fac = sum(
+                1 for op in operators if op.group_id == "abyssal" and not is_alter_operator(op.char_id)
+            )
+            if ah_in_this_fac > 0:
+                total_ah_fac = max(tok.abyssal_in_facs, ah_in_this_fac)
+                max_ah_room = 9.0 * tok.gladiia_cc_rate
+                ah_room_bonus = min(max_ah_room, float(ah_in_this_fac * total_ah_fac) * tok.gladiia_cc_rate)
+        total_op_prod = sum(op_prod_by_idx) + ah_room_bonus
 
     innate_fac_eff = float(n)
     total_efficiency = total_op_prod + facility_prod_bonus + innate_fac_eff

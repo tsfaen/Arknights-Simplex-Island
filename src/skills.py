@@ -317,6 +317,7 @@ class BaseTokens:
     sui_non_dorm: int = 0
     abyssal_in_base: int = 0
     abyssal_non_dorm: int = 0
+    abyssal_in_facs: int = 0
     total_dorm_levels: int = 0
     dorm_operators_count: int = 0
     reception_level: int = 0
@@ -328,6 +329,7 @@ class BaseTokens:
     # Active flags
     full_base_active: bool = False
     gladiia_cc_active: bool = False
+    gladiia_cc_rate: float = 0.0
     fiammetta_in_dorm: bool = False
     ebenholz_converts_pi: bool = False
     logos_in_training: bool = False

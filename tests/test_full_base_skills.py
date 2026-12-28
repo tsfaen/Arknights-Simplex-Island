@@ -1014,6 +1014,71 @@ class FullBaseSkillsTests(unittest.TestCase):
         self.assertAlmostEqual(ev_sak.rooms["control"].drains_per_hour[1], 0.90)
         self.assertIsNotNone(uika)
 
+    def test_gladiia_abyssal_hunters_factory_buff_and_exclusions(self) -> None:
+        gladiia_e2 = _make_op(self.db, "Gladiia", elite=2)
+        gladiia_e0 = _make_op(self.db, "Gladiia", elite=0)
+        skadi = _make_op(self.db, "Skadi", elite=2)
+        ulpianus = _make_op(self.db, "Ulpianus", elite=2)
+        specter = _make_op(self.db, "Specter", elite=2)
+        andreana = _make_op(self.db, "Andreana", elite=2)
+        specter_alt = _make_op(self.db, "Specter the Unchained", elite=2)
+        skadi_alt = _make_op(self.db, "Skadi the Corrupting Heart", elite=2)
+        waai_fu = _make_op(self.db, "Waai Fu", elite=2)
+        weedy = _make_op(self.db, "Weedy", elite=2)
+
+        # 1 AH in 1 FAC (E2 Gladiia): 1*1*10 = 10% + 1% innate = 11%
+        ev1 = evaluate_full_shift({"control": (gladiia_e2,), "fac_1": (skadi,)}, self.cfg_243)
+        self.assertAlmostEqual(ev1.rooms["fac_1"].efficiency_pct, 11.0)
+
+        # 2 AH in 1 FAC: 2*2*10 = 40% + 2% innate = 42%
+        ev2 = evaluate_full_shift({"control": (gladiia_e2,), "fac_1": (skadi, ulpianus)}, self.cfg_243)
+        self.assertAlmostEqual(ev2.rooms["fac_1"].efficiency_pct, 42.0)
+
+        # 3 AH in 1 FAC: 3*3*10 = 90% cap + 3% innate = 93%
+        ev3 = evaluate_full_shift({"control": (gladiia_e2,), "fac_1": (skadi, ulpianus, specter)}, self.cfg_243)
+        self.assertAlmostEqual(ev3.rooms["fac_1"].efficiency_pct, 93.0)
+
+        # 2 AH in FAC1 + 2 AH in FAC2: 2*4*10 = 80% + 2% innate = 82% each (160% skill total)
+        ev_22 = evaluate_full_shift(
+            {"control": (gladiia_e2,), "fac_1": (skadi, ulpianus), "fac_2": (specter, andreana)},
+            self.cfg_243,
+        )
+        self.assertAlmostEqual(ev_22.rooms["fac_1"].efficiency_pct, 82.0)
+        self.assertAlmostEqual(ev_22.rooms["fac_2"].efficiency_pct, 82.0)
+
+        # 3 AH in FAC1 + 1 AH in FAC2: 90% cap + 3% = 93%, and 1*4*10 = 40% + 1% = 41%
+        ev_31 = evaluate_full_shift(
+            {"control": (gladiia_e2,), "fac_1": (skadi, ulpianus, specter), "fac_2": (andreana,)},
+            self.cfg_243,
+        )
+        self.assertAlmostEqual(ev_31.rooms["fac_1"].efficiency_pct, 93.0)
+        self.assertAlmostEqual(ev_31.rooms["fac_2"].efficiency_pct, 41.0)
+
+        # E0 Gladiia (rate=5%, cap=45%): 2+2 -> 40%+2%=42% each; 3 in 1 -> 45%+3%=48%
+        ev_e0_22 = evaluate_full_shift(
+            {"control": (gladiia_e0,), "fac_1": (skadi, ulpianus), "fac_2": (specter, andreana)},
+            self.cfg_243,
+        )
+        self.assertAlmostEqual(ev_e0_22.rooms["fac_1"].efficiency_pct, 42.0)
+        self.assertAlmostEqual(ev_e0_22.rooms["fac_2"].efficiency_pct, 42.0)
+        ev_e0_3 = evaluate_full_shift({"control": (gladiia_e0,), "fac_1": (skadi, ulpianus, specter)}, self.cfg_243)
+        self.assertAlmostEqual(ev_e0_3.rooms["fac_1"].efficiency_pct, 48.0)
+
+        # Alters excluded (0 AH contribution)
+        ev_alt = evaluate_full_shift(
+            {"control": (gladiia_e2,), "fac_1": (specter_alt, skadi_alt)},
+            self.cfg_243,
+        )
+        self.assertEqual(ev_alt.tokens.abyssal_in_facs, 0)
+        self.assertAlmostEqual(ev_alt.rooms["fac_1"].efficiency_pct, 2.0)  # innate only
+
+        # Waai Fu MUST NOT copy AH bonus; Weedy (Automation) zeroes AH bonus
+        ev_wf = evaluate_full_shift({"control": (gladiia_e2,), "fac_1": (skadi, ulpianus, waai_fu)}, self.cfg_243)
+        self.assertAlmostEqual(ev_wf.rooms["fac_1"].efficiency_pct, 43.0)  # 40% AH + 3% innate (0% Waai Fu)
+        ev_wy = evaluate_full_shift({"control": (gladiia_e2,), "fac_1": (skadi, ulpianus, weedy)}, self.cfg_243)
+        # Weedy in 2-4-3 (3 PP * 15% = 45%) + 3% innate = 48% (AH zeroed!)
+        self.assertAlmostEqual(ev_wy.rooms["fac_1"].efficiency_pct, 48.0)
+
 
 if __name__ == "__main__":
     unittest.main()
