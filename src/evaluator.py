@@ -293,18 +293,15 @@ def build_base_context(
         for op in assignments.get(fac_def["id"], ()):
             if any(sk.buff_id == "trade_ord_line_durin[010]" for sk in op.trading_skills):
                 base_gold_lines += min(4, durin_stationed)
+    # Single-pass resolution for Order Flow Visualization (trade_ord_line_gold does not self-stack)
     extra_gold_lines = 0
-    # Pass 1 -> Pass 2 resolution for Order Flow Visualization (trade_ord_line_gold)
-    for _ in range(2):
-        current_lines = base_gold_lines + extra_gold_lines
-        extra_gold_lines = 0
-        for fac_def in tp_list:
-            for op in assignments.get(fac_def["id"], ()):
-                for sk in op.trading_skills:
-                    if sk.buff_id == "trade_ord_line_gold[000]":
-                        extra_gold_lines += (current_lines // 4) * 2
-                    elif sk.buff_id == "trade_ord_line_gold[010]":
-                        extra_gold_lines += (current_lines // 2) * 2
+    for fac_def in tp_list:
+        for op in assignments.get(fac_def["id"], ()):
+            for sk in op.trading_skills:
+                if sk.buff_id == "trade_ord_line_gold[000]":
+                    extra_gold_lines += (base_gold_lines // 4) * 2
+                elif sk.buff_id == "trade_ord_line_gold[010]":
+                    extra_gold_lines += (base_gold_lines // 2) * 2
 
     recipe_types = len({f["product"] for f in fac_list})
     return BaseContext(
@@ -835,17 +832,15 @@ def build_full_base_context(
         for op in assignments.get(tp_def["id"], ()):
             if any(sk.buff_id == "trade_ord_line_durin[010]" for sk in op.trading_skills):
                 base_gold_lines += min(4, durin_in_base)
+    # Single-pass resolution for Order Flow Visualization (trade_ord_line_gold does not self-stack)
     extra_gold_lines = 0
-    for _ in range(2):
-        current_lines = base_gold_lines + extra_gold_lines
-        extra_gold_lines = 0
-        for tp_def in tp_list:
-            for op in assignments.get(tp_def["id"], ()):
-                for sk in op.trading_skills:
-                    if sk.buff_id == "trade_ord_line_gold[000]":
-                        extra_gold_lines += (current_lines // 4) * 2
-                    elif sk.buff_id == "trade_ord_line_gold[010]":
-                        extra_gold_lines += (current_lines // 2) * 2
+    for tp_def in tp_list:
+        for op in assignments.get(tp_def["id"], ()):
+            for sk in op.trading_skills:
+                if sk.buff_id == "trade_ord_line_gold[000]":
+                    extra_gold_lines += (base_gold_lines // 4) * 2
+                elif sk.buff_id == "trade_ord_line_gold[010]":
+                    extra_gold_lines += (base_gold_lines // 2) * 2
 
     tokens = BaseTokens(
         cc_global_tp_eff=cc_global_tp_eff,

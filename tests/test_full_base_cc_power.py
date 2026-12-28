@@ -326,6 +326,125 @@ class FullBaseCCPowerTests(unittest.TestCase):
         self.assertAlmostEqual(ev_direct.rooms["tp_1"].efficiency_pct, 75.0)
         self.assertAlmostEqual(teams[0].lmd_per_hour, ev_direct.rooms["tp_1"].lmd_per_hour, places=3)
 
+    def test_data_driven_special_candidate_detection_no_name_list(self) -> None:
+        from src.full_base_optimizer import select_candidates_for_facility_full
+        from src.roster import ActiveSkill
+
+        def _sk(buff_id: str, room_type: str, eff: float, buff_name: str = "Skill") -> ActiveSkill:
+            return ActiveSkill(
+                slot_index=0,
+                buff_id=buff_id,
+                buff_name=buff_name,
+                room_type=room_type,
+                buff_category=room_type,
+                unlock_phase="PHASE_0",
+                unlock_level=1,
+                base_efficiency=eff,
+                targets=(),
+                description="",
+            )
+
+        # Synthetic unseen operator names carrying real non-scalar buff_ids
+        syn_pi = OwnedOperator(
+            char_id="syn_pi_01",
+            name="Synthetic PI Consumer",
+            rarity=6,
+            profession="SNIPER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_sk("manu_prod_spd_bd[010]", "MANUFACTURE", 0.0, "Synthetic PI Skill"),),
+        )
+        syn_cap = OwnedOperator(
+            char_id="syn_cap_01",
+            name="Synthetic Cap Feeder",
+            rarity=5,
+            profession="DEFENDER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_sk("manu_prod_limit&cost[010]", "MANUFACTURE", 0.0, "Synthetic Cap Skill"),),
+        )
+        syn_var_tp = OwnedOperator(
+            char_id="syn_var_tp_01",
+            name="Synthetic Variable TP",
+            rarity=5,
+            profession="SUPPORTER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_sk("trade_ord_spd_variable3[000]", "TRADING", 0.0, "Synthetic Variable Order Skill"),),
+        )
+        # Surround with plain scalar Factory/TP fillers and tiny max_candidates so only top specials survive
+        plain_fac_fillers = [
+            OwnedOperator(
+                char_id=f"plain_f_{i}",
+                name=f"Plain Fac {i}",
+                rarity=4,
+                profession="GUARD",
+                nation_id="",
+                group_id="",
+                team_id="",
+                elite=1,
+                level=1,
+                max_morale=24.0,
+                active_skills=(_sk("manu_prod_spd[000]", "MANUFACTURE", 15.0, "Plain"),),
+            )
+            for i in range(15)
+        ]
+        plain_tp_fillers = [
+            OwnedOperator(
+                char_id=f"plain_t_{i}",
+                name=f"Plain TP {i}",
+                rarity=4,
+                profession="GUARD",
+                nation_id="",
+                group_id="",
+                team_id="",
+                elite=1,
+                level=1,
+                max_morale=24.0,
+                active_skills=(_sk("trade_ord_spd[000]", "TRADING", 20.0, "Plain"),),
+            )
+            for i in range(15)
+        ]
+
+        tok_pi = BaseTokens(full_base_active=True, perception_info=50, dorm_operators_count=20)
+        fac = self.cfg_252["facilities"]["factories"][0]
+        picked_fac = select_candidates_for_facility_full(
+            plain_fac_fillers + [syn_pi, syn_cap],
+            fac,
+            tok_pi,
+            {},
+            max_candidates=10,
+            config=self.cfg_252,
+        )
+        picked_fac_names = {o.name for o in picked_fac}
+        self.assertIn("Synthetic PI Consumer", picked_fac_names)
+        # Note: manu_prod_limit&cost[010] is a Bubble capacity feeder (special when Bubble/Vermeil present)
+        self.assertEqual(picked_fac[0].name, "Synthetic PI Consumer")
+
+        tp = self.cfg_252["facilities"]["trading_posts"][0]
+        picked_tp = select_candidates_for_facility_full(
+            plain_tp_fillers + [syn_var_tp],
+            tp,
+            BaseTokens(full_base_active=True),
+            {},
+            max_candidates=10,
+            config=self.cfg_252,
+        )
+        picked_tp_names = {o.name for o in picked_tp}
+        self.assertIn("Synthetic Variable TP", picked_tp_names)
+
 
 if __name__ == "__main__":
     unittest.main()

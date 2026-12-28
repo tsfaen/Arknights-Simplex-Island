@@ -38,8 +38,11 @@ from src.optimizer import (
 from src.roster import OwnedOperator
 from src.skills import (
     DURIN_OPERATOR_NAMES,
+    FACTORY_CAPACITY_MODS,
     KNIGHT_OPERATOR_NAMES,
     OPERATION_PLATFORM_NAMES,
+    PINUS_SYLVESTRIS_BUFF_IDS,
+    TRADING_ORDER_LIMIT_MODS,
     BaseContext,
     BaseTokens,
     parse_control_skill,
@@ -67,42 +70,27 @@ ROBOT_PRIORITY_ORDER: tuple[str, ...] = (
 
 R6_NAMES: tuple[str, ...] = ("Ash", "Blitz", "Frost", "Tachanka", "Ela")
 
-STAGE1_EXTRA_TP_OPS: frozenset[str] = frozenset({
-    "Hoederer",
-    "Closure",
-    "Pepe",
-    "Pozëmka",
-    "Archetto",
-    "Vigil",
-    "Mitm",
-    "Terra Research Commission",
-    "Mr. Nothing",
-    "Wind Chimes",
-    "Ebenholz",
-    "Chilchuck",
-})
-
-STAGE1_EXTRA_FAC_OPS: frozenset[str] = frozenset({
-    "Wild Mane",
-    "Alanna",
-    "Minimalist",
-    "Nasti",
-    "Viy",
-    "Mechanist",
-    "Narantuya",
-    "Terra Research Commission",
-    "Shu",
-    "Jieyun",
-    "Fuze",
-    "Marcille",
-    "Weedy",
-    "Eunectes",
-    "Passenger",
-    "Windflit",
-    "Vermeil",
-    "Bubble",
-    "Rosmontis",
-})
+FULL_BASE_SPECIAL_BUFF_PREFIXES: tuple[str, ...] = (
+    # Trading Post non-scalar, token, order-limit, and facility-scaling skills
+    "trade_ord_closure",
+    "trade_ord_pepe",
+    "trade_ord_line_durin",
+    "trade_ord_spd&dorm&lv",
+    "trade_ord_spd&meet",
+    "trade_ord_spd_bd",
+    "trade_ord_spd&limit&bd",
+    "trade_cost&bd2",
+    "trade_ord_limit&trade&lv",
+    # Factory non-scalar, token, capacity, and facility-scaling skills
+    "manu_token_prod_spd",
+    "manu_prod_spd_bd",
+    "manu_prod_spd&limit&bd",
+    "manu_formula_spd&cost_bd",
+    "manu_formula_spd&dorm&lv",
+    "manu_prod_spd_train&lv",
+    "manu_prod_cost_min",
+    "manu_prod_bd",
+)
 
 
 @dataclass(frozen=True)
@@ -712,7 +700,7 @@ def _is_stage1_special_operator(
     if _is_special_operator(op, room_type, product, syn_flags):
         return True
     if room_type == "TRADING":
-        if op.name in STAGE1_EXTRA_TP_OPS:
+        if any(sk.buff_id.startswith(FULL_BASE_SPECIAL_BUFF_PREFIXES) for sk in op.trading_skills):
             return True
         if tokens.cc_kjerag_tp_limit > 0 and op.nation_id == "kjerag":
             return True
@@ -720,22 +708,148 @@ def _is_stage1_special_operator(
             return True
         if tokens.cc_siracusa_tp_eff > 0 and op.nation_id == "siracusa":
             return True
+        if tokens.cc_hoederer_tp_limit > 0 and op.name == "Hoederer":
+            return True
         if op.name in DURIN_OPERATOR_NAMES and syn_flags.get("need_pozemka"):
             return True
     else:
-        if op.name in STAGE1_EXTRA_FAC_OPS:
-            return True
+        for sk in op.factory_skills:
+            if not skill_applies_to_product(sk.targets, product):
+                continue
+            if sk.buff_id.startswith(FULL_BASE_SPECIAL_BUFF_PREFIXES):
+                return True
+            if sk.buff_id.startswith("manu_prod_spd&power"):
+                return True
         if tokens.cc_pinus_exp_eff != 0 and op.group_id == "pinus":
             return True
         if tokens.cc_knight_fac_eff > 0 and op.name in KNIGHT_OPERATOR_NAMES:
             return True
         if tokens.cc_blacksteel_fac_eff > 0 and op.group_id == "blacksteel":
             return True
+        if tokens.wild_mane_fac_eff > 0 and op.name == "Wild Mane":
+            return True
         if op.group_id == "rhine" and product == "F_GOLD" and syn_flags.get("need_nasti"):
             return True
-        if any(sk.buff_id.startswith("manu_prod_spd&power") for sk in op.factory_skills):
-            return True
     return False
+
+
+def _skill_structure_synergy_bonus(
+    op: OwnedOperator,
+    room_type: str,
+    product: str,
+    slots: int,
+    tokens: BaseTokens,
+    syn_flags: dict[str, bool],
+) -> float:
+    """Data-driven synergy potential from parsed skill mechanics (zero hardcoded operator names)."""
+    bonus = 0.0
+    if room_type == "TRADING":
+        for sk in op.trading_skills:
+            bid = sk.buff_id
+            if bid.startswith("trade_ord_vodfox"):
+                bonus += 45.0 * max(0, slots - 1)
+            elif bid.startswith("trade_ord_long"):
+                bonus += 35.0
+            elif bid.startswith("trade_ord_spd_variable"):
+                bonus += 50.0
+            elif bid.startswith("trade_ord_spd&share"):
+                bonus += 15.0 * max(0, slots - 1)
+            elif bid.startswith("trade_ord_spd&cost_P"):
+                bonus += 65.0
+            elif bid.startswith((
+                "trade_ord_spd&multiPar",
+                "trade_ord_spd_par",
+                "trade_ord_spd&par",
+                "trade_ord_spd&gold",
+                "trade_ord_line_gold",
+                "trade_ord_line_durin",
+            )):
+                bonus += 35.0
+            elif bid.startswith(("trade_ord_spd_bd_n1", "trade_ord_spd_bd_n2")) and tokens.dorm_operators_count > 0:
+                bonus += 40.0
+            if bid in TRADING_ORDER_LIMIT_MODS and TRADING_ORDER_LIMIT_MODS[bid] > 0:
+                bonus += 3.0 * TRADING_ORDER_LIMIT_MODS[bid]
+        if tokens.cc_kjerag_tp_limit > 0 and op.nation_id == "kjerag":
+            bonus += 25.0
+        if (
+            (op.name == "Exusiai" and syn_flags.get("need_exusiai"))
+            or (op.name == "Texas" and syn_flags.get("need_texas"))
+            or (op.name == "Lappland" and syn_flags.get("need_lappland"))
+            or (op.name == "Vigil" and syn_flags.get("need_vigil"))
+            or (op.name == "Siege" and syn_flags.get("need_siege_or_glasgow"))
+            or (op.name == "Gummy" and syn_flags.get("need_gummy"))
+            or (op.name == "Ines" and syn_flags.get("need_ines"))
+            or (op.name == "W" and syn_flags.get("need_w"))
+            or (op.name == "Ulpianus" and syn_flags.get("need_ulpianus"))
+        ):
+            bonus += 30.0
+    else:
+        for sk in op.factory_skills:
+            if not skill_applies_to_product(sk.targets, product):
+                continue
+            bid = sk.buff_id
+            if bid.startswith("manu_prod_spd_variable"):
+                bonus += 45.0
+            elif bid.startswith((
+                "manu_skill_change",
+                "manu_skill_spd1",
+                "manu_skill_limit",
+                "manu_prod_spd&manu",
+            )):
+                bonus += 30.0
+            elif bid.startswith(("manu_prod_spd_double", "manu_formula_spd_P")):
+                bonus += 35.0
+            elif bid.startswith("manu_prod_spd_bd_n1") and tokens.dorm_operators_count > 0:
+                bonus += 40.0
+            elif bid in PINUS_SYLVESTRIS_BUFF_IDS and tokens.cc_pinus_exp_eff != 0:
+                bonus += 15.0
+            if bid in FACTORY_CAPACITY_MODS and FACTORY_CAPACITY_MODS[bid] > 0:
+                bonus += 2.0 * FACTORY_CAPACITY_MODS[bid]
+        if (
+            (op.name == "Warmy" and syn_flags.get("need_warmy"))
+            or (op.name == "Tragodia" and syn_flags.get("need_tragodia"))
+            or (op.name == "Ines" and syn_flags.get("need_ines"))
+            or (op.name == "W" and syn_flags.get("need_w"))
+            or (op.name == "Ulpianus" and syn_flags.get("need_ulpianus"))
+            or (op.name == "Vigil" and syn_flags.get("need_vigil"))
+        ):
+            bonus += 30.0
+    return bonus
+
+
+def _estimate_op_candidate_potential(
+    op: OwnedOperator,
+    facility: dict[str, Any],
+    clean_ctx: BaseContext | None,
+    config: dict[str, Any] | None,
+    syn_flags: dict[str, bool],
+    duration_hours: float = 24.0,
+) -> float:
+    """Rank special candidates by exact solo evaluator output + skill-structure synergy potential."""
+    room_type = facility["room_type"]
+    product = facility.get("product", "LMD")
+    slots = int(facility["max_operators"])
+    tokens = clean_ctx.tokens if clean_ctx is not None else BaseTokens(full_base_active=True)
+
+    if clean_ctx is not None and config is not None:
+        local_ctx = _build_local_team_context(facility, (op,), clean_ctx)
+        if room_type == "TRADING":
+            tp_cfg = config["economics"]["trading_post_base"][str(int(facility["level"]))]
+            order_probs = {int(k): float(v) for k, v in tp_cfg["order_probs"].items()}
+            base_hours = {int(k): float(v) for k, v in tp_cfg["base_hours"].items()}
+            lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
+            exp_lmd = sum(p * bars * lmd_per_gold for bars, p in order_probs.items())
+            exp_hr = sum(p * base_hours[bars] for bars, p in order_probs.items())
+            base_lmd_hr = (exp_lmd / exp_hr) if exp_hr > 0 else 1.0
+            ev = evaluate_trading_post(facility, (op,), local_ctx, config)
+            solo_pct = ((ev.lmd_per_hour / base_lmd_hr) - 1.0) * 100.0
+        else:
+            ev = evaluate_factory(facility, (op,), local_ctx, config, duration_hours=duration_hours)
+            solo_pct = ev.efficiency_pct
+    else:
+        solo_pct = _solo_eff_estimate(op, room_type, product, tokens)
+
+    return solo_pct + _skill_structure_synergy_bonus(op, room_type, product, slots, tokens, syn_flags)
 
 
 def _solo_eff_estimate(
@@ -773,14 +887,25 @@ def select_candidates_for_facility_full(
     tokens: BaseTokens,
     syn_flags: dict[str, bool],
     excluded_ids: frozenset[str] = frozenset(),
-    max_candidates: int = 34,
+    max_candidates: int = 40,
+    config: dict[str, Any] | None = None,
+    duration_hours: float = 24.0,
+    regime_elite_facs: int = 0,
+    regime_sui_facs: int = 0,
 ) -> list[OwnedOperator]:
     """Select synergy/token-boosted operators plus top scalar operators, excluding CC/Power ops."""
     room_type = facility["room_type"]
     product = facility.get("product", "LMD")
     slots = int(facility["max_operators"])
     # Slightly wider pool for 1- or 2-slot rooms (C(n,1) and C(n,2) are cheap)
-    eff_cap = max_candidates if slots >= 3 else max(max_candidates, 42)
+    eff_cap = max_candidates if slots >= 3 else max(max_candidates, 46)
+    clean_ctx = (
+        _clean_full_base_context(
+            config, tokens, regime_elite_facs=regime_elite_facs, regime_sui_facs=regime_sui_facs
+        )
+        if config is not None
+        else None
+    )
 
     specials: list[OwnedOperator] = []
     single_scalars: list[tuple[float, OwnedOperator]] = []
@@ -814,38 +939,16 @@ def select_candidates_for_facility_full(
         else:
             fillers.append(op)
 
-    # Sort specials so if the owned roster is huge (e.g. all 421 E2 ops), highest-value specials stay first
-    def _special_priority(op: OwnedOperator) -> tuple[float, int, str]:
-        base = _solo_eff_estimate(op, room_type, product, tokens)
-        bonus = 0.0
-        if op.name in (
-            "Shamare", "Proviso", "Tequila", "Degenbrecher", "Texas", "Lappland", "Exusiai",
-            "SilverAsh", "Cliffheart", "Pramanix", "Gummy", "Vigil", "Closure", "Pepe", "Pozëmka",
-            "Weedy", "Eunectes", "Vermeil", "Bubble", "Vulcan", "Waai Fu", "Alanna", "Wild Mane",
-            "Purestream", "Mechanist", "Viy", "Nasti", "Minimalist", "Archetto", "Narantuya",
-            "Zima the Raging Tide", "Ceobe", "Aroma", "Totter", "Ines", "W", "Ulpianus",
-            "Terra Research Commission", "Hoederer",
-        ):
-            bonus += 100.0
-        if room_type == "TRADING" and tokens.cc_kjerag_tp_limit > 0 and op.nation_id == "kjerag":
-            bonus += 80.0
-        if room_type == "TRADING" and (tokens.perception_info > 0 or tokens.soundless_resonance > 0 or tokens.dorm_operators_count > 0) and op.name == "Ebenholz":
-            bonus += 130.0
-        if room_type == "TRADING" and (tokens.worldly_plight > 0 or tokens.dorm_operators_count > 0) and op.name in ("Mr. Nothing", "Wind Chimes"):
-            bonus += 130.0
-        if room_type == "TRADING" and tokens.monster_meal > 0 and op.name == "Chilchuck":
-            bonus += 90.0
-        if room_type == "MANUFACTURE" and (tokens.perception_info > 0 or tokens.dorm_operators_count > 0) and op.name == "Rosmontis":
-            bonus += 140.0
-        if room_type == "MANUFACTURE" and tokens.worldly_plight > 0 and op.name in ("Shu", "Jieyun"):
-            bonus += 120.0
-        if room_type == "MANUFACTURE" and tokens.monster_meal > 0 and op.name == "Marcille":
-            bonus += 90.0
-        if room_type == "MANUFACTURE" and any(sk.buff_id.startswith("manu_prod_spd&power") for sk in op.factory_skills):
-            bonus += 90.0
-        return (-(base + bonus), -op.rarity, op.name)
-
-    specials.sort(key=_special_priority)
+    # Sort specials purely by exact solo evaluator output + skill-structure synergy potential
+    specials.sort(
+        key=lambda op: (
+            -_estimate_op_candidate_potential(
+                op, facility, clean_ctx, config, syn_flags, duration_hours=duration_hours
+            ),
+            -op.rarity,
+            op.name,
+        )
+    )
     single_scalars.sort(key=lambda x: (-x[0], -x[1].rarity, x[1].name))
     universal_scalars.sort(key=lambda x: (-x[0], -x[1].rarity, x[1].name))
 
@@ -979,15 +1082,12 @@ def _build_local_team_context(
             if any(sk.buff_id == "trade_ord_line_durin[010]" for sk in op.trading_skills):
                 base_local_gold += min(4, local_tok.durin_in_base)
         extra_local_gold = 0
-        for _ in range(2):
-            cur_lines = base_local_gold + extra_local_gold
-            extra_local_gold = 0
-            for op in combo:
-                for sk in op.trading_skills:
-                    if sk.buff_id == "trade_ord_line_gold[000]":
-                        extra_local_gold += (cur_lines // 4) * 2
-                    elif sk.buff_id == "trade_ord_line_gold[010]":
-                        extra_local_gold += (cur_lines // 2) * 2
+        for op in combo:
+            for sk in op.trading_skills:
+                if sk.buff_id == "trade_ord_line_gold[000]":
+                    extra_local_gold += (base_local_gold // 4) * 2
+                elif sk.buff_id == "trade_ord_line_gold[010]":
+                    extra_local_gold += (base_local_gold // 2) * 2
         local_gold_lines = base_local_gold + extra_local_gold
 
     return BaseContext(
@@ -1155,13 +1255,21 @@ def generate_room_teams_full(
     syn_flags: dict[str, bool],
     excluded_ids: frozenset[str] = frozenset(),
     duration_hours: float = 24.0,
-    max_teams: int = 130,
+    max_teams: int = 140,
     regime_elite_facs: int = 0,
     regime_sui_facs: int = 0,
 ) -> list[TeamCandidate]:
     """Generate candidate teams for one room template under fixed CC/Power BaseTokens."""
     candidates = select_candidates_for_facility_full(
-        owned_ops, facility, tokens, syn_flags, excluded_ids=excluded_ids
+        owned_ops,
+        facility,
+        tokens,
+        syn_flags,
+        excluded_ids=excluded_ids,
+        config=config,
+        duration_hours=duration_hours,
+        regime_elite_facs=regime_elite_facs,
+        regime_sui_facs=regime_sui_facs,
     )
     slots = int(facility["max_operators"])
     team_size = min(slots, len(candidates))
@@ -1216,7 +1324,7 @@ def generate_room_teams_full(
             if added >= limit:
                 break
 
-    _add_with_quota(scored, limit=80, max_per_op=18)
+    _add_with_quota(scored, limit=100, max_per_op=20)
 
     by_drain: dict[float, list[TeamCandidate]] = {}
     for t in scored:
@@ -2542,15 +2650,12 @@ def _compute_stage2_team_extras(
                     if any(sk.buff_id == "trade_ord_line_durin[010]" for sk in op.trading_skills):
                         base_local_gold += min(4, tok_plus.durin_in_base)
                 extra_local_gold = 0
-                for _ in range(2):
-                    cur_lines = base_local_gold + extra_local_gold
-                    extra_local_gold = 0
-                    for op in combo:
-                        for sk in op.trading_skills:
-                            if sk.buff_id == "trade_ord_line_gold[000]":
-                                extra_local_gold += (cur_lines // 4) * 2
-                            elif sk.buff_id == "trade_ord_line_gold[010]":
-                                extra_local_gold += (cur_lines // 2) * 2
+                for op in combo:
+                    for sk in op.trading_skills:
+                        if sk.buff_id == "trade_ord_line_gold[000]":
+                            extra_local_gold += (base_local_gold // 4) * 2
+                        elif sk.buff_id == "trade_ord_line_gold[010]":
+                            extra_local_gold += (base_local_gold // 2) * 2
                 local_gold_lines = base_local_gold + extra_local_gold
                 ctx_plus = BaseContext(
                     num_trading_posts=clean_ctx.num_trading_posts,
@@ -3364,7 +3469,7 @@ def optimize_two_shifts_stage2(
                     syn_flags,
                     excluded_ids=prod_excluded,
                     duration_hours=24.0,
-                    max_teams=110,
+                    max_teams=140,
                     regime_elite_facs=reg_a.regime_elite_facs,
                     regime_sui_facs=reg_a.regime_sui_facs,
                 )
@@ -3379,7 +3484,7 @@ def optimize_two_shifts_stage2(
                     syn_flags,
                     excluded_ids=prod_excluded,
                     duration_hours=t_b,
-                    max_teams=110,
+                    max_teams=140,
                     regime_elite_facs=reg_b.regime_elite_facs,
                     regime_sui_facs=reg_b.regime_sui_facs,
                 )

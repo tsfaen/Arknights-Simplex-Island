@@ -2056,7 +2056,7 @@ def optimize_cyclic_three_shifts(
                 syn_flags,
                 excluded_ids=reg.reserved_ids,
                 duration_hours=shift_hours,
-                max_teams=80,
+                max_teams=100,
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
             )
@@ -2139,7 +2139,7 @@ def optimize_cyclic_three_shifts(
                 syn_flags,
                 excluded_ids=reg.reserved_ids,
                 duration_hours=shift_hours,
-                max_teams=90,
+                max_teams=130,
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
             )
