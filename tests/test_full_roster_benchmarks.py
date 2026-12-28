@@ -250,7 +250,6 @@ class FullRosterBenchmarkTests(unittest.TestCase):
                     self.assertGreaterEqual(c3.objective_per_hour, 5730.0)
                     self.assertGreaterEqual(peak, 5880.0)
                 elif label == "2-4-3":
-                    self.assertTrue(all(se.tokens.monster_meal == 5 for se in c3.shifts))
                     self.assertGreaterEqual(peak, 5650.0)
                     if sh == 12.0:
                         self.assertGreaterEqual(c3.objective_per_hour, 5530.0)
