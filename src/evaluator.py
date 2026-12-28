@@ -2495,3 +2495,40 @@ def evaluate_two_shift_schedule(
         avg_exp_per_hour=avg_exp,
         objective_per_hour=objective,
     )
+
+
+def compute_drone_value(
+    config: dict[str, Any],
+    focus: str = "parity",
+    gold_mode: str = "uncapped",
+) -> float:
+    """Compute first-principles value per Power Plant drone (1 drone = 3 min = 0.05 hr of base production)."""
+    econ = config["economics"]
+    facs = config["facilities"]
+    presets = econ.get("focus_presets", {})
+    weights = presets.get(focus, econ["weights"])
+    w_tr = float(weights["trading_lmd"])
+    w_gold = float(weights["factory_gold_lmd_equiv"])
+    w_exp = float(weights["factory_exp"])
+    lmd_per_gold = float(econ["lmd_per_gold_bar"])
+    drone_hours = 0.05  # 3 minutes per drone
+
+    candidates: list[float] = []
+    if any(f.get("product") == "F_GOLD" for f in facs.get("factories", [])):
+        gold_base_hr = float(econ["gold_factory_base_bars_per_hour"])
+        candidates.append(drone_hours * gold_base_hr * lmd_per_gold * w_gold)
+    for f in facs.get("factories", []):
+        if f.get("product") != "F_GOLD":
+            exp_base_hr = float(econ["exp_factory_base_exp_per_hour"][str(int(f["level"]))])
+            candidates.append(drone_hours * exp_base_hr * w_exp)
+    if gold_mode == "uncapped":
+        for tp in facs.get("trading_posts", []):
+            tp_cfg = econ["trading_post_base"][str(int(tp["level"]))]
+            order_probs = tp_cfg["order_probs"]
+            base_hours = tp_cfg["base_hours"]
+            exp_lmd = sum(float(p) * int(b) * lmd_per_gold for b, p in order_probs.items())
+            exp_hr = sum(float(p) * float(base_hours[b]) for b, p in order_probs.items())
+            if exp_hr > 0:
+                candidates.append(drone_hours * (exp_lmd / exp_hr) * w_tr)
+
+    return max(candidates, default=0.0)

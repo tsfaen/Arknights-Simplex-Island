@@ -34,6 +34,7 @@ from src.evaluator import (
     FullTwoShiftEvaluation,
     ShiftEvaluation,
     TwoShiftEvaluation,
+    compute_drone_value,
 )
 from src.full_base_optimizer import optimize_two_shifts_stage2
 from src.layout import (
@@ -267,16 +268,18 @@ def build_full_text_report(
     mode: str,
     gold_mode: str,
     focus: str = "parity",
+    drone_lmd_value: float = 0.0,
 ) -> str:
     pwr = config.get("power") or validate_base_power(config)
     pwr_status = "OK" if pwr["is_valid"] else f"OVER by {-pwr['power_surplus']}"
+    drone_tag = f", value_drones=on ({drone_lmd_value:.2f}/drone)" if drone_lmd_value > 0.0 else ""
     lines: list[str] = []
     lines.append(f"Source           : {source_desc} ({owned_count} owned operators)")
     lines.append(f"Base Layout      : {format_layout_summary(config)}")
     lines.append(f"Power Budget     : {pwr['power_used']}/{pwr['power_supply']} ({pwr_status})")
     lines.append(
         f"Settings         : scope=full_base, schedule=2shift, mode={mode}, gold_mode={gold_mode}, "
-        f"focus={focus}, dorm_recovery={config['morale']['dorm_recovery_per_hour']}/hr"
+        f"focus={focus}{drone_tag}, dorm_recovery={config['morale']['dorm_recovery_per_hour']}/hr"
     )
     lines.append("")
     lines.append("=== Rotation Timing ===")
@@ -339,17 +342,19 @@ def build_cyclic_text_report(
     config: dict[str, Any],
     gold_mode: str,
     focus: str = "parity",
+    drone_lmd_value: float = 0.0,
 ) -> str:
     pwr = config.get("power") or validate_base_power(config)
     pwr_status = "OK" if pwr["is_valid"] else f"OVER by {-pwr['power_surplus']}"
     reused_count = _count_reused_prod_ops(ev, config)
+    drone_tag = f", value_drones=on ({drone_lmd_value:.2f}/drone)" if drone_lmd_value > 0.0 else ""
     lines: list[str] = []
     lines.append(f"Source           : {source_desc} ({owned_count} owned operators)")
     lines.append(f"Base Layout      : {format_layout_summary(config)}")
     lines.append(f"Power Budget     : {pwr['power_used']}/{pwr['power_supply']} ({pwr_status})")
     lines.append(
         f"Settings         : scope=full_base, schedule={ev.num_shifts}x{int(ev.shift_hours)}h, "
-        f"gold_mode={gold_mode}, focus={focus}, dorm_recovery={config['morale']['dorm_recovery_per_hour']}/hr"
+        f"gold_mode={gold_mode}, focus={focus}{drone_tag}, dorm_recovery={config['morale']['dorm_recovery_per_hour']}/hr"
     )
     lines.append("")
     lines.append("=== Cyclic Rotation Summary ===")
@@ -701,6 +706,7 @@ class OptimizerApp(tk.Tk):
         self._last_eval: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation | None = None
         self._last_config: dict[str, Any] | None = None
         self._last_focus: str = "parity"
+        self._last_drone_lmd_value: float = 0.0
         self._running = False
         self._profile_store = ProfileStore(get_app_paths()[1] / "profiles")
         self._profile_label_to_name: dict[str, str] = {}
@@ -760,6 +766,17 @@ class OptimizerApp(tk.Tk):
         style.configure("Title.TLabel", background=self.BG_PANEL, foreground=self.FG_PRIMARY, font=("Segoe UI Semibold", 15))
         style.configure("Subtitle.TLabel", background=self.BG_PANEL, foreground=self.FG_MUTED, font=("Segoe UI", 9))
         style.configure("Panel.TLabel", background=self.BG_PANEL, foreground=self.FG_PRIMARY, font=("Segoe UI", 10))
+        style.configure(
+            "Panel.TCheckbutton",
+            background=self.BG_PANEL,
+            foreground=self.FG_PRIMARY,
+            font=("Segoe UI", 10),
+        )
+        style.map(
+            "Panel.TCheckbutton",
+            background=[("active", self.BG_PANEL), ("disabled", self.BG_PANEL)],
+            foreground=[("disabled", "#64748b")],
+        )
         style.configure("Section.TLabel", background=self.BG_DARK, foreground=self.FG_PRIMARY, font=("Segoe UI Semibold", 10))
         style.configure("Banner.TLabel", background=self.BG_PANEL, foreground=self.GOLD, font=("Segoe UI", 9))
 
@@ -996,7 +1013,16 @@ class OptimizerApp(tk.Tk):
             values=tuple(label for label, _ in FOCUS_OPTIONS),
             state="readonly",
             width=15,
-        ).pack(side="left")
+        ).pack(side="left", padx=(0, 14))
+
+        self.value_drones_var = tk.BooleanVar(value=False)
+        self.value_drones_cb = ttk.Checkbutton(
+            opt_row,
+            text="Value Drones",
+            variable=self.value_drones_var,
+            style="Panel.TCheckbutton",
+        )
+        self.value_drones_cb.pack(side="left")
 
         self.progress = ttk.Progressbar(opt_row, mode="indeterminate", length=140)
         self.progress.pack(side="right")
@@ -1145,9 +1171,12 @@ class OptimizerApp(tk.Tk):
         if scope == "tp_factory":
             self.schedule_var.set(SCHEDULE_LABEL_BY_KEY["2shift"])
             self.mode_cb.configure(state="readonly")
-        elif LABEL_TO_SCHEDULE.get(self.schedule_var.get(), "3x12h") == "2shift":
-            self.schedule_var.set(SCHEDULE_LABEL_BY_KEY["3x12h"])
-            self.mode_cb.configure(state="disabled")
+            self.value_drones_cb.configure(state="disabled")
+        else:
+            self.value_drones_cb.configure(state="normal")
+            if LABEL_TO_SCHEDULE.get(self.schedule_var.get(), "3x12h") == "2shift":
+                self.schedule_var.set(SCHEDULE_LABEL_BY_KEY["3x12h"])
+                self.mode_cb.configure(state="disabled")
         self._refresh_layout_subtitle()
 
     def _on_schedule_selected(self, _event: Any = None) -> None:
@@ -1413,6 +1442,7 @@ class OptimizerApp(tk.Tk):
         mode = self.mode_var.get()
         gold_mode = self.gold_mode_var.get()
         focus = LABEL_TO_FOCUS.get(self.focus_var.get(), "parity")
+        value_drones = bool(self.value_drones_var.get()) and scope == "full_base"
         selected_profile = self._selected_profile_name()
         layout_params = (
             list(self._tp_levels),
@@ -1435,7 +1465,7 @@ class OptimizerApp(tk.Tk):
 
         worker = threading.Thread(
             target=self._worker_run,
-            args=(raw_source, selected_profile, scope, schedule, mode, gold_mode, dorm_rate, focus, layout_params),
+            args=(raw_source, selected_profile, scope, schedule, mode, gold_mode, dorm_rate, focus, value_drones, layout_params),
             daemon=True,
         )
         worker.start()
@@ -1451,6 +1481,7 @@ class OptimizerApp(tk.Tk):
         gold_mode: str,
         dorm_rate: float,
         focus: str,
+        value_drones: bool,
         layout_params: tuple[list[int], list[int], list[int], list[int], list[int], int, int, int, int],
     ) -> None:
         try:
@@ -1514,6 +1545,11 @@ class OptimizerApp(tk.Tk):
                 saved = self._profile_store.save_profile(profile_name, source, roster_path, len(owned_ops))
                 active_profile_name = str(saved["name"])
 
+            drone_val = (
+                compute_drone_value(config, focus=focus, gold_mode=gold_mode)
+                if (scope == "full_base" and value_drones)
+                else 0.0
+            )
             if scope == "tp_factory":
                 self._result_queue.put(("status", "Solving TP + Factory Only (2-shift)..."))
                 ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation = optimize_two_shifts(
@@ -1523,18 +1559,22 @@ class OptimizerApp(tk.Tk):
             elif schedule == "2shift":
                 self._result_queue.put(("status", "Solving Full Base (2-shift)..."))
                 ev = optimize_two_shifts_stage2(
-                    owned_ops, config, mode=mode, gold_mode=gold_mode, focus=focus
+                    owned_ops, config, mode=mode, gold_mode=gold_mode, focus=focus, drone_lmd_value=drone_val
                 )
-                report = build_full_text_report(source, len(owned_ops), ev, config, mode, gold_mode, focus=focus)
+                report = build_full_text_report(
+                    source, len(owned_ops), ev, config, mode, gold_mode, focus=focus, drone_lmd_value=drone_val
+                )
             else:
                 shift_hours = 12.0 if schedule == "3x12h" else 8.0
                 self._result_queue.put(("status", f"Solving Full Base (3×{int(shift_hours)}h cyclic)..."))
                 ev = optimize_cyclic_three_shifts(
-                    owned_ops, config, shift_hours=shift_hours, gold_mode=gold_mode, focus=focus
+                    owned_ops, config, shift_hours=shift_hours, gold_mode=gold_mode, focus=focus, drone_lmd_value=drone_val
                 )
-                report = build_cyclic_text_report(source, len(owned_ops), ev, config, gold_mode, focus=focus)
+                report = build_cyclic_text_report(
+                    source, len(owned_ops), ev, config, gold_mode, focus=focus, drone_lmd_value=drone_val
+                )
 
-            self._result_queue.put(("ok", (source, len(owned_ops), ev, config, report, focus, active_profile_name)))
+            self._result_queue.put(("ok", (source, len(owned_ops), ev, config, report, focus, drone_val, active_profile_name)))
         except Exception as exc:  # noqa: BLE001
             self._result_queue.put(("err", str(exc)))
 
@@ -1575,10 +1615,11 @@ class OptimizerApp(tk.Tk):
                 messagebox.showerror("Optimization Failed", payload)
                 return
 
-            source, owned_count, ev, config, report, focus, active_profile_name = payload
+            source, owned_count, ev, config, report, focus, drone_val, active_profile_name = payload
             self._last_eval = ev
             self._last_config = config
             self._last_focus = focus
+            self._last_drone_lmd_value = drone_val
             self.export_btn.configure(state="normal")
             self._refresh_profile_dropdown(select_name=active_profile_name)
             self._populate_results(source, owned_count, ev, config, report)
@@ -1830,7 +1871,16 @@ class OptimizerApp(tk.Tk):
         )
         if path:
             with Path(path).open("w", encoding="utf-8") as f:
-                json.dump(_serialize_any_eval(self._last_eval, self._last_config, focus=self._last_focus), f, indent=2)
+                json.dump(
+                    _serialize_any_eval(
+                        self._last_eval,
+                        self._last_config,
+                        focus=self._last_focus,
+                        drone_lmd_value=self._last_drone_lmd_value,
+                    ),
+                    f,
+                    indent=2,
+                )
             self.status_var.set(f"Saved JSON schedule to {path}")
 
 

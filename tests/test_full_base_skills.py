@@ -1079,6 +1079,44 @@ class FullBaseSkillsTests(unittest.TestCase):
         # Weedy in 2-4-3 (3 PP * 15% = 45%) + 3% innate = 48% (AH zeroed!)
         self.assertAlmostEqual(ev_wy.rooms["fac_1"].efficiency_pct, 48.0)
 
+    def test_compute_drone_value_first_principles(self) -> None:
+        from src.evaluator import compute_drone_value
+
+        # 2-5-2 (TP Lv3, Gold Lv2/2/1, EXP Lv3/3):
+        #   Gold = 0.05 * (5/6) * 500 = 20.8333...
+        #   EXP Lv3 = 0.05 * (1000/3) = 16.6667...
+        #   TP Lv3 = 0.05 * (1450 / 3.39) = 21.3864...
+        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="parity", gold_mode="uncapped"), 0.05 * 1450.0 / 3.39, places=4)
+        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="parity", gold_mode="balanced"), 0.05 * (5.0 / 6.0) * 500.0, places=4)
+        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="gold", gold_mode="uncapped"), 4.0 * 0.05 * (5.0 / 6.0) * 500.0, places=4)
+        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="exp", gold_mode="uncapped"), 4.0 * 0.05 * (1000.0 / 3.0), places=4)
+
+        # Gold-only layout (no EXP, balanced skips TP)
+        cfg_gold_only = build_full_base_config(
+            self.base_config,
+            tp_levels=[3],
+            gold_levels=[3],
+            exp_levels=[],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        self.assertAlmostEqual(compute_drone_value(cfg_gold_only, focus="parity", gold_mode="balanced"), 0.05 * (5.0 / 6.0) * 500.0, places=4)
+
+    def test_drone_valuation_toggle_updates_objective(self) -> None:
+        from src.evaluator import compute_drone_value, evaluate_full_cyclic_schedule
+
+        greyy = _make_op(self.db, "Greyy", elite=0)
+        filler = _make_op(self.db, "12F", elite=0)
+        s = {"power_1": (greyy,), "fac_1": (filler,)}
+        dval = compute_drone_value(self.cfg_243, focus="parity", gold_mode="uncapped")
+        ev0 = evaluate_full_cyclic_schedule([s], 12.0, self.cfg_243, drone_lmd_value=0.0)
+        ev1 = evaluate_full_cyclic_schedule([s], 12.0, self.cfg_243, drone_lmd_value=dval)
+        self.assertAlmostEqual(
+            ev1.objective_per_hour - ev0.objective_per_hour,
+            dval * ev1.avg_drone_rate_per_hour,
+            places=4,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
