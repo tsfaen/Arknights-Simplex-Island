@@ -80,18 +80,18 @@ class BaseOptimizerTests(unittest.TestCase):
 
         ctx = build_base_context({}, self.config)
 
-        # Vermeil (+8 cap) + Cuora (+10% +10 cap) + Noir Corne (+10% +10 cap) => 28*2% + 20% = 76%
+        # Vermeil (+8 cap) + Cuora (+10% +10 cap) + Noir Corne (+10% +10 cap) => 28*2% + 20% + 3% innate = 79%
         ev_v = evaluate_factory(self.fac_exp, (vermeil, cuora, noir), ctx, self.config)
-        self.assertAlmostEqual(ev_v.efficiency_pct, 76.0)
+        self.assertAlmostEqual(ev_v.efficiency_pct, 79.0)
 
-        # Bubble (+10 cap -> 10%) + Vulcan (-5% + 19*3%=57%) + Cuora (+10% prod + 10 cap -> 20%) => 82%
+        # Bubble (+10 cap -> 10%) + Vulcan (-5% + 19*3%=57%) + Cuora (+10% prod + 10 cap -> 20%) + 3% innate => 85%
         ev_b = evaluate_factory(self.fac_exp, (bubble, vulcan, cuora), ctx, self.config)
-        self.assertAlmostEqual(ev_b.efficiency_pct, 82.0)
+        self.assertAlmostEqual(ev_b.efficiency_pct, 85.0)
 
         # Bubble + Vermeil + Vulcan: Bubble overrides Vermeil!
         ev_bv = evaluate_factory(self.fac_exp, (bubble, vermeil, vulcan), ctx, self.config)
-        # Bubble (+10->10), Vermeil (+8->8), Vulcan (-5 + 19*3=57) => 70%
-        self.assertAlmostEqual(ev_bv.efficiency_pct, 70.0)
+        # Bubble (+10->10), Vermeil (+8->8), Vulcan (-5 + 19*3=57) + 3% innate => 73%
+        self.assertAlmostEqual(ev_bv.efficiency_pct, 73.0)
 
     def test_waai_fu_cap(self) -> None:
         waai_fu = _make_op(self.db, "Waai Fu", elite=2)
@@ -99,14 +99,14 @@ class BaseOptimizerTests(unittest.TestCase):
         spot = _make_op(self.db, "Spot", elite=1)  # +30% Gold
         ctx = build_base_context({}, self.config)
 
-        # In EXP factory, only Castle-3 (+30%) gives productivity -> Waai Fu adds +30% -> 60%
+        # In EXP factory, only Castle-3 (+30%) gives productivity -> Waai Fu adds +30% + 3% innate -> 63%
         ev_one = evaluate_factory(self.fac_exp, (waai_fu, castle, spot), ctx, self.config)
-        self.assertAlmostEqual(ev_one.efficiency_pct, 60.0)
+        self.assertAlmostEqual(ev_one.efficiency_pct, 63.0)
 
-        # Two +30% EXP operators -> other_prod=60% -> Waai Fu capped at +40% -> 100%
+        # Two +30% EXP operators -> other_prod=60% -> Waai Fu capped at +40% + 3% innate -> 103%
         frostleaf = _make_op(self.db, "Frostleaf", elite=1)  # +30% EXP
         ev_cap = evaluate_factory(self.fac_exp, (waai_fu, castle, frostleaf), ctx, self.config)
-        self.assertAlmostEqual(ev_cap.efficiency_pct, 100.0)
+        self.assertAlmostEqual(ev_cap.efficiency_pct, 103.0)
 
     def test_purestream_and_weedy_ignore_power(self) -> None:
         purestream = _make_op(self.db, "Purestream", elite=2)
@@ -114,13 +114,13 @@ class BaseOptimizerTests(unittest.TestCase):
         gravel = _make_op(self.db, "Gravel", elite=1)  # +35% Gold
         ctx = build_base_context({}, self.config)
 
-        # Purestream (+40% from 2 TPs) + Gravel (+35%) = +75% Gold
+        # Purestream (+40% from 2 TPs) + Gravel (+35%) + 2% innate = +77% Gold
         ev_pg = evaluate_factory(self.fac_gold, (purestream, gravel), ctx, self.config)
-        self.assertAlmostEqual(ev_pg.efficiency_pct, 75.0)
+        self.assertAlmostEqual(ev_pg.efficiency_pct, 77.0)
 
-        # Weedy zeroes Gravel (+35%->0%), ignores Power Plants (0%), keeps Purestream's facility bonus (+40%)
+        # Weedy zeroes Gravel (+35%->0%), ignores Power Plants (0%), keeps Purestream (+40%) + 3% innate = 43%
         ev_wp = evaluate_factory(self.fac_gold, (weedy, purestream, gravel), ctx, self.config)
-        self.assertAlmostEqual(ev_wp.efficiency_pct, 40.0)
+        self.assertAlmostEqual(ev_wp.efficiency_pct, 43.0)
 
     def test_shamare_proviso_tequila_and_degenbrecher(self) -> None:
         shamare = _make_op(self.db, "Shamare", elite=2)
@@ -130,12 +130,19 @@ class BaseOptimizerTests(unittest.TestCase):
         silverash = _make_op(self.db, "SilverAsh", elite=2)
 
         ctx = build_base_context({}, self.config)
-        ev_spt = evaluate_trading_post(self.tp3, (shamare, proviso, tequila), ctx, self.config)
-        self.assertAlmostEqual(ev_spt.efficiency_pct, 90.0)
+        ev_spt = evaluate_trading_post(self.tp3, (shamare, proviso, tequila), ctx, self.config, duration_hours=24.0)
+        # Whispers (+90%) + 3% innate = 93%
+        self.assertAlmostEqual(ev_spt.efficiency_pct, 93.0)
         # Shamare (+0.25) - Shamare (-0.25) - Tequila (-0.25) -> Shamare=0.90, Tequila=0.90, Proviso=1.15
         self.assertAlmostEqual(ev_spt.max_drain_per_hour, 1.15)
-        # Proviso + Tequila at Lv3 TP: Tequila's +500 only applies to natural 4-bar orders (20%), not Proviso's defaulted orders
-        expected_lmd_hr = (1.90 / 3.39) * 2350.0
+        # Shamare slight tailoring (3h ramp -> 15/30/55 over 24h: alpha = 1 - 1.5/24 = 0.9375)
+        alpha = 1.0 - 0.5 * (3.0 / 24.0)
+        p2 = (1.0 - alpha) * 0.30 + alpha * 0.15
+        p3 = (1.0 - alpha) * 0.50 + alpha * 0.30
+        p4 = (1.0 - alpha) * 0.20 + alpha * 0.55
+        exp_lmd = p2 * 2000.0 + p3 * 2500.0 + p4 * 2500.0
+        exp_hr = p2 * 2.4 + p3 * 3.5 + p4 * 4.6
+        expected_lmd_hr = (1.93 / exp_hr) * exp_lmd
         self.assertAlmostEqual(ev_spt.lmd_per_hour, expected_lmd_hr, places=4)
 
         # At Lv2 TP (0% natural 4-bar orders), Tequila adds 0 bonus on top of Proviso
@@ -145,10 +152,10 @@ class BaseOptimizerTests(unittest.TestCase):
         ev_pf_lv2 = evaluate_trading_post(tp2, (proviso, filler), ctx, self.config)
         self.assertAlmostEqual(ev_pt_lv2.lmd_per_hour, ev_pf_lv2.lmd_per_hour, places=4)
 
-        # SilverAsh (+20%, +4 limit) + Noir Corne (+10%, +2 limit) + Degenbrecher (+25%, +25% for >=5 limit) => 80%
+        # SilverAsh (+20%, +4 limit) + Noir Corne (+10%, +2 limit) + Degenbrecher (+25%, +25% for >=5 limit) + 3% innate => 83%
         noir = _make_op(self.db, "Noir Corne", elite=0, level=30)
         ev_deg2 = evaluate_trading_post(self.tp3, (degen, silverash, noir), ctx, self.config)
-        self.assertAlmostEqual(ev_deg2.efficiency_pct, 80.0)
+        self.assertAlmostEqual(ev_deg2.efficiency_pct, 83.0)
 
     def test_two_shift_cycle_and_optimizer_end_to_end(self) -> None:
         # Build full max-elite roster of all operators with Trading/Factory skills
@@ -228,9 +235,9 @@ class BaseOptimizerTests(unittest.TestCase):
         aroma = _make_op(self.db, "Aroma", elite=2)  # Routine Cleaning: +2%/hr up to +20%
         ctx = build_base_context({}, self.config)
 
-        # Over 5.0 hr: Aroma gives 2,4,6,8,10% (avg 6%); Waai Fu gives 0,0,5,5,10% (avg 4%) => total 10%
+        # Over 5.0 hr: Aroma gives 2,4,6,8,10% (avg 6%); Waai Fu gives 0,0,5,5,10% (avg 4%) + 2% innate => total 12%
         ev = evaluate_factory(self.fac_exp, (waai_fu, aroma), ctx, self.config, duration_hours=5.0)
-        self.assertAlmostEqual(ev.efficiency_pct, 10.0, places=4)
+        self.assertAlmostEqual(ev.efficiency_pct, 12.0, places=4)
 
     def test_balanced_gold_mode_no_double_counting(self) -> None:
         roster_names = [

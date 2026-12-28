@@ -198,18 +198,18 @@ class FullBaseInvariantTests(unittest.TestCase):
                 self.assertAlmostEqual(room_sum, ev.tokens.drone_speed_bonus_pct, places=2, msg=f"Triggered mismatch: {assign}")
 
     def test_conditional_skills_do_not_leak_when_untriggered(self) -> None:
-        # Power conditional robots alone -> 10.0% only
+        # Power conditional robots alone -> 10.0% + 5.0% innate = 15.0%
         for name in ("Friston-3", "PhonoR-0", "GALLUS²", "CONFESS-47"):
             ev = evaluate_full_shift({"power_1": (self.by_name[name],)}, self.cfg_243)
-            self.assertAlmostEqual(ev.rooms["power_1"].efficiency_pct, 10.0, msg=name)
+            self.assertAlmostEqual(ev.rooms["power_1"].efficiency_pct, 15.0, msg=name)
 
-        # Office extra-slot scalers in Lv.1 Office (0 extra slots) -> exact base efficiency & base drain
+        # Office extra-slot scalers in Lv.1 Office (0 extra slots) -> exact base efficiency + 5% innate & base drain
         # Lin E0 (hire_spd_cost[111]) has +20% and -0.25 morale/hr -> 0.75/hr
         ev_lin = evaluate_full_shift({"office": (self.by_name["Lin"],)}, self.cfg_lv1_office)
-        self.assertAlmostEqual(ev_lin.rooms["office"].efficiency_pct, 20.0)
+        self.assertAlmostEqual(ev_lin.rooms["office"].efficiency_pct, 25.0)
         self.assertAlmostEqual(ev_lin.rooms["office"].drains_per_hour[0], 0.75)
         ev_qan = evaluate_full_shift({"office": (self.by_name["Qanipalaat"],)}, self.cfg_lv1_office)
-        self.assertAlmostEqual(ev_qan.rooms["office"].efficiency_pct, 35.0)
+        self.assertAlmostEqual(ev_qan.rooms["office"].efficiency_pct, 40.0)
         self.assertAlmostEqual(ev_qan.rooms["office"].drains_per_hour[0], 1.0)
 
         # Solo Reception ops paired with a neutral op (0 clue speed, no solo skill) -> 0% bonus, 0.95 drain

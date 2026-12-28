@@ -140,9 +140,9 @@ class FullBaseSkillsTests(unittest.TestCase):
         tp1 = ev.rooms["tp_1"]
         # Base limits: SA(+4), CH(+4), Degen(-6); Gnosis gives each Kjerag +6 limit & -15% eff:
         # SA limit = +10, CH limit = +10, Degen limit = 0 -> total pos = 20 -> Degen variable3 = +100%
-        # Eff: (20-15) + (15-15) + (25-15) + 100 (Champion's Bearing) + 10 (Reignfrost 3-Kjerag) = 125%
+        # Eff: (20-15) + (15-15) + (25-15) + 100 (Champion's Bearing) + 10 (Reignfrost 3-Kjerag) + 3 innate = 128%
         self.assertEqual(tp1.effective_order_limit, 10 + 20)
-        self.assertAlmostEqual(tp1.efficiency_pct, 125.0)
+        self.assertAlmostEqual(tp1.efficiency_pct, 128.0)
         # Gnosis CC recovery: base(2 ops) = 0.90 - 0.05*2 Kjerag = 0.80/hr
         self.assertAlmostEqual(ev.rooms["control"].drains_per_hour[0], 0.80)
 
@@ -169,12 +169,12 @@ class FullBaseSkillsTests(unittest.TestCase):
         self.assertEqual(ev.tokens.effective_power_plants, 5)
         self.assertEqual(ev.tokens.power_operation_platforms, 3)
         self.assertEqual(ev.tokens.cc_global_fac_eff, 2.0)  # Pudding Overclock (>=2 robots)
-        # Weedy: 15% * 5 = 75% + 2% (Pudding) = 77%
-        self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 77.0)
-        # Alanna (3*10%=30%) + Wild Mane (25% Pinus) + Justice Knight (+5%) + Pudding (+2%) = 62%
-        self.assertAlmostEqual(ev.rooms["fac_2"].efficiency_pct, 62.0)
-        # 3 power plants -> base 30/hr * (1 + 30%/100) = 39/hr
-        self.assertAlmostEqual(ev.drone_rate_per_hour, 39.0)
+        # Weedy: 15% * 5 = 75% + 2% (Pudding) + 2% innate = 79%
+        self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 79.0)
+        # Alanna (3*10%=30%) + Wild Mane (25% Pinus) + Justice Knight (+5%) + Pudding (+2%) + 2% innate = 64%
+        self.assertAlmostEqual(ev.rooms["fac_2"].efficiency_pct, 64.0)
+        # 3 power plants (each +5% innate) -> base 30/hr * (1 + 45%/100) = 43.5/hr
+        self.assertAlmostEqual(ev.drone_rate_per_hour, 43.5)
 
     def test_greyy_alt_power_count(self) -> None:
         greyy_alt = _make_op(self.db, "Greyy the Lightningbearer")
@@ -182,7 +182,7 @@ class FullBaseSkillsTests(unittest.TestCase):
         # 2 Power Plants in 2-5-2, no bots in other power plant -> Greyy Alter gives +1 => 3 effective PP
         ev = evaluate_full_shift({"power_1": (greyy_alt,), "fac_1": (weedy,)}, self.cfg_252)
         self.assertEqual(ev.tokens.effective_power_plants, 3)
-        self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 45.0)
+        self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 46.0)  # 45% + 1% innate
 
     def test_perception_information_chain(self) -> None:
         whisperain = _make_op(self.db, "Whisperain")
@@ -202,8 +202,8 @@ class FullBaseSkillsTests(unittest.TestCase):
         }
         ev = evaluate_full_shift(assignments, self.cfg_243)
         self.assertEqual(ev.tokens.perception_info, 34)
-        self.assertAlmostEqual(ev.rooms["fac_3"].efficiency_pct, 34.0)
-        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 17.0)  # 34 // 2
+        self.assertAlmostEqual(ev.rooms["fac_3"].efficiency_pct, 35.0)  # 34% + 1% innate
+        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 18.0)  # 34 // 2 + 1% innate
 
     def test_worldly_plight_chain(self) -> None:
         chongyue = _make_op(self.db, "Chongyue")
@@ -229,9 +229,9 @@ class FullBaseSkillsTests(unittest.TestCase):
         }
         ev = evaluate_full_shift(assignments, self.cfg_243, duration_hours=12.0)
         self.assertEqual(ev.tokens.worldly_plight, 31)
-        self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 10.0)  # 31 // 3
-        self.assertAlmostEqual(ev.rooms["fac_2"].efficiency_pct, 12.0)  # (31 // 5) * 2
-        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 31.0)
+        self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 11.0)  # 31 // 3 + 1% innate
+        self.assertAlmostEqual(ev.rooms["fac_2"].efficiency_pct, 13.0)  # (31 // 5) * 2 + 1% innate
+        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 33.0)   # 31% + 2% innate
         # Chongyue Solitary Light: -(0.05 + 0.05*(31//20)) = -0.10 to other rooms
         # Wind Chimes E2: -0.10 - 0.02*(31//10) = -0.16 room drain
         # TP 2-op base drain 0.95 - 0.10 (Chongyue) - 0.16 (Wind Chimes) = 0.69
@@ -259,10 +259,10 @@ class FullBaseSkillsTests(unittest.TestCase):
         ev = evaluate_full_shift(assignments, self.cfg_252)
         self.assertAlmostEqual(ev.tokens.cc_global_tp_eff, 7.0)
         self.assertAlmostEqual(ev.tokens.cc_global_fac_eff, 3.0)
-        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 52.0)  # 45% (Whispers) + 7% (CC)
-        # Wild Mane Gold: 25% - 10% (Flametail) + 3% (LGD CC) = 18%
-        self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 18.0)
-        self.assertAlmostEqual(ev.rooms["fac_4"].efficiency_pct, 3.0)
+        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 54.0)  # 45% (Whispers) + 7% (CC) + 2% innate
+        # Wild Mane Gold: 25% - 10% (Flametail) + 3% (LGD CC) + 1% innate = 19%
+        self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 19.0)
+        self.assertAlmostEqual(ev.rooms["fac_4"].efficiency_pct, 4.0)   # 3% + 1% innate
 
     def test_rainbow_six_cc_immortality_and_dorm_recovery(self) -> None:
         ash = _make_op(self.db, "Ash")
@@ -301,10 +301,10 @@ class FullBaseSkillsTests(unittest.TestCase):
             "fac_1": (narantuya,),
         }
         ev = evaluate_full_shift(assignments, self.cfg_243)
-        # Archetto (2*20=40%) + Vigil (25+15=40%) + Mitm (15+15=30%) = 110%
-        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 110.0)
-        # Narantuya (1*20=20%)
-        self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 20.0)
+        # Archetto (2*20=40%) + Vigil (25+15=40%) + Mitm (15+15=30%) + 3% innate = 113%
+        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 113.0)
+        # Narantuya (1*20=20%) + 1% innate = 21%
+        self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 21.0)
 
     def test_exhaustive_skill_coverage_zero_unhandled(self) -> None:
         skills_src = (PROJECT_ROOT / "src" / "skills.py").read_text(encoding="utf-8")
@@ -462,8 +462,8 @@ class FullBaseSkillsTests(unittest.TestCase):
             {"control": (gnosis,), "tp_1": (silverash, degen)},
             self.cfg_252,
         )
-        # Eff: (20-15) + (25-15) + 75 = 90%
-        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 90.0)
+        # Eff: (20-15) + (25-15) + 75 + 2% innate = 92%
+        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 92.0)
         self.assertEqual(ev.rooms["tp_1"].effective_order_limit, 10 + 10)
 
     def test_closure_and_pepe_special_orders(self) -> None:
@@ -472,10 +472,10 @@ class FullBaseSkillsTests(unittest.TestCase):
         shamare = _make_op(self.db, "Shamare")
         filler = _make_op(self.db, "12F", elite=0)
 
-        # Closure alone: +10% eff, 2 Gold -> 1200 LMD, base 2.4h -> (1.1 / 2.4) * 1200 = 550 LMD/hr
+        # Closure alone: +10% eff + 1% innate, 2 Gold -> 1200 LMD, base 2.4h -> (1.11 / 2.4) * 1200 = 555 LMD/hr
         ev_c = evaluate_full_shift({"tp_1": (closure,)}, self.cfg_252)
-        self.assertAlmostEqual(ev_c.rooms["tp_1"].lmd_per_hour, 550.0, places=3)
-        self.assertAlmostEqual(ev_c.rooms["tp_1"].gold_consumed_per_hour, 1.1 / 2.4 * 2.0, places=4)
+        self.assertAlmostEqual(ev_c.rooms["tp_1"].lmd_per_hour, 555.0, places=3)
+        self.assertAlmostEqual(ev_c.rooms["tp_1"].gold_consumed_per_hour, 1.11 / 2.4 * 2.0, places=4)
 
         # Pepe + Shamare + filler: unaffected by efficiency, 0 Gold -> 1000 LMD / 4.5h
         ev_p = evaluate_full_shift({"tp_1": (pepe, shamare, filler)}, self.cfg_252)
@@ -510,12 +510,14 @@ class FullBaseSkillsTests(unittest.TestCase):
         self.assertEqual(ev.tokens.total_building_levels, 64)
         # Minimalist E2: 64 // 8 = 8 * 5% = 40%
         # Nasti E0: +25% + E2 Gold: 3 Rhine in base (Nasti, Ifrit, Saria) -> 3 * 3% = 9%
-        # Viy: Training Lv3 -> 30%
-        self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 40.0 + 25.0 + 9.0 + 30.0)
-        # Mechanist E2 at 12h: +30% (EXP only, so F_GOLD gets only +10% from 'I overslept')
-        self.assertAlmostEqual(ev.rooms["fac_2"].efficiency_pct, 10.0)
+        # Viy: Training Lv3 -> 30%; +3% innate -> 107%
+        self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 40.0 + 25.0 + 9.0 + 30.0 + 3.0)
+        # Mechanist E2 at 12h: 'I overslept' only applies AFTER 12h -> 0% avg at 12h (+1% innate)
+        self.assertAlmostEqual(ev.rooms["fac_2"].efficiency_pct, 1.0)
+        ev_24 = evaluate_full_shift({"fac_2": (mechanist,)}, self.cfg_243, duration_hours=24.0)
+        self.assertAlmostEqual(ev_24.rooms["fac_2"].efficiency_pct, 6.0)  # +5% avg + 1% innate
         ev_short = evaluate_full_shift({"fac_2": (mechanist,)}, self.cfg_243, duration_hours=11.0)
-        self.assertAlmostEqual(ev_short.rooms["fac_2"].efficiency_pct, 0.0)
+        self.assertAlmostEqual(ev_short.rooms["fac_2"].efficiency_pct, 1.0)  # +1% innate
         # Pozëmka: 3 Durin in base (Minimalist, Pozëmka, Myrtle, Durin = 4!)
         self.assertEqual(ev.tokens.durin_in_base, 4)
 
@@ -555,11 +557,11 @@ class FullBaseSkillsTests(unittest.TestCase):
         )
         self.assertEqual(ev1.tokens.soundless_resonance, 32)
         self.assertEqual(ev1.tokens.perception_info, 2)
-        self.assertAlmostEqual(ev1.rooms["tp_1"].efficiency_pct, 17.0)
+        self.assertAlmostEqual(ev1.rooms["tp_1"].efficiency_pct, 18.0)  # 17% + 1% innate
         self.assertAlmostEqual(ev1.rooms["dorm_1"].efficiency_pct, 3.5 + 0.26, places=3)
         self.assertAlmostEqual(ev1.rooms["dorm_1"].dorm_single_target_bonus, 0.75)
 
-        # 2) Rathalos(2*2=4) + Kirin Yato(+8) -> Felvine=12 -> TRC TP: 5 + 3*12 = 41% + 7% (CC) = 48%
+        # 2) Rathalos(2*2=4) + Kirin Yato(+8) -> Felvine=12 -> TRC TP: 5 + 3*12 = 41% + 7% (CC) + 1% innate = 49%
         #    Tachanka + Zima -> Ursus Beverage=1 -> Fuze cap +2 => Vermeil adds +4% (+20% Fuze + 2% CC) = 26%
         ev2 = evaluate_full_shift(
             {
@@ -573,11 +575,11 @@ class FullBaseSkillsTests(unittest.TestCase):
         )
         self.assertEqual(ev2.tokens.felvine, 12)
         self.assertEqual(ev2.tokens.ursus_beverage, 1)
-        self.assertAlmostEqual(ev2.rooms["tp_1"].efficiency_pct, 48.0)
-        # Fuze(20% + cap 2) + Vermeil(cap 8 + 2 = 10 -> 10 * 2 = 20%) + Kirin Yato Soubo CC(+2%) = 42%
-        self.assertAlmostEqual(ev2.rooms["fac_1"].efficiency_pct, 42.0)
-        # Blitz: 20% + 0 IR + 5% * 1 Ursus Beverage = 25%
-        self.assertAlmostEqual(ev2.rooms["office"].efficiency_pct, 25.0)
+        self.assertAlmostEqual(ev2.rooms["tp_1"].efficiency_pct, 49.0)
+        # Fuze(20% + cap 2) + Vermeil(cap 8 + 2 = 10 -> 10 * 2 = 20%) + Kirin Yato Soubo CC(+2%) + 2% innate = 44%
+        self.assertAlmostEqual(ev2.rooms["fac_1"].efficiency_pct, 44.0)
+        # Blitz: 20% + 0 IR + 5% * 1 Ursus Beverage + 5% innate = 30%
+        self.assertAlmostEqual(ev2.rooms["office"].efficiency_pct, 30.0)
         # Coldshot 2-op dorm split = 0.8/2 = 0.40; Raidian adds +0.10 to Elite (Rosmontis) only
         self.assertAlmostEqual(ev2.rooms["dorm_2"].drains_per_hour[0], -(3.5 + 0.40 + 0.10))
         self.assertAlmostEqual(ev2.rooms["dorm_2"].drains_per_hour[1], -(3.5 + 0.40))
@@ -596,8 +598,8 @@ class FullBaseSkillsTests(unittest.TestCase):
             self.cfg_243,
         )
         self.assertEqual(ev3.tokens.monster_meal, 5)
-        self.assertAlmostEqual(ev3.rooms["fac_1"].efficiency_pct, 35.0)  # Marcille 30% + 5%
-        self.assertAlmostEqual(ev3.rooms["tp_1"].efficiency_pct, 35.0)   # Chilchuck 30% + 5%
+        self.assertAlmostEqual(ev3.rooms["fac_1"].efficiency_pct, 36.0)  # Marcille 30% + 5% + 1% innate
+        self.assertAlmostEqual(ev3.rooms["tp_1"].efficiency_pct, 36.0)   # Chilchuck 30% + 5% + 1% innate
         self.assertAlmostEqual(ev3.rooms["reception"].efficiency_pct, 30.0)
         self.assertAlmostEqual(ev3.rooms["dorm_1"].drains_per_hour[1], -(3.5 + 0.15 + 0.75))
         self.assertAlmostEqual(ev3.rooms["dorm_2"].drains_per_hour[0], -(3.5 + 0.06))
@@ -616,11 +618,11 @@ class FullBaseSkillsTests(unittest.TestCase):
         ling = _make_op(self.db, "Ling")
         yu = _make_op(self.db, "Yu")
 
-        # Power: Friston-3 without Kal'tsit -> 10% (no +5% leak)
-        # Power: Philae in cfg_243 (total_dorm_levels=20) -> 10% + 0.5*20 = 20% (not 20.5%)
+        # Power: Friston-3 without Kal'tsit -> 10% + 5% innate = 15% (no +5% leak)
+        # Power: Philae in cfg_243 (total_dorm_levels=20) -> 10% + 0.5*20 + 5% innate = 25% (not 25.5%)
         ev_pwr = evaluate_full_shift({"power_1": (friston,), "power_2": (philae,)}, self.cfg_243)
-        self.assertAlmostEqual(ev_pwr.rooms["power_1"].efficiency_pct, 10.0)
-        self.assertAlmostEqual(ev_pwr.rooms["power_2"].efficiency_pct, 20.0)
+        self.assertAlmostEqual(ev_pwr.rooms["power_1"].efficiency_pct, 15.0)
+        self.assertAlmostEqual(ev_pwr.rooms["power_2"].efficiency_pct, 25.0)
 
         # Reception: Harmonie paired with 2nd op -> 0% bonus, normal 2-op drain 0.95 (no +50%/+2 leak)
         ev_rec1 = evaluate_full_shift({"reception": (harmonie, filler)}, self.cfg_243)
@@ -632,13 +634,13 @@ class FullBaseSkillsTests(unittest.TestCase):
         self.assertAlmostEqual(ev_rec2.rooms["reception"].efficiency_pct, 10.0)
         self.assertAlmostEqual(ev_rec2.rooms["reception"].drains_per_hour[0], 1.0)
 
-        # Office: Lin in Lv.3 Office (2 extra slots) -> 20% + 2*10% = 40% (not 50%)
+        # Office: Lin in Lv.3 Office (2 extra slots) -> 20% + 2*10% + 5% innate = 45% (not 55%)
         ev_lin = evaluate_full_shift({"office": (lin,)}, self.cfg_243)
-        self.assertAlmostEqual(ev_lin.rooms["office"].efficiency_pct, 40.0)
+        self.assertAlmostEqual(ev_lin.rooms["office"].efficiency_pct, 45.0)
 
-        # Office: Qanipalaat in Lv.3 Office (2 extra slots) -> 35%, drain 1.0 - 0.2 = 0.80 (not 0.70)
+        # Office: Qanipalaat in Lv.3 Office (2 extra slots) -> 35% + 5% innate = 40%, drain 1.0 - 0.2 = 0.80
         ev_qan = evaluate_full_shift({"office": (qanipalaat,)}, self.cfg_243)
-        self.assertAlmostEqual(ev_qan.rooms["office"].efficiency_pct, 35.0)
+        self.assertAlmostEqual(ev_qan.rooms["office"].efficiency_pct, 40.0)
         self.assertAlmostEqual(ev_qan.rooms["office"].drains_per_hour[0], 0.80)
 
         # Virtuosa + Whisperain WITHOUT Ebenholz in TP -> PI=20 is NOT converted to SR
@@ -651,27 +653,213 @@ class FullBaseSkillsTests(unittest.TestCase):
         self.assertFalse(ev_no_eben.tokens.ebenholz_converts_pi)
         self.assertAlmostEqual(ev_no_eben.rooms["dorm_1"].efficiency_pct, 3.70, places=3)
 
-        # Taraxacum: E0 +20% + counts Sui operators in CC (Ling) and Dorm (Yu) -> 2 facilities * 4% = +8% -> 28%
+        # Taraxacum: E0 +20% + counts Sui operators in CC (Ling) and Dorm (Yu) -> 2 facilities * 4% + 1% innate = 29%
         ev_sui = evaluate_full_shift(
             {"control": (ling,), "dorm_1": (yu,), "tp_1": (taraxacum,)},
             self.cfg_243,
         )
-        self.assertAlmostEqual(ev_sui.rooms["tp_1"].efficiency_pct, 28.0)
+        self.assertAlmostEqual(ev_sui.rooms["tp_1"].efficiency_pct, 29.0)
 
     def test_kirara_order_flow_visualization_does_not_self_stack(self) -> None:
-        from src.evaluator import build_full_base_context
+        from src.evaluator import build_base_context, build_full_base_context
 
         pozemka = _make_op(self.db, "Pozëmka", elite=2)
         tuye = _make_op(self.db, "Tuye", elite=2)
         kirara = _make_op(self.db, "Kirara", elite=2)
         assign = {"tp_1": (pozemka, tuye, kirara)}
 
-        # cfg_252 has 3 Gold Factories + 1 Durin (Pozëmka) = 4 base lines -> Kirara adds +4 once (= 8, NOT 12)
+        # cfg_252 has 3 actual Gold Factories:
+        #   Pozëmka adds +1 Durin line (Pozëmka herself)
+        #   Kirara adds +2 lines from actual Gold Factories ONLY (3 // 2 * 2 = 2, NOT (3+1) // 2 * 2 = 4!)
+        #   Total = 3 + 1 + 2 = 6 lines (NOT 8 or 12)
         ctx = build_full_base_context(assign, self.cfg_252)
-        self.assertEqual(ctx.total_gold_production_lines, 8)
+        self.assertEqual(ctx.num_gold_factories, 3)
+        self.assertEqual(ctx.total_gold_production_lines, 6)
+        ctx_basic = build_base_context(assign, self.cfg_252)
+        self.assertEqual(ctx_basic.num_gold_factories, 3)
+        self.assertEqual(ctx_basic.total_gold_production_lines, 6)
         ev = evaluate_full_shift(assign, self.cfg_252)
-        # Pozëmka: 5% * 8 = 40%; Tuye: 5% + 15% * 4 = 65%; Kirara: 5% -> 110.0% (NOT 160.0%)
-        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 110.0)
+        # Pozëmka: 5%*6=30%; Tuye: 5% + 15%*3=50%; Kirara: 5%; innate +3% -> 88.0%
+        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 88.0)
+
+    def test_tailoring_exact_distributions_and_ramp(self) -> None:
+        from src.evaluator import build_base_context, evaluate_trading_post
+
+        shamare = _make_op(self.db, "Shamare", elite=2)
+        tequila = _make_op(self.db, "Tequila", elite=2)
+        bibeak = _make_op(self.db, "Bibeak", elite=2)
+        bibeak_e0 = _make_op(self.db, "Bibeak", elite=0)
+        filler = _make_op(self.db, "12F", elite=0)
+        tp3 = self.cfg_252["facilities"]["trading_posts"][0]
+        ctx = build_base_context({}, self.cfg_252)
+
+        def _expected_lmd(probs: dict[int, float], eff_pct: float) -> float:
+            exp_lmd = probs[2] * 1000.0 + probs[3] * 1500.0 + probs[4] * 2500.0
+            exp_hr = probs[2] * 2.4 + probs[3] * 3.5 + probs[4] * 4.6
+            return ((1.0 + eff_pct / 100.0) / exp_hr) * exp_lmd
+
+        # 1) E2 Shamare + E2 Tequila + E2 Bibeak (Increase, 5h ramp -> 5/10/85)
+        for dur in (12.0, 24.0):
+            alpha = 1.0 - 0.5 * (5.0 / dur)
+            probs = {
+                2: (1.0 - alpha) * 0.30 + alpha * 0.05,
+                3: (1.0 - alpha) * 0.50 + alpha * 0.10,
+                4: (1.0 - alpha) * 0.20 + alpha * 0.85,
+            }
+            ev = evaluate_trading_post(tp3, (shamare, tequila, bibeak), ctx, self.cfg_252, duration_hours=dur)
+            self.assertAlmostEqual(ev.efficiency_pct, 93.0)
+            self.assertAlmostEqual(ev.lmd_per_hour, _expected_lmd(probs, 93.0), places=3)
+
+        # 2) E2 Shamare + E2 Tequila + E0 Bibeak (Slight x2, 3h ramp -> 13/22/65)
+        alpha2 = 1.0 - 0.5 * (3.0 / 12.0)
+        probs2 = {
+            2: (1.0 - alpha2) * 0.30 + alpha2 * 0.13,
+            3: (1.0 - alpha2) * 0.50 + alpha2 * 0.22,
+            4: (1.0 - alpha2) * 0.20 + alpha2 * 0.65,
+        }
+        ev_s2 = evaluate_trading_post(tp3, (shamare, tequila, bibeak_e0), ctx, self.cfg_252, duration_hours=12.0)
+        self.assertAlmostEqual(ev_s2.lmd_per_hour, _expected_lmd(probs2, 93.0), places=3)
+
+        # 3) E2 Shamare + E2 Tequila + neutral (Slight x1, 3h ramp -> 15/30/55)
+        probs1 = {
+            2: (1.0 - alpha2) * 0.30 + alpha2 * 0.15,
+            3: (1.0 - alpha2) * 0.50 + alpha2 * 0.30,
+            4: (1.0 - alpha2) * 0.20 + alpha2 * 0.55,
+        }
+        ev_s1 = evaluate_trading_post(tp3, (shamare, tequila, filler), ctx, self.cfg_252, duration_hours=12.0)
+        self.assertAlmostEqual(ev_s1.lmd_per_hour, _expected_lmd(probs1, 93.0), places=3)
+        self.assertGreater(ev_s2.lmd_per_hour, ev_s1.lmd_per_hour)
+
+    def test_alter_faction_exclusions_rhine_and_abyssal(self) -> None:
+        from src.evaluator import build_full_base_context
+
+        nasti = _make_op(self.db, "Nasti", elite=2)
+        silence_alt = _make_op(self.db, "Silence the Paradigmatic", elite=2)
+        astgenne_alt = _make_op(self.db, "Astgenne the Lightchaser", elite=2)
+        ifrit = _make_op(self.db, "Ifrit", elite=2)
+        specter_alt = _make_op(self.db, "Specter the Unchained", elite=2)
+        gladiia = _make_op(self.db, "Gladiia", elite=2)
+        skadi = _make_op(self.db, "Skadi", elite=2)
+
+        assign = {
+            "control": (gladiia,),
+            "fac_1": (nasti, silence_alt, astgenne_alt),
+            "fac_2": (ifrit,),
+            "tp_1": (skadi, specter_alt),
+        }
+        ctx = build_full_base_context(assign, self.cfg_243)
+        # Only Nasti + Ifrit count as Rhine Lab (NOT Silence Alter or Astgenne Alter!)
+        self.assertEqual(ctx.tokens.rhine_in_base, 2)
+        # Only Gladiia + Skadi count as Abyssal Hunters (NOT Specter the Unchained!)
+        self.assertEqual(ctx.tokens.abyssal_in_base, 2)
+        self.assertEqual(ctx.tokens.abyssal_non_dorm, 2)
+
+    def test_waai_fu_excludes_flametail_viviana_and_sakiko_excludes_automation(self) -> None:
+        flametail = _make_op(self.db, "Flametail", elite=2)
+        viviana = _make_op(self.db, "Viviana", elite=2)
+        sakiko = _make_op(self.db, "Sakiko Togawa", elite=2)
+        waai_fu = _make_op(self.db, "Waai Fu", elite=2)
+        wild_mane = _make_op(self.db, "Wild Mane", elite=2)
+        mechanist = _make_op(self.db, "Mechanist", elite=2)
+        weedy = _make_op(self.db, "Weedy", elite=2)
+
+        # Flametail (+10% EXP to Pinus) + Viviana (+7% to Knight) apply to Wild Mane in EXP fac,
+        # but Waai Fu MUST ignore both CC faction buffs (only copies Wild Mane's own +25% Pinus skill!)
+        ev_wf = evaluate_full_shift(
+            {"control": (flametail, viviana), "fac_4": (waai_fu, wild_mane)},
+            self.cfg_252,
+        )
+        # Wild Mane: 25% + 10% + 7% = 42%; Waai Fu copies floor(25/5)*5 = 25% (NOT 40%!); +2% innate = 69%
+        self.assertAlmostEqual(ev_wf.rooms["fac_4"].efficiency_pct, 69.0)
+
+        # Waai Fu + Mechanist E2 over 24h: Mechanist gives +30% (0..12h) and +40% (12..24h);
+        # Waai Fu copies +30% (0..12h) and +40% (12..24h) => avg 35% + 35% + 2% innate = 72%
+        ev_wm = evaluate_full_shift({"fac_4": (waai_fu, mechanist)}, self.cfg_252, duration_hours=24.0)
+        self.assertAlmostEqual(ev_wm.rooms["fac_4"].efficiency_pct, 72.0)
+
+        # Sakiko Togawa Gold buff MUST NOT apply to Automation (Weedy) factories
+        ev_sak = evaluate_full_shift(
+            {"control": (sakiko,), "fac_1": (weedy,), "fac_2": (wild_mane,)},
+            self.cfg_252,
+        )
+        self.assertGreater(ev_sak.tokens.cc_global_gold_eff, 0.0)
+        # Weedy in 2-5-2 (2 PP * 15% = 30%) + 1% innate = 31% (NO Sakiko bonus!)
+        self.assertAlmostEqual(ev_sak.rooms["fac_1"].efficiency_pct, 31.0)
+        # Wild Mane in Gold fac (non-Automation) DOES receive Sakiko's bonus
+        self.assertAlmostEqual(
+            ev_sak.rooms["fac_2"].efficiency_pct,
+            25.0 + ev_sak.tokens.cc_global_gold_eff + 1.0,
+        )
+
+    def test_office_innate_and_saileach_threshold_no_double_count(self) -> None:
+        from src.roster import ActiveSkill
+
+        saileach = _make_op(self.db, "Saileach", elite=2)
+        whisperain = _make_op(self.db, "Whisperain", elite=2)  # +20% skill
+        exact_25 = OwnedOperator(
+            char_id="test_hr_25",
+            name="Test HR 25",
+            rarity=4,
+            profession="MEDIC",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=0,
+            level=1,
+            max_morale=24.0,
+            active_skills=(
+                ActiveSkill(
+                    slot_index=0,
+                    buff_id="hire_spd[000]",
+                    buff_name="Test 25",
+                    room_type="HIRE",
+                    buff_category="HIRE",
+                    unlock_phase="PHASE_0",
+                    unlock_level=1,
+                    base_efficiency=25.0,
+                    targets=(),
+                    description="HR contacting speed +25%",
+                ),
+            ),
+        )
+
+        # Empty office -> 0.0%
+        ev_empty = evaluate_full_shift({"control": (saileach,)}, self.cfg_252)
+        self.assertAlmostEqual(ev_empty.rooms["office"].efficiency_pct, 0.0)
+
+        # Whisperain (20% skill + 5% innate = 25% < 30%) -> Saileach triggers (+20% => 45%)
+        ev_w = evaluate_full_shift({"control": (saileach,), "office": (whisperain,)}, self.cfg_252)
+        self.assertAlmostEqual(ev_w.rooms["office"].efficiency_pct, 45.0)
+
+        # 25% skill op (25% + 5% innate = 30%, NOT < 30%) -> Saileach does NOT trigger (stays 30%)
+        ev_25 = evaluate_full_shift({"control": (saileach,), "office": (exact_25,)}, self.cfg_252)
+        self.assertAlmostEqual(ev_25.rooms["office"].efficiency_pct, 30.0)
+
+    def test_jaye_e0_analytical_shift_averaging_and_e1_constant(self) -> None:
+        from src.evaluator import build_base_context, evaluate_trading_post
+
+        jaye_e0 = _make_op(self.db, "Jaye", elite=0, level=1)
+        jaye_e1 = _make_op(self.db, "Jaye", elite=1, level=1)
+        texas = _make_op(self.db, "Texas", elite=2)
+        lappland = _make_op(self.db, "Lappland", elite=2)
+        tp3 = self.cfg_252["facilities"]["trading_posts"][0]
+        ctx = build_base_context({}, self.cfg_252)
+
+        # E0 Jaye: average bonus strictly decreases as shift duration increases (orders pile up)
+        ev8 = evaluate_trading_post(tp3, (jaye_e0, texas, lappland), ctx, self.cfg_252, duration_hours=8.0)
+        ev12 = evaluate_trading_post(tp3, (jaye_e0, texas, lappland), ctx, self.cfg_252, duration_hours=12.0)
+        ev24 = evaluate_trading_post(tp3, (jaye_e0, texas, lappland), ctx, self.cfg_252, duration_hours=24.0)
+        self.assertGreater(ev8.efficiency_pct, ev12.efficiency_pct)
+        self.assertGreater(ev12.efficiency_pct, ev24.efficiency_pct)
+
+        # E1+ Jaye has both 4*(L-k) and 4*k => exact constant 4*L independent of duration
+        ev1_8 = evaluate_trading_post(tp3, (jaye_e1, texas, lappland), ctx, self.cfg_252, duration_hours=8.0)
+        ev1_24 = evaluate_trading_post(tp3, (jaye_e1, texas, lappland), ctx, self.cfg_252, duration_hours=24.0)
+        self.assertAlmostEqual(ev1_8.efficiency_pct, ev1_24.efficiency_pct, places=6)
+        # Base eff: Texas(+65) + Lappland(0) + innate(+3) = 68; limit penalty = 65//10 = 6
+        # Limit = 10 + 4(Lappland) - 6 = 8 -> Jaye adds 4*8 = 32 -> 100%
+        self.assertEqual(ev1_8.effective_order_limit, 8)
+        self.assertAlmostEqual(ev1_8.efficiency_pct, 100.0, places=6)
 
 
 if __name__ == "__main__":

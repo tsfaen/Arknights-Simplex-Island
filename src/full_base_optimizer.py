@@ -43,8 +43,10 @@ from src.skills import (
     OPERATION_PLATFORM_NAMES,
     PINUS_SYLVESTRIS_BUFF_IDS,
     TRADING_ORDER_LIMIT_MODS,
+    TRADING_TIME_VARYING_BUFF_IDS,
     BaseContext,
     BaseTokens,
+    is_alter_operator,
     parse_control_skill,
     parse_dorm_skill,
     parse_office_skill,
@@ -53,8 +55,8 @@ from src.skills import (
     skill_applies_to_product,
 )
 
-STAGE1_TIME_VARYING_BUFF_IDS: frozenset[str] = TIME_VARYING_BUFF_IDS | frozenset({
-    "manu_prod_cost_min[001]",  # Mechanist: 'I overslept' (>=12h session -> +10%)
+STAGE1_TIME_VARYING_BUFF_IDS: frozenset[str] = TIME_VARYING_BUFF_IDS | TRADING_TIME_VARYING_BUFF_IDS | frozenset({
+    "manu_prod_cost_min[001]",  # Mechanist: 'I overslept' (avg +10%*(T-12)/T for T>12h)
 })
 
 ROBOT_PRIORITY_ORDER: tuple[str, ...] = (
@@ -923,7 +925,7 @@ def _is_stage1_special_operator(
             return True
         if tokens.wild_mane_fac_eff > 0 and op.name == "Wild Mane":
             return True
-        if op.group_id == "rhine" and product == "F_GOLD" and syn_flags.get("need_nasti"):
+        if op.group_id == "rhine" and not is_alter_operator(op.char_id) and product == "F_GOLD" and syn_flags.get("need_nasti"):
             return True
     return False
 
@@ -1036,7 +1038,7 @@ def _estimate_op_candidate_potential(
             exp_lmd = sum(p * bars * lmd_per_gold for bars, p in order_probs.items())
             exp_hr = sum(p * base_hours[bars] for bars, p in order_probs.items())
             base_lmd_hr = (exp_lmd / exp_hr) if exp_hr > 0 else 1.0
-            ev = evaluate_trading_post(facility, (op,), local_ctx, config)
+            ev = evaluate_trading_post(facility, (op,), local_ctx, config, duration_hours=duration_hours)
             solo_pct = ((ev.lmd_per_hour / base_lmd_hr) - 1.0) * 100.0
         else:
             ev = evaluate_factory(facility, (op,), local_ctx, config, duration_hours=duration_hours)
@@ -1231,7 +1233,7 @@ def _build_local_team_context(
     )
 
     combo_bs = sum(1 for op in combo if op.group_id == "blacksteel")
-    combo_rhine = sum(1 for op in combo if op.group_id == "rhine")
+    combo_rhine = sum(1 for op in combo if op.group_id == "rhine" and not is_alter_operator(op.char_id))
     combo_durin = sum(1 for op in combo if op.name in DURIN_OPERATOR_NAMES)
     combo_sui = sum(1 for op in combo if op.group_id == "sui")
 
@@ -1272,18 +1274,20 @@ def _build_local_team_context(
         local_tok = tok
     local_gold_lines = base_ctx.total_gold_production_lines
     if room_type == "TRADING":
-        base_local_gold = local_gold_lines
+        # Kirara (trade_ord_line_gold) counts only actual Gold Factories, not Pozëmka's Durin lines
+        actual_gold_factories = base_ctx.num_gold_factories
+        durin_gold_lines = 0
         for op in combo:
             if any(sk.buff_id == "trade_ord_line_durin[010]" for sk in op.trading_skills):
-                base_local_gold += min(4, local_tok.durin_in_base)
+                durin_gold_lines += min(4, local_tok.durin_in_base)
         extra_local_gold = 0
         for op in combo:
             for sk in op.trading_skills:
                 if sk.buff_id == "trade_ord_line_gold[000]":
-                    extra_local_gold += (base_local_gold // 4) * 2
+                    extra_local_gold += (actual_gold_factories // 4) * 2
                 elif sk.buff_id == "trade_ord_line_gold[010]":
-                    extra_local_gold += (base_local_gold // 2) * 2
-        local_gold_lines = base_local_gold + extra_local_gold
+                    extra_local_gold += (actual_gold_factories // 2) * 2
+        local_gold_lines = base_ctx.total_gold_production_lines + durin_gold_lines + extra_local_gold
 
     return BaseContext(
         num_trading_posts=base_ctx.num_trading_posts,
@@ -1314,9 +1318,13 @@ def _evaluate_team_candidate_full(
     local_tok = local_ctx.tokens
 
     if room_type == "TRADING":
-        ev: RoomEvaluation = evaluate_trading_post(facility, combo, local_ctx, config)
+        ev: RoomEvaluation = evaluate_trading_post(facility, combo, local_ctx, config, duration_hours=duration_hours)
         primary_val = float(weights["trading_lmd"]) * ev.lmd_per_hour
-        has_tv = False
+        has_tv = any(
+            sk.buff_id in TRADING_TIME_VARYING_BUFF_IDS
+            for op in combo
+            for sk in op.trading_skills
+        )
     else:
         ev = evaluate_factory(facility, combo, local_ctx, config, duration_hours=duration_hours)
         if ev.product == "F_GOLD":
@@ -1360,7 +1368,7 @@ def _evaluate_team_candidate_full(
                 avg_orders_queued=base_ctx.avg_orders_queued,
                 tokens=local_tok,
             )
-            ev_gl = evaluate_trading_post(facility, combo, ctx_gl, config)
+            ev_gl = evaluate_trading_post(facility, combo, ctx_gl, config, duration_hours=duration_hours)
             gold_line_delta_lmd = max(0.0, ev_gl.lmd_per_hour - ev.lmd_per_hour)
             gold_line_delta_gold = max(0.0, ev_gl.gold_consumed_per_hour - ev.gold_consumed_per_hour)
 
@@ -1378,7 +1386,7 @@ def _evaluate_team_candidate_full(
                 avg_orders_queued=local_ctx.avg_orders_queued,
                 tokens=local_tok,
             )
-            ev_p = evaluate_trading_post(facility, combo, ctx_p, config)
+            ev_p = evaluate_trading_post(facility, combo, ctx_p, config, duration_hours=duration_hours)
             return (
                 max(0.0, ev_p.lmd_per_hour - ev.lmd_per_hour),
                 max(0.0, ev_p.gold_consumed_per_hour - ev.gold_consumed_per_hour),
@@ -1563,7 +1571,7 @@ def _reevaluate_teams_full(
     regime_elite_facs: int = 0,
     regime_sui_facs: int = 0,
 ) -> list[TeamCandidate]:
-    if facility["room_type"] == "TRADING" or not any(t.has_time_varying for t in teams):
+    if not any(t.has_time_varying for t in teams):
         return teams
     clean_ctx = _clean_full_base_context(
         config, tokens, regime_elite_facs=regime_elite_facs, regime_sui_facs=regime_sui_facs
@@ -2769,7 +2777,7 @@ def _compute_stage2_team_extras(
 
             combo_names = frozenset(op.name for op in combo)
             combo_bs = sum(1 for op in combo if op.group_id == "blacksteel")
-            combo_rhine = sum(1 for op in combo if op.group_id == "rhine")
+            combo_rhine = sum(1 for op in combo if op.group_id == "rhine" and not is_alter_operator(op.char_id))
             combo_durin = sum(1 for op in combo if op.name in DURIN_OPERATOR_NAMES)
             combo_sui = sum(1 for op in combo if op.group_id == "sui")
             base_pi = tokens.perception_info + (dorm_n if has_ros else 0)
@@ -2836,7 +2844,7 @@ def _compute_stage2_team_extras(
             if uses_pi:
                 combo_names = frozenset(op.name for op in combo)
                 combo_bs = sum(1 for op in combo if op.group_id == "blacksteel")
-                combo_rhine = sum(1 for op in combo if op.group_id == "rhine")
+                combo_rhine = sum(1 for op in combo if op.group_id == "rhine" and not is_alter_operator(op.char_id))
                 combo_durin = sum(1 for op in combo if op.name in DURIN_OPERATOR_NAMES)
                 combo_sui = sum(1 for op in combo if op.group_id == "sui")
                 combo_houei = sum(
@@ -2856,19 +2864,19 @@ def _compute_stage2_team_extras(
                     worldly_plight=base_wp,
                     ebenholz_converts_pi=True if has_eben else tokens.ebenholz_converts_pi,
                 )
-                local_gold_lines = clean_ctx.total_gold_production_lines
-                base_local_gold = local_gold_lines
+                actual_gold_factories = clean_ctx.num_gold_factories
+                durin_gold_lines = 0
                 for op in combo:
                     if any(sk.buff_id == "trade_ord_line_durin[010]" for sk in op.trading_skills):
-                        base_local_gold += min(4, tok_plus.durin_in_base)
+                        durin_gold_lines += min(4, tok_plus.durin_in_base)
                 extra_local_gold = 0
                 for op in combo:
                     for sk in op.trading_skills:
                         if sk.buff_id == "trade_ord_line_gold[000]":
-                            extra_local_gold += (base_local_gold // 4) * 2
+                            extra_local_gold += (actual_gold_factories // 4) * 2
                         elif sk.buff_id == "trade_ord_line_gold[010]":
-                            extra_local_gold += (base_local_gold // 2) * 2
-                local_gold_lines = base_local_gold + extra_local_gold
+                            extra_local_gold += (actual_gold_factories // 2) * 2
+                local_gold_lines = clean_ctx.total_gold_production_lines + durin_gold_lines + extra_local_gold
                 ctx_plus = BaseContext(
                     num_trading_posts=clean_ctx.num_trading_posts,
                     num_gold_factories=clean_ctx.num_gold_factories,
@@ -2882,7 +2890,7 @@ def _compute_stage2_team_extras(
                     avg_orders_queued=clean_ctx.avg_orders_queued,
                     tokens=tok_plus,
                 )
-                ev_plus = evaluate_trading_post(facility, combo, ctx_plus, config)
+                ev_plus = evaluate_trading_post(facility, combo, ctx_plus, config, duration_hours=duration_hours)
                 eben_lmd = max(0.0, ev_plus.lmd_per_hour - tc.lmd_per_hour)
                 eben_gc = max(0.0, ev_plus.gold_consumed_per_hour - tc.gold_cons_per_hour)
 
@@ -3092,7 +3100,7 @@ def _build_free_support_candidates(
                         drain_per_hour=drain,
                         has_elite=(op.group_id == "elite"),
                         blacksteel_count=(1 if op.group_id == "blacksteel" else 0),
-                        rhine_count=(1 if op.group_id == "rhine" else 0),
+                        rhine_count=(1 if op.group_id == "rhine" and not is_alter_operator(op.char_id) else 0),
                     )
                 )
         scored_p.sort(key=lambda c: (-c.drone_delta, c.drain_per_hour, c.op.name))
@@ -3113,7 +3121,7 @@ def _build_free_support_candidates(
                         drain_per_hour=ev_o.max_drain_per_hour,
                         has_elite=(op.group_id == "elite"),
                         blacksteel_count=(1 if op.group_id == "blacksteel" else 0),
-                        rhine_count=(1 if op.group_id == "rhine" else 0),
+                        rhine_count=(1 if op.group_id == "rhine" and not is_alter_operator(op.char_id) else 0),
                     )
                 )
         scored_o.sort(key=lambda c: (-c.contact_speed_pct, c.drain_per_hour, c.op.name))
@@ -3153,7 +3161,7 @@ def _build_free_support_candidates(
                         drains_per_hour=ev_r.drains_per_hour,
                         has_elite=any(o.group_id == "elite" for o in team),
                         blacksteel_count=sum(1 for o in team if o.group_id == "blacksteel"),
-                        rhine_count=sum(1 for o in team if o.group_id == "rhine"),
+                        rhine_count=sum(1 for o in team if o.group_id == "rhine" and not is_alter_operator(o.char_id)),
                     )
                 )
         scored_r.sort(key=lambda c: (-c.clue_speed_pct, max(c.drains_per_hour, default=0.0), tuple(sorted(o.name for o in c.ops))))
@@ -3244,7 +3252,7 @@ def _add_support_faction_terms(
                 rem = max(0, 10 - local_ctx.num_elite_facilities)
                 if rem <= 0:
                     continue
-                ev0 = evaluate_trading_post(facility, tc.operators, local_ctx, config)
+                ev0 = evaluate_trading_post(facility, tc.operators, local_ctx, config, duration_hours=shift_hours)
                 ctx1 = BaseContext(
                     num_trading_posts=local_ctx.num_trading_posts,
                     num_gold_factories=local_ctx.num_gold_factories,
@@ -3258,7 +3266,7 @@ def _add_support_faction_terms(
                     avg_orders_queued=local_ctx.avg_orders_queued,
                     tokens=local_ctx.tokens,
                 )
-                ev1 = evaluate_trading_post(facility, tc.operators, ctx1, config)
+                ev1 = evaluate_trading_post(facility, tc.operators, ctx1, config, duration_hours=shift_hours)
                 dlmd = max(0.0, ev1.lmd_per_hour - ev0.lmd_per_hour)
                 dgc = max(0.0, ev1.gold_consumed_per_hour - ev0.gold_consumed_per_hour)
                 if dlmd > 1e-6:

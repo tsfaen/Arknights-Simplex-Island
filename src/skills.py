@@ -144,6 +144,19 @@ TRADING_TAILORING_HIGH: frozenset[str] = frozenset({
     "trade_ord_wt&cost[012]",
 })
 
+TRADING_TIME_VARYING_BUFF_IDS: frozenset[str] = (
+    TRADING_TAILORING_SLIGHT
+    | TRADING_TAILORING_HIGH
+    | frozenset({"trade_ord_limit_diff[000]", "trade_ord_limit_count[000]"})
+)
+
+_RE_ALTER_CHAR_ID = re.compile(r"^char_10\d\d_")
+
+
+def is_alter_operator(char_id: str) -> bool:
+    """Return True if char_id belongs to an Alternate (Alter) operator."""
+    return bool(_RE_ALTER_CHAR_ID.match(char_id))
+
 
 # Exact Arknights RIIC facility & operator group constants (verified from game data)
 OPERATION_PLATFORM_NAMES: frozenset[str] = frozenset({
@@ -846,4 +859,36 @@ def time_avg_totter_efficiency(
         if has_blizzard_outside and mid_morale > 12.0:
             eff += 10.0
         weighted += (b - a) * eff
+    return weighted / duration_hours
+
+
+def time_avg_jaye_e0_bonus(
+    base_eff_pct: float,
+    order_limit: int,
+    exp_base_hours: float,
+    duration_hours: float,
+) -> float:
+    """Compute time-averaged E0 Jaye efficiency bonus (+4% per vacant order slot) over [0, duration_hours].
+
+    Models order accumulation starting from an empty queue (k = 0 orders queued)
+    with no intermediate collection during the shift.
+    """
+    if order_limit <= 0:
+        return 0.0
+    if duration_hours <= 0 or exp_base_hours <= 0:
+        return 4.0 * float(order_limit)
+
+    elapsed = 0.0
+    weighted = 0.0
+    k = 0
+    while elapsed < duration_hours - 1e-9:
+        if k >= order_limit:
+            break
+        bonus_k = 4.0 * float(order_limit - k)
+        mult_k = max(0.1, 1.0 + (base_eff_pct + bonus_k) / 100.0)
+        dt_k = exp_base_hours / mult_k
+        chunk = min(dt_k, duration_hours - elapsed)
+        weighted += chunk * bonus_k
+        elapsed += chunk
+        k += 1
     return weighted / duration_hours

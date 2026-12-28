@@ -16,7 +16,13 @@ from src.evaluator import (
     evaluate_two_shift_schedule,
 )
 from src.roster import OwnedOperator
-from src.skills import BaseContext, ROOM_DRAIN_MODS, SELF_DRAIN_MODS, skill_applies_to_product
+from src.skills import (
+    BaseContext,
+    ROOM_DRAIN_MODS,
+    SELF_DRAIN_MODS,
+    TRADING_TIME_VARYING_BUFF_IDS,
+    skill_applies_to_product,
+)
 
 SPECIAL_BUFF_PREFIXES: tuple[str, ...] = (
     "trade_ord_law",
@@ -63,7 +69,7 @@ TIME_VARYING_BUFF_IDS: frozenset[str] = frozenset({
     "manu_prod_spd_addition[041]",
     "manu_prod_spd_addition[100]",
     "manu_prod_spd_reduce[000]",
-})
+}) | TRADING_TIME_VARYING_BUFF_IDS
 
 DEFAULT_FOCUS_PRESETS: dict[str, dict[str, float]] = {
     "parity": {
@@ -369,9 +375,13 @@ def _evaluate_team_candidate(
     )
 
     if room_type == "TRADING":
-        ev: RoomEvaluation = evaluate_trading_post(facility, combo, local_ctx, config)
+        ev: RoomEvaluation = evaluate_trading_post(facility, combo, local_ctx, config, duration_hours=duration_hours)
         primary_val = float(weights["trading_lmd"]) * ev.lmd_per_hour
-        has_tv = False
+        has_tv = any(
+            sk.buff_id in TRADING_TIME_VARYING_BUFF_IDS
+            for op in combo
+            for sk in op.trading_skills
+        )
     else:
         ev = evaluate_factory(facility, combo, local_ctx, config, duration_hours=duration_hours)
         if ev.product == "F_GOLD":
@@ -414,7 +424,7 @@ def _evaluate_team_candidate(
                 total_gold_production_lines=base_ctx.total_gold_production_lines + 2,
                 avg_orders_queued=base_ctx.avg_orders_queued,
             )
-            ev_gl = evaluate_trading_post(facility, combo, ctx_gl, config)
+            ev_gl = evaluate_trading_post(facility, combo, ctx_gl, config, duration_hours=duration_hours)
             gold_line_delta_lmd = max(0.0, ev_gl.lmd_per_hour - ev.lmd_per_hour)
             gold_line_delta_gold = max(0.0, ev_gl.gold_consumed_per_hour - ev.gold_consumed_per_hour)
 
@@ -431,7 +441,7 @@ def _evaluate_team_candidate(
                 total_gold_production_lines=local_ctx.total_gold_production_lines,
                 avg_orders_queued=local_ctx.avg_orders_queued,
             )
-            ev_p = evaluate_trading_post(facility, combo, ctx_p, config)
+            ev_p = evaluate_trading_post(facility, combo, ctx_p, config, duration_hours=duration_hours)
             return (
                 max(0.0, ev_p.lmd_per_hour - ev.lmd_per_hour),
                 max(0.0, ev_p.gold_consumed_per_hour - ev.gold_consumed_per_hour),
@@ -605,7 +615,7 @@ def reevaluate_teams_for_duration(
     duration_hours: float,
 ) -> list[TeamCandidate]:
     """Cheaply re-evaluate only time-varying teams at exact shift duration (e.g. T_A or T_B)."""
-    if facility["room_type"] == "TRADING" or not any(t.has_time_varying for t in teams):
+    if not any(t.has_time_varying for t in teams):
         return teams
     clean_ctx = _clean_base_context(config)
     updated: list[TeamCandidate] = []

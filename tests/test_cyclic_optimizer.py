@@ -228,7 +228,7 @@ class CyclicOptimizerTests(unittest.TestCase):
         ph_eff, _ = _eval_power_op_score(philae, p_def, ctx_243, self.cfg_243, duration_hours=12.0)
         sp_eff, sp_d = _eval_power_op_score(spuria, p_def, ctx_243, self.cfg_243, duration_hours=12.0)
         pu_eff, _ = _eval_power_op_score(pudding, p_def, ctx_243, self.cfg_243, duration_hours=12.0)
-        self.assertAlmostEqual(ph_eff, 20.0, places=2)
+        self.assertAlmostEqual(ph_eff, 25.0, places=2)  # 10% base + 10% dorms + 5% innate
         self.assertGreater(sp_eff, pu_eff)
         self.assertLess(sp_d, 1.0)
 

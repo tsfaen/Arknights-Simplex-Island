@@ -26,12 +26,14 @@ from src.skills import (
     TRADING_TAILORING_SLIGHT,
     BaseContext,
     BaseTokens,
+    is_alter_operator,
     parse_control_skill,
     parse_dorm_skill,
     parse_office_skill,
     parse_power_skill,
     parse_reception_skill,
     skill_applies_to_product,
+    time_avg_jaye_e0_bonus,
     time_avg_linear_ramp,
     time_avg_totter_efficiency,
 )
@@ -287,33 +289,34 @@ def build_base_context(
         if has_sui:
             num_sui_fac += 1
 
-    base_gold_lines = sum(1 for f in fac_list if f["product"] == "F_GOLD")
+    actual_gold_factories = sum(1 for f in fac_list if f["product"] == "F_GOLD")
     durin_stationed = sum(1 for n in stationed_names if n in DURIN_OPERATOR_NAMES)
+    durin_gold_lines = 0
     for fac_def in tp_list:
         for op in assignments.get(fac_def["id"], ()):
             if any(sk.buff_id == "trade_ord_line_durin[010]" for sk in op.trading_skills):
-                base_gold_lines += min(4, durin_stationed)
-    # Single-pass resolution for Order Flow Visualization (trade_ord_line_gold does not self-stack)
+                durin_gold_lines += min(4, durin_stationed)
+    # Kirara (trade_ord_line_gold) counts only actual Gold Factories, not Pozëmka's Durin lines
     extra_gold_lines = 0
     for fac_def in tp_list:
         for op in assignments.get(fac_def["id"], ()):
             for sk in op.trading_skills:
                 if sk.buff_id == "trade_ord_line_gold[000]":
-                    extra_gold_lines += (base_gold_lines // 4) * 2
+                    extra_gold_lines += (actual_gold_factories // 4) * 2
                 elif sk.buff_id == "trade_ord_line_gold[010]":
-                    extra_gold_lines += (base_gold_lines // 2) * 2
+                    extra_gold_lines += (actual_gold_factories // 2) * 2
 
     recipe_types = len({f["product"] for f in fac_list})
     return BaseContext(
         num_trading_posts=len(tp_list),
-        num_gold_factories=base_gold_lines,
+        num_gold_factories=actual_gold_factories,
         num_recipe_types=recipe_types,
         stationed_names=frozenset(stationed_names),
         trading_post_names=frozenset(tp_names),
         num_elite_facilities=num_elite_fac,
         num_sui_facilities=num_sui_fac,
         num_houei_in_trading=num_houei_tp,
-        total_gold_production_lines=base_gold_lines + extra_gold_lines,
+        total_gold_production_lines=actual_gold_factories + durin_gold_lines + extra_gold_lines,
     )
 
 
@@ -334,7 +337,7 @@ def _compute_cc_drains_internal(
     lda_cc = sum(1 for op in cc_ops if op.team_id == "lee")
     lgd_cc = sum(1 for op in cc_ops if op.group_id == "lgd")
     ursus_cc = sum(1 for op in cc_ops if op.team_id == "student")
-    alt_cc = sum(1 for op in cc_ops if re.match(r"^char_10\d\d_", op.char_id))
+    alt_cc = sum(1 for op in cc_ops if is_alter_operator(op.char_id))
     has_sargon_cc = any(op.nation_id == "sargon" for op in cc_ops)
     has_ling_reset = any(
         sk.buff_id == "control_facCostReset[000]" for op in cc_ops for sk in op.skills_for_room("CONTROL")
@@ -419,7 +422,7 @@ def _compute_power_room_drone_pct(
 ) -> float:
     """Single source of truth for a Power Plant's hourly drone recovery speed bonus (%)."""
     max_drone_cap = 100 + 50 * num_power_plants
-    drone_pct = 0.0
+    drone_pct = 5.0 * len(operators) if operators else 0.0
     for op in operators:
         for sk in op.skills_for_room("POWER"):
             pinfo = parse_power_skill(sk)
@@ -561,14 +564,15 @@ def build_full_base_context(
                     monster_meal += d_lv
 
     # Base-wide faction counts (non-dorm / full base excluding assistants & activity rooms)
+    # Alters do not count as Rhine Lab or Abyssal Hunter for base-wide faction count skills.
     blacksteel_in_base = sum(1 for op in all_assigned_ops if op.group_id == "blacksteel")
-    rhine_in_base = sum(1 for op in all_assigned_ops if op.group_id == "rhine")
+    rhine_in_base = sum(1 for op in all_assigned_ops if op.group_id == "rhine" and not is_alter_operator(op.char_id))
     durin_in_base = sum(1 for op in all_assigned_ops if op.name in DURIN_OPERATOR_NAMES)
     minos_in_base = sum(1 for op in all_assigned_ops if op.nation_id == "minos")
     wandering_medics_in_base = sum(1 for op in all_assigned_ops if op.sub_profession == "wandermedic")
     sui_non_dorm = sum(1 for op in non_dorm_ops if op.group_id == "sui")
-    abyssal_in_base = sum(1 for op in all_assigned_ops if op.group_id == "abyssal")
-    abyssal_non_dorm = sum(1 for op in non_dorm_ops if op.group_id == "abyssal")
+    abyssal_in_base = sum(1 for op in all_assigned_ops if op.group_id == "abyssal" and not is_alter_operator(op.char_id))
+    abyssal_non_dorm = sum(1 for op in non_dorm_ops if op.group_id == "abyssal" and not is_alter_operator(op.char_id))
 
     # Facility levels (excluding Activity Rooms)
     training_level = int(training_def["level"]) if training_def else 0
@@ -826,21 +830,22 @@ def build_full_base_context(
             elif tag in ("nyamu_passion", "nyamu_sakiko_drain"):
                 cc_clue_speed_strongest = max(cc_clue_speed_strongest, 5.0)
 
-    # Order Flow Visualization (Pure Gold lines, including Pozëmka's Durin bonus)
-    base_gold_lines = sum(1 for f in fac_list if f["product"] == "F_GOLD")
+    # Order Flow Visualization (Pure Gold lines)
+    # Kirara (trade_ord_line_gold) counts only actual Gold Factories, not Pozëmka's Durin lines
+    actual_gold_factories = sum(1 for f in fac_list if f["product"] == "F_GOLD")
+    durin_gold_lines = 0
     for tp_def in tp_list:
         for op in assignments.get(tp_def["id"], ()):
             if any(sk.buff_id == "trade_ord_line_durin[010]" for sk in op.trading_skills):
-                base_gold_lines += min(4, durin_in_base)
-    # Single-pass resolution for Order Flow Visualization (trade_ord_line_gold does not self-stack)
+                durin_gold_lines += min(4, durin_in_base)
     extra_gold_lines = 0
     for tp_def in tp_list:
         for op in assignments.get(tp_def["id"], ()):
             for sk in op.trading_skills:
                 if sk.buff_id == "trade_ord_line_gold[000]":
-                    extra_gold_lines += (base_gold_lines // 4) * 2
+                    extra_gold_lines += (actual_gold_factories // 4) * 2
                 elif sk.buff_id == "trade_ord_line_gold[010]":
-                    extra_gold_lines += (base_gold_lines // 2) * 2
+                    extra_gold_lines += (actual_gold_factories // 2) * 2
 
     tokens = BaseTokens(
         cc_global_tp_eff=cc_global_tp_eff,
@@ -902,14 +907,14 @@ def build_full_base_context(
     recipe_types = len({f["product"] for f in fac_list})
     return BaseContext(
         num_trading_posts=len(tp_list),
-        num_gold_factories=base_gold_lines,
+        num_gold_factories=actual_gold_factories,
         num_recipe_types=recipe_types,
         stationed_names=frozenset(stationed_names),
         trading_post_names=frozenset(tp_names),
         num_elite_facilities=all_elite_facs,
         num_sui_facilities=all_sui_facs,
         num_houei_in_trading=num_houei_tp,
-        total_gold_production_lines=base_gold_lines + extra_gold_lines,
+        total_gold_production_lines=actual_gold_factories + durin_gold_lines + extra_gold_lines,
         tokens=tokens,
     )
 
@@ -919,6 +924,7 @@ def evaluate_trading_post(
     operators: tuple[OwnedOperator, ...],
     base_ctx: BaseContext,
     config: dict[str, Any],
+    duration_hours: float = 24.0,
 ) -> RoomEvaluation:
     """Evaluate expected LMD/hr, Gold/hr, and morale drain for one Trading Post."""
     level = int(facility["level"])
@@ -946,7 +952,8 @@ def evaluate_trading_post(
     has_jaye_naive = False
     has_jaye_e0_diff = False
     has_jaye_e1_count = False
-    tailoring_tier = 0  # 0=none, 1=slight (~+4%), 2=high (~+8%)
+    tailoring_slight_count = 0
+    tailoring_high_count = 0
 
     variable_skills: list[tuple[int, ActiveSkill]] = []
 
@@ -1045,9 +1052,9 @@ def evaluate_trading_post(
             elif bid == "trade_ord_limit_count[000]":
                 has_jaye_e1_count = True
             elif bid in TRADING_TAILORING_SLIGHT:
-                tailoring_tier = max(tailoring_tier, 1)
+                tailoring_slight_count += 1
             elif bid in TRADING_TAILORING_HIGH:
-                tailoring_tier = max(tailoring_tier, 2)
+                tailoring_high_count += 1
             elif bid in (
                 "trade_ord_spd_variable[000]",
                 "trade_ord_spd_variable2[000]",
@@ -1120,8 +1127,7 @@ def evaluate_trading_post(
             all_limit_pos = sum(pos_limit_mod)
             var_eff[idx] += min(100.0, float(all_limit_pos // 5) * 25.0)
 
-    # Jaye's order-limit interaction
-    jaye_eff_bonus = 0.0
+    # Jaye's order-limit penalty (computed before Jaye efficiency bonus)
     jaye_limit_penalty = 0
     if has_jaye_e1_count:
         # Find Jaye's index to measure other ops' efficiency
@@ -1131,29 +1137,87 @@ def evaluate_trading_post(
         )
         other_eff_for_jaye = (total_static + sum(var_eff)) - (static_eff[jaye_idx] + var_eff[jaye_idx])
         jaye_limit_penalty = int(max(0.0, other_eff_for_jaye) // 10.0)
-        jaye_eff_bonus = 4.0 * base_ctx.avg_orders_queued
 
     effective_order_limit = max(1, base_order_limit + total_limit_bonus - jaye_limit_penalty)
-    if has_jaye_e0_diff:
-        jaye_eff_bonus = 4.0 * max(0.0, float(effective_order_limit) - base_ctx.avg_orders_queued)
 
-    # Compute final Trading Post efficiency
-    if has_whispers:
-        # Whispers zeroes out efficiency contributed by all other operators, grants +45% per other operator
-        total_efficiency = 45.0 * max(0, n - 1)
-    else:
-        total_efficiency = total_static + sum(var_eff) + jaye_eff_bonus
-
-    if tok is not None:
-        total_efficiency += tok.cc_global_tp_eff
-        if n == 3 and all(op.nation_id == "kjerag" for op in operators):
-            total_efficiency += tok.cc_kjerag_3op_tp_eff
-
-    # Order value & duration distribution
+    # Order value & duration distribution (computed first so Jaye uses exact expected base hours)
     tp_cfg = config["economics"]["trading_post_base"][str(level)]
     order_probs = {int(k): float(v) for k, v in tp_cfg["order_probs"].items()}
     base_hours = {int(k): float(v) for k, v in tp_cfg["base_hours"].items()}
     lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
+
+    probs = dict(order_probs)
+    if not has_pepe and not has_closure and not has_jaye_naive:
+        target: dict[int, float] | None = None
+        ramp_h = 0.0
+        if level == 3 and (tailoring_high_count > 0 or tailoring_slight_count > 0):
+            if tailoring_high_count >= 1:
+                target = {2: 0.05, 3: 0.10, 4: 0.85}
+                ramp_h = 5.0
+            elif tailoring_slight_count >= 2:
+                target = {2: 0.13, 3: 0.22, 4: 0.65}
+                ramp_h = 3.0
+            else:
+                target = {2: 0.15, 3: 0.30, 4: 0.55}
+                ramp_h = 3.0
+        elif level == 2 and (tailoring_high_count > 0 or tailoring_slight_count > 0):
+            if tailoring_high_count >= 1:
+                target = {2: 0.10, 3: 0.90}
+                ramp_h = 5.0
+            elif tailoring_slight_count >= 2:
+                target = {2: 0.26, 3: 0.74}
+                ramp_h = 3.0
+            else:
+                target = {2: 0.30, 3: 0.70}
+                ramp_h = 3.0
+        if target is not None:
+            if duration_hours <= 0:
+                alpha = 1.0
+            elif duration_hours <= ramp_h:
+                alpha = 0.5 * (duration_hours / ramp_h)
+            else:
+                alpha = 1.0 - 0.5 * (ramp_h / duration_hours)
+            probs = {
+                b: (1.0 - alpha) * order_probs[b] + alpha * target[b]
+                for b in order_probs
+            }
+
+    if has_closure or has_jaye_naive:
+        exp_base_hours = 2.4
+    elif has_pepe:
+        exp_base_hours = 4.5
+    else:
+        exp_base_hours = sum(p * base_hours[bars] for bars, p in probs.items())
+
+    innate_tp_eff = float(n)
+    cc_tp_eff = 0.0
+    if tok is not None:
+        cc_tp_eff += tok.cc_global_tp_eff
+        if n == 3 and all(op.nation_id == "kjerag" for op in operators):
+            cc_tp_eff += tok.cc_kjerag_3op_tp_eff
+
+    # Analytical shift-length average for Jaye E0/E1+
+    non_jaye_eff = total_static + sum(var_eff) + cc_tp_eff + innate_tp_eff
+    jaye_eff_bonus = 0.0
+    if not has_whispers:
+        if has_jaye_e0_diff and has_jaye_e1_count:
+            # 4*(L - k) + 4*k = 4*L independent of queued order count k
+            jaye_eff_bonus = 4.0 * float(effective_order_limit)
+        elif has_jaye_e0_diff:
+            jaye_eff_bonus = time_avg_jaye_e0_bonus(
+                non_jaye_eff, effective_order_limit, exp_base_hours, duration_hours
+            )
+        elif has_jaye_e1_count:
+            jaye_eff_bonus = 4.0 * float(effective_order_limit) - time_avg_jaye_e0_bonus(
+                non_jaye_eff, effective_order_limit, exp_base_hours, duration_hours
+            )
+
+    # Compute final Trading Post efficiency (innate +1%/op is exempt from Whispers zero-out)
+    if has_whispers:
+        # Whispers zeroes out efficiency contributed by all other operators, grants +45% per other operator
+        total_efficiency = 45.0 * max(0, n - 1) + cc_tp_eff + innate_tp_eff
+    else:
+        total_efficiency = total_static + sum(var_eff) + jaye_eff_bonus + cc_tp_eff + innate_tp_eff
 
     if has_pepe:
         # Special Exclusive Orders: 0 Pure Gold -> 1,000 LMD, fixed 4.5 hr, unaffected by efficiency
@@ -1164,7 +1228,6 @@ def evaluate_trading_post(
         # Closure's Special Order: 2 Pure Gold -> 1,200 LMD, base 2.4 hr, affected by efficiency
         exp_gold = 2.0
         exp_lmd = 1200.0
-        exp_base_hours = 2.4
         speed_mult = max(0.1, 1.0 + total_efficiency / 100.0)
         orders_per_hour = speed_mult / exp_base_hours
         lmd_per_hour = orders_per_hour * exp_lmd
@@ -1173,29 +1236,13 @@ def evaluate_trading_post(
         # All orders become 2-gold orders (2.4 hr base)
         exp_gold = 2.0
         exp_lmd = 2.0 * lmd_per_gold
-        exp_base_hours = base_hours[2]
         speed_mult = max(0.1, 1.0 + total_efficiency / 100.0)
         orders_per_hour = speed_mult / exp_base_hours
         lmd_per_hour = orders_per_hour * exp_lmd
         gold_consumed_per_hour = orders_per_hour * exp_gold
     else:
-        # Apply tailoring distribution shift (when Proviso isn't already forcing >=4 bars)
-        probs = dict(order_probs)
-        if tailoring_tier > 0 and not (has_proviso_law and proviso_extra_gold > 0):
-            shift = 0.08 if tailoring_tier == 1 else 0.16
-            if level == 3:
-                take2 = min(probs[2], shift)
-                probs[2] -= take2
-                probs[4] += take2 * 0.65
-                probs[3] += take2 * 0.35
-            elif level == 2:
-                take2 = min(probs[2], shift)
-                probs[2] -= take2
-                probs[3] += take2
-
         exp_gold = 0.0
         exp_lmd = 0.0
-        exp_base_hours = 0.0
         for bars, p in probs.items():
             traded_bars = bars
             is_defaulted = has_proviso_law and bars < 4
@@ -1207,7 +1254,6 @@ def evaluate_trading_post(
                 order_lmd += investment_bonus_lmd
             exp_gold += p * traded_bars
             exp_lmd += p * order_lmd
-            exp_base_hours += p * base_hours[bars]
 
         speed_mult = max(0.1, 1.0 + total_efficiency / 100.0)
         orders_per_hour = speed_mult / exp_base_hours
@@ -1266,6 +1312,7 @@ def evaluate_factory(
 
     cap_mod_by_idx = [0] * n
     static_op_prod_by_idx = [0.0] * n  # Non-time-varying productivity per operator
+    waai_fu_excluded_by_idx = [0.0] * n  # CC faction buffs excluded from Waai Fu (Flametail, Viviana)
     time_avg_op_prod_by_idx = [0.0] * n  # Time-averaged ramp/decay productivity per operator
     time_varying_specs: list[tuple[int, str, tuple[Any, ...]]] = []
     facility_prod_bonus = 0.0   # Facility-count productivity (exempt from zero-out)
@@ -1357,17 +1404,22 @@ def evaluate_factory(
                 time_varying_specs.append((idx, "totter", (drains[idx], has_blizzard)))
                 continue
             elif bid == "manu_prod_cost_min[001]":
-                if duration_hours >= 12.0:
-                    eff += 10.0
+                if duration_hours > 12.0:
+                    time_avg_op_prod_by_idx[idx] += 10.0 * (duration_hours - 12.0) / duration_hours
+                    time_varying_specs.append((idx, "step_after", (12.0, 10.0)))
+                continue
 
             static_op_prod_by_idx[idx] += eff
 
         # Full-base cross-facility Factory modifiers
         if tok is not None:
             if op.group_id == "pinus":
-                static_op_prod_by_idx[idx] += tok.cc_pinus_gold_eff if product == "F_GOLD" else tok.cc_pinus_exp_eff
+                pinus_delta = tok.cc_pinus_gold_eff if product == "F_GOLD" else tok.cc_pinus_exp_eff
+                static_op_prod_by_idx[idx] += pinus_delta
+                waai_fu_excluded_by_idx[idx] += pinus_delta
             if op.name in KNIGHT_OPERATOR_NAMES:
                 static_op_prod_by_idx[idx] += tok.cc_knight_fac_eff
+                waai_fu_excluded_by_idx[idx] += tok.cc_knight_fac_eff
             if op.group_id == "blacksteel":
                 static_op_prod_by_idx[idx] += tok.cc_blacksteel_fac_eff
             for sk in op.factory_skills:
@@ -1450,11 +1502,11 @@ def evaluate_factory(
         op_prod_by_idx = [static_op_prod_by_idx[i] + time_avg_op_prod_by_idx[i] for i in range(n)]
         # Resolve Waai Fu (Cooperative Will): +5% per 5% other operator productivity, max +40%
         if waai_fu_indices:
-            base_sum = sum(op_prod_by_idx)
+            base_sum = sum(op_prod_by_idx[i] - waai_fu_excluded_by_idx[i] for i in range(n))
             for wf_idx in waai_fu_indices:
                 other_tv = [spec for spec in time_varying_specs if spec[0] != wf_idx]
                 if not other_tv or duration_hours <= 0:
-                    other_prod = base_sum - op_prod_by_idx[wf_idx]
+                    other_prod = base_sum - (op_prod_by_idx[wf_idx] - waai_fu_excluded_by_idx[wf_idx])
                     if other_prod > 0:
                         op_prod_by_idx[wf_idx] += min(40.0, float(int(other_prod // 5.0)) * 5.0)
                 else:
@@ -1465,6 +1517,10 @@ def evaluate_factory(
                             for h in range(1, int(math.ceil(duration_hours))):
                                 if 0.0 < float(h) < duration_hours:
                                     bps.add(float(h))
+                        elif kind == "step_after":
+                            threshold_h, _bonus_val = params
+                            if 0.0 < threshold_h < duration_hours:
+                                bps.add(threshold_h)
                         elif kind == "totter":
                             d_rate, _has_bliz = params
                             if d_rate > 1e-9:
@@ -1473,7 +1529,11 @@ def evaluate_factory(
                                     if 0.0 < t_cross < duration_hours:
                                         bps.add(t_cross)
                     sorted_bps = sorted(bps)
-                    other_static = sum(static_op_prod_by_idx[i] for i in range(n) if i != wf_idx)
+                    other_static = sum(
+                        static_op_prod_by_idx[i] - waai_fu_excluded_by_idx[i]
+                        for i in range(n)
+                        if i != wf_idx
+                    )
                     weighted_wf = 0.0
                     for a, b in zip(sorted_bps, sorted_bps[1:]):
                         if b - a <= 1e-9:
@@ -1485,6 +1545,10 @@ def evaluate_factory(
                                 s_eff, step_eff, m_eff = params
                                 hour_idx = int(math.floor(t_mid))
                                 other_inst += min(m_eff, s_eff + hour_idx * step_eff)
+                            elif kind == "step_after":
+                                threshold_h, bonus_val = params
+                                if t_mid >= threshold_h:
+                                    other_inst += bonus_val
                             elif kind == "totter":
                                 d_rate, has_bliz = params
                                 m_lost = t_mid * d_rate
@@ -1497,10 +1561,11 @@ def evaluate_factory(
                     op_prod_by_idx[wf_idx] += weighted_wf / duration_hours
         total_op_prod = sum(op_prod_by_idx)
 
-    total_efficiency = total_op_prod + facility_prod_bonus
+    innate_fac_eff = float(n)
+    total_efficiency = total_op_prod + facility_prod_bonus + innate_fac_eff
     if tok is not None:
         total_efficiency += tok.cc_global_fac_eff
-        if product == "F_GOLD":
+        if product == "F_GOLD" and not has_zero_others:
             total_efficiency += tok.cc_global_gold_eff
     effective_capacity = max(1, base_cap + sum(cap_mod_by_idx))
     mult = max(0.1, 1.0 + total_efficiency / 100.0)
@@ -1551,7 +1616,7 @@ def evaluate_shift(
 
     for tp in config["facilities"]["trading_posts"]:
         ops = assignments.get(tp["id"], ())
-        rooms[tp["id"]] = evaluate_trading_post(tp, ops, base_ctx, config)
+        rooms[tp["id"]] = evaluate_trading_post(tp, ops, base_ctx, config, duration_hours=duration_hours)
 
     for fac in config["facilities"]["factories"]:
         ops = assignments.get(fac["id"], ())
@@ -1674,8 +1739,8 @@ def evaluate_office(
             elif oinfo.special_tag == "kaltsit_alt_elite_facs":
                 speed_pct += 4.0 * min(5, base_ctx.num_elite_facilities)
         drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_other_room_drain_mod), 6))
-    speed_pct += tok.cc_hire_speed_pct
-    if tok.cc_saileach_hire_active and (speed_pct + 5.0) < 30.0:
+    speed_pct += (5.0 if n > 0 else 0.0) + tok.cc_hire_speed_pct
+    if tok.cc_saileach_hire_active and n > 0 and speed_pct < 30.0:
         speed_pct += 20.0
     return RoomEvaluation(
         facility_id=facility["id"],
@@ -1867,7 +1932,7 @@ def evaluate_full_shift(
     weights = config["economics"]["weights"]
 
     for tp in facs["trading_posts"]:
-        rooms[tp["id"]] = evaluate_trading_post(tp, assignments.get(tp["id"], ()), base_ctx, config)
+        rooms[tp["id"]] = evaluate_trading_post(tp, assignments.get(tp["id"], ()), base_ctx, config, duration_hours=duration_hours)
     for fac in facs["factories"]:
         rooms[fac["id"]] = evaluate_factory(fac, assignments.get(fac["id"], ()), base_ctx, config, duration_hours=duration_hours)
 
