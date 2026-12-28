@@ -235,9 +235,9 @@ class BaseOptimizerTests(unittest.TestCase):
         aroma = _make_op(self.db, "Aroma", elite=2)  # Routine Cleaning: +2%/hr up to +20%
         ctx = build_base_context({}, self.config)
 
-        # Over 5.0 hr: Aroma gives 2,4,6,8,10% (avg 6%); Waai Fu gives 0,0,5,5,10% (avg 4%) + 2% innate => total 12%
+        # Over 5.0 hr: Aroma gives 0,2,4,6,8% (avg 4%); Waai Fu gives 0,0,0,5,5% (avg 2%) + 2% innate => total 8%
         ev = evaluate_factory(self.fac_exp, (waai_fu, aroma), ctx, self.config, duration_hours=5.0)
-        self.assertAlmostEqual(ev.efficiency_pct, 12.0, places=4)
+        self.assertAlmostEqual(ev.efficiency_pct, 8.0, places=4)
 
     def test_balanced_gold_mode_no_double_counting(self) -> None:
         roster_names = [

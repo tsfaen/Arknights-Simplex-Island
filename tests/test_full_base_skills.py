@@ -402,17 +402,24 @@ class FullBaseSkillsTests(unittest.TestCase):
         lee = _make_op(self.db, "Lee")
 
         # 3 ops in CC -> base drain = 1.0 - 0.15 = 0.85
-        # Ling strips Chongyue's +0.5 penalty (NOT Dusk's -0.5 recovery!)
-        # Dusk also has -0.05 cc_all_drain_mod -> base 0.80
-        # Wait: Ling=0.80, Chongyue=0.80, Dusk=max(0, 0.80 - 0.50)=0.30
+        # Ling makes ALL Sui siblings in CC ignore both self and CC drain modifiers
+        # (including Dusk's +0.5 self MD and -0.05 CC-all mod)
         ev = evaluate_full_shift({"control": (ling, chongyue, dusk)}, self.cfg_252)
-        self.assertAlmostEqual(ev.rooms["control"].drains_per_hour[0], 0.80)
-        self.assertAlmostEqual(ev.rooms["control"].drains_per_hour[1], 0.80)
-        self.assertAlmostEqual(ev.rooms["control"].drains_per_hour[2], 0.30)
+        self.assertAlmostEqual(ev.rooms["control"].drains_per_hour[0], 0.85)
+        self.assertAlmostEqual(ev.rooms["control"].drains_per_hour[1], 0.85)
+        self.assertAlmostEqual(ev.rooms["control"].drains_per_hour[2], 0.85)
 
-        # Hung + Lee (2 LDA ops in CC): base(2)=0.90, Hung gives -0.20*2 = -0.40 -> 0.50
-        ev2 = evaluate_full_shift({"control": (hung, lee)}, self.cfg_252)
-        self.assertAlmostEqual(ev2.rooms["control"].drains_per_hour[0], 0.50)
+        # Without Ling, Dusk's skill is +0.5 self MD (and -0.05 CC-all) -> base(1)=0.95 - 0.05 + 0.50 = 1.40
+        ev_dusk = evaluate_full_shift({"control": (dusk,)}, self.cfg_252)
+        self.assertAlmostEqual(ev_dusk.rooms["control"].drains_per_hour[0], 1.40)
+
+        # Hung + Lee + non-LDA filler (2 LDA ops, 3 total in CC): base(3)=0.85
+        # Hung gives -0.05*2 = -0.10 to all CC ops, plus -0.20*2 = -0.40 only to LDA ops
+        filler = _make_op(self.db, "12F", elite=0)
+        ev2 = evaluate_full_shift({"control": (hung, lee, filler)}, self.cfg_252)
+        self.assertAlmostEqual(ev2.rooms["control"].drains_per_hour[0], 0.35)
+        self.assertAlmostEqual(ev2.rooms["control"].drains_per_hour[1], 0.35)
+        self.assertAlmostEqual(ev2.rooms["control"].drains_per_hour[2], 0.75)
 
     def test_gladiia_counts_non_dorm_abyssal_hunters(self) -> None:
         gladiia = _make_op(self.db, "Gladiia")
@@ -457,16 +464,31 @@ class FullBaseSkillsTests(unittest.TestCase):
         silverash = _make_op(self.db, "SilverAsh")
         degen = _make_op(self.db, "Degenbrecher")
 
-        # 2-op TP: SA(+4 +6 = +10), Degen(-6, +6 => pos_limit_mod = +6)
-        # Sum of positive limit mods = 16 -> Champion's Bearing = (16 // 5) * 25 = +75%
-        # (If incorrectly netted first, Degen would be 0 and sum would be 10 -> +50%!)
+        # 2-op TP: SA(+4 +6 = +10), Degen(net -6 +6 = 0; Champion's Bearing counts other_limit_pos = 10)
+        # Champion's Bearing = (10 // 5) * 25 = +50%
         ev = evaluate_full_shift(
             {"control": (gnosis,), "tp_1": (silverash, degen)},
             self.cfg_252,
         )
-        # Eff: (20-15) + (25-15) + 75 + 2% innate = 92%
-        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 92.0)
+        # Eff: (20-15) + (25-15) + 50 + 2% innate = 67%
+        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 67.0)
         self.assertEqual(ev.rooms["tp_1"].effective_order_limit, 10 + 10)
+
+        # Swire Alter + SilverAsh + Degen (Gnosis in CC): 60 + 5 + 60 = 125% + 3% innate = 128%
+        swire_alt = _make_op(self.db, "Swire the Elegant Wit", elite=2)
+        ev_sw = evaluate_full_shift(
+            {"control": (gnosis,), "tp_1": (swire_alt, silverash, degen)},
+            self.cfg_252,
+        )
+        self.assertAlmostEqual(ev_sw.rooms["tp_1"].efficiency_pct, 128.0)
+
+        # Jaye E1 + SilverAsh + Degen (Gnosis in CC): 5 + 60 + 56 = 121% + 3% innate = 124%
+        jaye = _make_op(self.db, "Jaye", elite=1)
+        ev_jy = evaluate_full_shift(
+            {"control": (gnosis,), "tp_1": (jaye, silverash, degen)},
+            self.cfg_252,
+        )
+        self.assertAlmostEqual(ev_jy.rooms["tp_1"].efficiency_pct, 124.0)
 
     def test_closure_and_pepe_special_orders(self) -> None:
         closure = _make_op(self.db, "Closure")
@@ -1172,6 +1194,88 @@ class FullBaseSkillsTests(unittest.TestCase):
         # tp_factory mode (evaluate_shift without CC) remains untouched at 0.90/hr for Lv.3 FAC
         ev_tf = evaluate_shift({"fac_4": (vermeil, f2, f3)}, self.cfg_252)
         self.assertAlmostEqual(ev_tf.rooms["fac_4"].drains_per_hour[1], 0.90)
+
+    def test_lemuen_exusiai_alter_and_hoederer_ines_w(self) -> None:
+        lemuen = _make_op(self.db, "Lemuen", elite=2)
+        exu_alt = _make_op(self.db, "Exusiai the New Covenant", elite=2)
+        hoederer = _make_op(self.db, "Hoederer", elite=2)
+        ines = _make_op(self.db, "Ines", elite=2)
+        w_op = _make_op(self.db, "W", elite=2)
+
+        # Exusiai the New Covenant has primary nationId='lungmen' (subPower=['laterano'] does not apply to base skills).
+        # Lemuen (+20% +25% with Exusiai Alter) + Exusiai Alter (+15%*1 for Lemuen) + 2% innate = 62%
+        ev_lem = evaluate_full_shift({"tp_1": (lemuen, exu_alt)}, self.cfg_252)
+        self.assertAlmostEqual(ev_lem.rooms["tp_1"].efficiency_pct, 62.0)
+
+        # Adding a second primary-Laterano operator (Ambriel E1: +30%) triggers +15%*2 for Exusiai Alter -> 108%
+        ambriel = _make_op(self.db, "Ambriel", elite=1)
+        ev_lem3 = evaluate_full_shift({"tp_1": (lemuen, exu_alt, ambriel)}, self.cfg_252)
+        self.assertAlmostEqual(ev_lem3.rooms["tp_1"].efficiency_pct, 108.0)
+
+        # Hoederer E2: +30% base, +5% Ines, +5% W (each in non-Dorm rooms) + 1% innate
+        ev_h0 = evaluate_full_shift({"tp_1": (hoederer,)}, self.cfg_252)
+        self.assertAlmostEqual(ev_h0.rooms["tp_1"].efficiency_pct, 31.0)
+        ev_hi = evaluate_full_shift({"tp_1": (hoederer,), "reception": (ines,)}, self.cfg_252)
+        self.assertAlmostEqual(ev_hi.rooms["tp_1"].efficiency_pct, 36.0)
+        ev_hiw = evaluate_full_shift({"tp_1": (hoederer,), "reception": (ines,), "control": (w_op,)}, self.cfg_252)
+        self.assertAlmostEqual(ev_hiw.rooms["tp_1"].efficiency_pct, 41.0)
+
+    def test_jessica_alter_excluded_from_blacksteel_count(self) -> None:
+        jessica_alt = _make_op(self.db, "Jessica the Liberated", elite=2)
+        almond = _make_op(self.db, "Almond", elite=2)
+        jessica = _make_op(self.db, "Jessica", elite=0)
+
+        # Only Almond counts as BSW when Jessica Alter is in CC (1, not 2)
+        ev = evaluate_full_shift({"control": (jessica_alt,), "fac_1": (almond,)}, self.cfg_252)
+        self.assertEqual(ev.tokens.blacksteel_in_base, 1)
+        # Almond: +25% + 2%*1 BSW + 5% CC BSW + 1% innate = 33%
+        self.assertAlmostEqual(ev.rooms["fac_1"].efficiency_pct, 33.0)
+
+        # Base Jessica IS counted (Almond + Jessica = 2)
+        ev2 = evaluate_full_shift({"control": (jessica_alt,), "fac_1": (almond, jessica)}, self.cfg_252)
+        self.assertEqual(ev2.tokens.blacksteel_in_base, 2)
+
+    def test_aroma_ramp_starts_at_zero_and_nyamu_clue_stacking(self) -> None:
+        aroma = _make_op(self.db, "Aroma", elite=2)
+        nyamu = _make_op(self.db, "Nyamu Yūtenji", elite=2)
+        sakiko = _make_op(self.db, "Sakiko Togawa", elite=2)
+
+        # Aroma 12h avg: 25% + avg(0,2,4,6,8,10,12,14,16,18,20,20) = 25% + 10.8333% = 35.8333% + 1% innate
+        ev_ar = evaluate_full_shift({"fac_1": (aroma,)}, self.cfg_252, duration_hours=12.0)
+        self.assertAlmostEqual(ev_ar.rooms["fac_1"].efficiency_pct, 36.833, places=3)
+
+        # Nyamu alone: +5% RR; Nyamu + Sakiko in CC: +10% RR
+        ev_n0 = evaluate_full_shift({"control": (nyamu,)}, self.cfg_252)
+        self.assertAlmostEqual(ev_n0.tokens.cc_clue_speed_pct, 5.0)
+        ev_n1 = evaluate_full_shift({"control": (nyamu, sakiko)}, self.cfg_252)
+        self.assertAlmostEqual(ev_n1.tokens.cc_clue_speed_pct, 10.0)
+
+    def test_snowsant_excludes_mr_nothing_and_lv2_tailoring_with_proviso(self) -> None:
+        snowsant = _make_op(self.db, "Snowsant", elite=2)
+        mr_nothing = _make_op(self.db, "Mr. Nothing", elite=2)
+        proviso = _make_op(self.db, "Proviso", elite=2)
+        bibeak = _make_op(self.db, "Bibeak", elite=2)
+        filler = _make_op(self.db, "12F", elite=0)
+
+        # Snowsant MUST NOT copy Mr. Nothing's Worldly Plight efficiency
+        dorm_ops = tuple(_make_op(self.db, n, elite=0) for n in ("12F", "Yato", "Noir Corne", "Durin", "Rangers"))
+        ev_sn = evaluate_full_shift({"tp_1": (snowsant, mr_nothing), "dorm_1": dorm_ops}, self.cfg_252)
+        # WP = 5 (from Mr. Nothing + 5 dorm ops), Snowsant copies 0% + 2% innate = 7%
+        self.assertAlmostEqual(ev_sn.rooms["tp_1"].efficiency_pct, 7.0)
+
+        # Lv.2 TP: Proviso + Bibeak (tailoring introduces 4-gold orders Proviso cannot manipulate)
+        # yields lower LMD/hr than Proviso + neutral filler over 12h
+        cfg_lv2_tp = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[3, 3],
+            exp_levels=[3, 3],
+            power_levels=[3, 3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        ev_plain = evaluate_full_shift({"tp_1": (proviso, filler)}, cfg_lv2_tp, duration_hours=12.0)
+        ev_tailor = evaluate_full_shift({"tp_1": (proviso, bibeak)}, cfg_lv2_tp, duration_hours=12.0)
+        self.assertLess(ev_tailor.rooms["tp_1"].lmd_per_hour, ev_plain.rooms["tp_1"].lmd_per_hour)
 
 
 if __name__ == "__main__":

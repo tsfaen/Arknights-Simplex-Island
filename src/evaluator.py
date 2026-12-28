@@ -364,7 +364,10 @@ def _compute_cc_drains_internal(
             elif tag == "gnosis_cc_rec":
                 cc_all_mod -= 0.05 * kjerag_cc
             elif tag == "hung_lda_cc_rec":
-                cc_all_mod -= 0.20 * lda_cc
+                cc_all_mod -= 0.05 * lda_cc
+                for j, other in enumerate(cc_ops):
+                    if other.team_id == "lee":
+                        self_mods[j] -= 0.20 * lda_cc
             elif tag == "chen_lgd_cc_rec":
                 cc_all_mod -= 0.05 * lgd_cc
             elif tag == "rosa_ursus_cc_rec":
@@ -411,8 +414,11 @@ def _compute_cc_drains_internal(
                 self_mods[idx] += info.self_drain_mod
 
     drains: list[float] = []
-    for idx in range(n):
-        d = max(0.0, base_drain + cc_all_mod + self_mods[idx])
+    for idx, op in enumerate(cc_ops):
+        if has_ling_reset and op.group_id == "sui":
+            d = max(0.0, base_drain)
+        else:
+            d = max(0.0, base_drain + cc_all_mod + self_mods[idx])
         drains.append(round(d, 6))
     return (tuple(drains), max(drains))
 
@@ -577,8 +583,8 @@ def build_full_base_context(
                     monster_meal += d_lv
 
     # Base-wide faction counts (non-dorm / full base excluding assistants & activity rooms)
-    # Alters do not count as Rhine Lab or Abyssal Hunter for base-wide faction count skills.
-    blacksteel_in_base = sum(1 for op in all_assigned_ops if op.group_id == "blacksteel")
+    # Alters do not count as Blacksteel Worldwide, Rhine Lab, or Abyssal Hunter for base-wide faction count skills.
+    blacksteel_in_base = sum(1 for op in all_assigned_ops if op.group_id == "blacksteel" and not is_alter_operator(op.char_id))
     rhine_in_base = sum(1 for op in all_assigned_ops if op.group_id == "rhine" and not is_alter_operator(op.char_id))
     durin_in_base = sum(1 for op in all_assigned_ops if op.name in DURIN_OPERATOR_NAMES)
     minos_in_base = sum(1 for op in all_assigned_ops if op.nation_id == "minos")
@@ -782,6 +788,7 @@ def build_full_base_context(
     cc_saileach_hire_active = False
     cc_clue_speed_strongest = 0.0
     cc_clue_speed_extra = 0.0
+    nyamu_clue_pct = 0.0
     cc_ines_clue_speed_pct = 0.0
     gladiia_cc_active = False
     gladiia_cc_rate = 0.0
@@ -865,8 +872,11 @@ def build_full_base_context(
                 cc_clue_speed_strongest = max(cc_clue_speed_strongest, float(min(25, 5 * minos_in_base)))
             elif tag == "zima_alt_ursus_clue":
                 cc_clue_speed_extra += 10.0 * ursus_in_reception
-            elif tag in ("nyamu_passion", "nyamu_sakiko_drain"):
-                cc_clue_speed_strongest = max(cc_clue_speed_strongest, 5.0)
+            elif tag == "nyamu_passion":
+                nyamu_clue_pct += 5.0
+            elif tag == "nyamu_sakiko_drain" and "Sakiko Togawa" in cc_names:
+                nyamu_clue_pct += 5.0
+    cc_clue_speed_strongest = max(cc_clue_speed_strongest, nyamu_clue_pct)
 
     # Order Flow Visualization (Pure Gold lines)
     # Kirara (trade_ord_line_gold) counts only actual Gold Factories, not Pozëmka's Durin lines
@@ -982,8 +992,8 @@ def evaluate_trading_post(
 
     # Per-operator static order efficiency and order-limit contributions
     static_eff = [0.0] * n
+    snowsant_excluded_eff = [0.0] * n
     limit_mod = [0] * n
-    pos_limit_mod = [0] * n
     shared_eff_bonus = [0.0] * n
 
     has_whispers = False
@@ -1006,27 +1016,22 @@ def evaluate_trading_post(
             eff = sk.base_efficiency
 
             if bid in TRADING_ORDER_LIMIT_MODS:
-                delta = TRADING_ORDER_LIMIT_MODS[bid]
-                limit_mod[idx] += delta
-                if delta > 0:
-                    pos_limit_mod[idx] += delta
+                limit_mod[idx] += TRADING_ORDER_LIMIT_MODS[bid]
             if bid in ("trade_ord_limit&trade&lv[000]", "trade_ord_limit&trade&lv[001]"):
                 limit_mod[idx] += level
-                pos_limit_mod[idx] += level
             elif bid == "trade_ord_limit&cost_P[000]" and "Texas" in op_names:
                 limit_mod[idx] += 2
-                pos_limit_mod[idx] += 2
             elif bid == "trade_ord_limit&cost_P[001]" and "Texas" in op_names:
                 limit_mod[idx] += 4
-                pos_limit_mod[idx] += 4
             elif bid == "trade_ord_limit&cost_P[020]" and "Vigil" in op_names:
                 limit_mod[idx] += 2
-                pos_limit_mod[idx] += 2
 
             # Conditional static efficiency additions
             if bid == "trade_ord_spd&cost_P[000]" and "Lappland" in op_names:
                 eff += 65.0
-            elif bid == "trade_ord_spd&multiPar[100]" and "Exusiai" in op_names:
+            elif bid == "trade_ord_spd&multiPar[100]" and (
+                "Exusiai" in op_names or "Exusiai the New Covenant" in op_names
+            ):
                 eff += 25.0
             elif bid == "trade_ord_spd&par[001]" and glasgow_count > 0:
                 eff += 10.0
@@ -1048,10 +1053,11 @@ def evaluate_trading_post(
                 eff += 5.0 * base_ctx.total_gold_production_lines
             elif bid == "trade_ord_par&per[000]" and "Ines" in base_ctx.stationed_names:
                 eff += 5.0
-            elif bid == "trade_ord_par&per[001]" and (
-                "Ines" in base_ctx.stationed_names or "W" in base_ctx.stationed_names
-            ):
-                eff += 5.0
+            elif bid == "trade_ord_par&per[001]":
+                if "Ines" in base_ctx.stationed_names:
+                    eff += 5.0
+                if "W" in base_ctx.stationed_names:
+                    eff += 5.0
             elif bid == "trade_ord_spd_ext[000]" and "Ulpianus" in base_ctx.stationed_names:
                 eff += 5.0
             elif bid == "trade_ord_spd_ext[001]" and "Ulpianus" in base_ctx.stationed_names:
@@ -1113,16 +1119,12 @@ def evaluate_trading_post(
             if op.nation_id == "kjerag":
                 static_eff[idx] += tok.cc_kjerag_tp_eff
                 limit_mod[idx] += tok.cc_kjerag_tp_limit
-                if tok.cc_kjerag_tp_limit > 0:
-                    pos_limit_mod[idx] += tok.cc_kjerag_tp_limit
             if op.group_id == "glasgow":
                 static_eff[idx] += tok.cc_glasgow_tp_eff
             if op.nation_id == "siracusa":
                 static_eff[idx] += tok.cc_siracusa_tp_eff
             if op.name == "Hoederer":
                 limit_mod[idx] += tok.cc_hoederer_tp_limit
-                if tok.cc_hoederer_tp_limit > 0:
-                    pos_limit_mod[idx] += tok.cc_hoederer_tp_limit
             for sk in op.trading_skills:
                 bid = sk.buff_id
                 if bid == "trade_ord_spd&dorm&lv[000]":
@@ -1139,7 +1141,9 @@ def evaluate_trading_post(
                     total_sr = tok.perception_info + tok.soundless_resonance
                     static_eff[idx] += float(total_sr // 2)
                 elif bid == "trade_ord_spd_bd_n2[000]":
-                    static_eff[idx] += float(tok.worldly_plight)
+                    wp_eff = float(tok.worldly_plight)
+                    static_eff[idx] += wp_eff
+                    snowsant_excluded_eff[idx] += wp_eff
                 elif bid == "trade_ord_spd&limit&bd[000]":
                     static_eff[idx] += 3.0 * tok.felvine
                 elif bid == "trade_ord_spd_bd[100]":
@@ -1152,23 +1156,23 @@ def evaluate_trading_post(
             static_eff[idx] += total_shared - shared_eff_bonus[idx]
 
     # Resolve variable scaling skills (Investment Solicitations, Heavenly Reward, Champion's Bearing)
+    pos_limit_mod = [max(0, m) for m in limit_mod]
     total_static = sum(static_eff)
     total_limit_bonus = sum(limit_mod)
 
     var_eff = [0.0] * n
     for idx, sk in variable_skills:
         bid = sk.buff_id
-        other_eff = total_static - static_eff[idx]
+        other_eff_for_snowsant = sum(static_eff[j] - snowsant_excluded_eff[j] for j in range(n) if j != idx)
         other_limit_pos = sum(pos_limit_mod[j] for j in range(n) if j != idx)
         if bid == "trade_ord_spd_variable[000]":
             var_eff[idx] += 4.0 * other_limit_pos
         elif bid == "trade_ord_spd_variable2[000]":
-            var_eff[idx] += min(25.0, float(int(other_eff // 5.0)) * 5.0)
+            var_eff[idx] += min(25.0, float(int(other_eff_for_snowsant // 5.0)) * 5.0)
         elif bid == "trade_ord_spd_variable2[001]":
-            var_eff[idx] += min(35.0, float(int(other_eff // 5.0)) * 5.0)
+            var_eff[idx] += min(35.0, float(int(other_eff_for_snowsant // 5.0)) * 5.0)
         elif bid == "trade_ord_spd_variable3[000]":
-            all_limit_pos = sum(pos_limit_mod)
-            var_eff[idx] += min(100.0, float(all_limit_pos // 5) * 25.0)
+            var_eff[idx] += min(100.0, float(other_limit_pos // 5) * 25.0)
 
     # Jaye's order-limit penalty (computed before Jaye efficiency bonus)
     jaye_limit_penalty = 0
@@ -1204,14 +1208,19 @@ def evaluate_trading_post(
                 target = {2: 0.15, 3: 0.30, 4: 0.55}
                 ramp_h = 3.0
         elif level == 2 and (tailoring_high_count > 0 or tailoring_slight_count > 0):
+            # Tailoring/Handicrafts can generate 4-gold orders even in a Lv.2 TP
+            if 4 not in base_hours:
+                base_hours[4] = float(config["economics"]["trading_post_base"]["3"]["base_hours"]["4"])
+            if 4 not in order_probs:
+                order_probs[4] = 0.0
             if tailoring_high_count >= 1:
-                target = {2: 0.10, 3: 0.90}
+                target = {2: 0.05, 3: 0.10, 4: 0.85}
                 ramp_h = 5.0
             elif tailoring_slight_count >= 2:
-                target = {2: 0.26, 3: 0.74}
+                target = {2: 0.13, 3: 0.22, 4: 0.65}
                 ramp_h = 3.0
             else:
-                target = {2: 0.30, 3: 0.70}
+                target = {2: 0.15, 3: 0.30, 4: 0.55}
                 ramp_h = 3.0
         if target is not None:
             if duration_hours <= 0:
@@ -1438,8 +1447,8 @@ def evaluate_factory(
                 time_varying_specs.append((idx, "ramp", (15.0, 2.0, 25.0)))
                 continue
             elif bid == "manu_prod_spd_addition[100]":
-                time_avg_op_prod_by_idx[idx] += time_avg_linear_ramp(2.0, 2.0, 20.0, duration_hours)
-                time_varying_specs.append((idx, "ramp", (2.0, 2.0, 20.0)))
+                time_avg_op_prod_by_idx[idx] += time_avg_linear_ramp(0.0, 2.0, 20.0, duration_hours)
+                time_varying_specs.append((idx, "ramp", (0.0, 2.0, 20.0)))
                 continue
             elif bid == "manu_prod_spd_reduce[000]":
                 has_blizzard = any(s.buff_id == "manu_prod_spd_addition&cost[000]" for s in op.factory_skills)
@@ -1463,7 +1472,7 @@ def evaluate_factory(
             if op.name in KNIGHT_OPERATOR_NAMES:
                 static_op_prod_by_idx[idx] += tok.cc_knight_fac_eff
                 waai_fu_excluded_by_idx[idx] += tok.cc_knight_fac_eff
-            if op.group_id == "blacksteel":
+            if op.group_id == "blacksteel" and not is_alter_operator(op.char_id):
                 static_op_prod_by_idx[idx] += tok.cc_blacksteel_fac_eff
             for sk in op.factory_skills:
                 if not skill_applies_to_product(sk.targets, product):
@@ -1844,7 +1853,9 @@ def evaluate_reception(
                 clue_pct += 2.0 * tok.monster_meal
             elif tag == "chen_alter_wp":
                 clue_pct += float(tok.worldly_plight // 10)
-            elif tag == "surfer_blacksteel" and sum(1 for o in operators if o.group_id == "blacksteel") >= 2:
+            elif tag == "surfer_blacksteel" and sum(
+                1 for o in operators if o.group_id == "blacksteel" and not is_alter_operator(o.char_id)
+            ) >= 2:
                 clue_pct += 20.0 if sk.buff_id == "meet_spd&sami[110]" else 15.0
                 if sk.buff_id == "meet_spd&sami[100]":
                     d_mod += 0.5

@@ -438,7 +438,7 @@ def parse_control_skill(sk: ActiveSkill) -> ControlSkillInfo:
         cc_all_drain_mod = -0.05
         special_tag = "dusk_wp"
     elif bid == "control_mp_cost&bd2[000]":
-        self_drain_mod = -0.5
+        self_drain_mod = 0.5
         special_tag = "dusk_pi"
     elif bid == "control_mp_cost&faction[990]":
         special_tag = "rainbow_cc_rec"

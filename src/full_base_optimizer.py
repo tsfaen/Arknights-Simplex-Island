@@ -942,7 +942,7 @@ def _is_stage1_special_operator(
             return True
         if tokens.cc_knight_fac_eff > 0 and op.name in KNIGHT_OPERATOR_NAMES:
             return True
-        if tokens.cc_blacksteel_fac_eff > 0 and op.group_id == "blacksteel":
+        if tokens.cc_blacksteel_fac_eff > 0 and op.group_id == "blacksteel" and not is_alter_operator(op.char_id):
             return True
         if tokens.wild_mane_fac_eff > 0 and op.name == "Wild Mane":
             return True
@@ -998,7 +998,7 @@ def _skill_structure_synergy_bonus(
         if tokens.cc_kjerag_tp_limit > 0 and op.nation_id == "kjerag":
             bonus += 25.0
         if (
-            (op.name == "Exusiai" and syn_flags.get("need_exusiai"))
+            (op.name in ("Exusiai", "Exusiai the New Covenant") and syn_flags.get("need_exusiai"))
             or (op.name == "Texas" and syn_flags.get("need_texas"))
             or (op.name == "Lappland" and syn_flags.get("need_lappland"))
             or (op.name == "Vigil" and syn_flags.get("need_vigil"))
@@ -1104,7 +1104,7 @@ def _solo_eff_estimate(
             eff += tokens.cc_pinus_gold_eff if product == "F_GOLD" else tokens.cc_pinus_exp_eff
         if op.name in KNIGHT_OPERATOR_NAMES:
             eff += tokens.cc_knight_fac_eff
-        if op.group_id == "blacksteel":
+        if op.group_id == "blacksteel" and not is_alter_operator(op.char_id):
             eff += tokens.cc_blacksteel_fac_eff
     return eff
 
@@ -1263,7 +1263,7 @@ def _build_local_team_context(
         else 0
     )
 
-    combo_bs = sum(1 for op in combo if op.group_id == "blacksteel")
+    combo_bs = sum(1 for op in combo if op.group_id == "blacksteel" and not is_alter_operator(op.char_id))
     combo_rhine = sum(1 for op in combo if op.group_id == "rhine" and not is_alter_operator(op.char_id))
     combo_durin = sum(1 for op in combo if op.name in DURIN_OPERATOR_NAMES)
     combo_sui = sum(1 for op in combo if op.group_id == "sui")
@@ -1381,8 +1381,8 @@ def _evaluate_team_candidate_full(
     gold_line_delta_gold = 0.0
     ines_delta_lmd = 0.0
     ines_delta_gold = 0.0
-    ines_or_w_delta_lmd = 0.0
-    ines_or_w_delta_gold = 0.0
+    w_delta_lmd = 0.0
+    w_delta_gold = 0.0
     ulpianus_delta_lmd = 0.0
     ulpianus_delta_gold = 0.0
     vigil_delta_lmd = 0.0
@@ -1430,10 +1430,10 @@ def _evaluate_team_candidate_full(
                 max(0.0, ev_p.gold_consumed_per_hour - ev.gold_consumed_per_hour),
             )
 
-        if "trade_ord_par&per[000]" in skill_ids and "Ines" not in combo_names:
+        if (skill_ids & {"trade_ord_par&per[000]", "trade_ord_par&per[001]"}) and "Ines" not in combo_names:
             ines_delta_lmd, ines_delta_gold = _partner_delta(frozenset({"Ines"}))
-        if "trade_ord_par&per[001]" in skill_ids and not (combo_names & {"Ines", "W"}):
-            ines_or_w_delta_lmd, ines_or_w_delta_gold = _partner_delta(frozenset({"Ines"}))
+        if "trade_ord_par&per[001]" in skill_ids and "W" not in combo_names:
+            w_delta_lmd, w_delta_gold = _partner_delta(frozenset({"W"}))
         if (skill_ids & {"trade_ord_spd_ext[000]", "trade_ord_spd_ext[001]"}) and "Ulpianus" not in combo_names:
             ulpianus_delta_lmd, ulpianus_delta_gold = _partner_delta(frozenset({"Ulpianus"}))
         if (skill_ids & {"trade_ord_spd_ext[020]", "trade_ord_spd_ext[021]"}) and "Vigil" not in combo_names:
@@ -1479,8 +1479,8 @@ def _evaluate_team_candidate_full(
         gold_line_delta_gold_cons=gold_line_delta_gold,
         ines_delta_lmd=ines_delta_lmd,
         ines_delta_gold_cons=ines_delta_gold,
-        ines_or_w_delta_lmd=ines_or_w_delta_lmd,
-        ines_or_w_delta_gold_cons=ines_or_w_delta_gold,
+        w_delta_lmd=w_delta_lmd,
+        w_delta_gold_cons=w_delta_gold,
         ulpianus_delta_lmd=ulpianus_delta_lmd,
         ulpianus_delta_gold_cons=ulpianus_delta_gold,
         vigil_delta_lmd=vigil_delta_lmd,
@@ -2317,7 +2317,7 @@ def _reception_synergy_pairs(pool: list[OwnedOperator]) -> list[tuple[OwnedOpera
     if "Typhon" in by_name:
         for s in sami_ops:
             _add_pair(by_name["Typhon"], s)
-    bs_ops = [op for op in pool if op.group_id == "blacksteel"]
+    bs_ops = [op for op in pool if op.group_id == "blacksteel" and not is_alter_operator(op.char_id)]
     if "Surfer" in by_name:
         for b in bs_ops:
             _add_pair(by_name["Surfer"], b)
@@ -2824,7 +2824,7 @@ def _compute_stage2_team_extras(
                 continue
 
             combo_names = frozenset(op.name for op in combo)
-            combo_bs = sum(1 for op in combo if op.group_id == "blacksteel")
+            combo_bs = sum(1 for op in combo if op.group_id == "blacksteel" and not is_alter_operator(op.char_id))
             combo_rhine = sum(1 for op in combo if op.group_id == "rhine" and not is_alter_operator(op.char_id))
             combo_durin = sum(1 for op in combo if op.name in DURIN_OPERATOR_NAMES)
             combo_sui = sum(1 for op in combo if op.group_id == "sui")
@@ -2891,7 +2891,7 @@ def _compute_stage2_team_extras(
             eben_lmd = eben_gc = 0.0
             if uses_pi:
                 combo_names = frozenset(op.name for op in combo)
-                combo_bs = sum(1 for op in combo if op.group_id == "blacksteel")
+                combo_bs = sum(1 for op in combo if op.group_id == "blacksteel" and not is_alter_operator(op.char_id))
                 combo_rhine = sum(1 for op in combo if op.group_id == "rhine" and not is_alter_operator(op.char_id))
                 combo_durin = sum(1 for op in combo if op.name in DURIN_OPERATOR_NAMES)
                 combo_sui = sum(1 for op in combo if op.group_id == "sui")
@@ -3157,7 +3157,7 @@ def _build_free_support_candidates(
                         drain_per_hour=drain,
                         has_elite=(op.group_id == "elite"),
                         has_sui=(op.group_id == "sui"),
-                        blacksteel_count=(1 if op.group_id == "blacksteel" else 0),
+                        blacksteel_count=(1 if op.group_id == "blacksteel" and not is_alter_operator(op.char_id) else 0),
                         rhine_count=(1 if op.group_id == "rhine" and not is_alter_operator(op.char_id) else 0),
                         durin_count=(1 if op.name in DURIN_OPERATOR_NAMES else 0),
                         abyssal_count=(1 if op.group_id == "abyssal" and not is_alter_operator(op.char_id) else 0),
@@ -3181,7 +3181,7 @@ def _build_free_support_candidates(
                         drain_per_hour=ev_o.max_drain_per_hour,
                         has_elite=(op.group_id == "elite"),
                         has_sui=(op.group_id == "sui"),
-                        blacksteel_count=(1 if op.group_id == "blacksteel" else 0),
+                        blacksteel_count=(1 if op.group_id == "blacksteel" and not is_alter_operator(op.char_id) else 0),
                         rhine_count=(1 if op.group_id == "rhine" and not is_alter_operator(op.char_id) else 0),
                         durin_count=(1 if op.name in DURIN_OPERATOR_NAMES else 0),
                         abyssal_count=(1 if op.group_id == "abyssal" and not is_alter_operator(op.char_id) else 0),
@@ -3231,7 +3231,7 @@ def _build_free_support_candidates(
                         drains_per_hour=ev_r.drains_per_hour,
                         has_elite=any(o.group_id == "elite" for o in team),
                         has_sui=any(o.group_id == "sui" for o in team),
-                        blacksteel_count=sum(1 for o in team if o.group_id == "blacksteel"),
+                        blacksteel_count=sum(1 for o in team if o.group_id == "blacksteel" and not is_alter_operator(o.char_id)),
                         rhine_count=sum(1 for o in team if o.group_id == "rhine" and not is_alter_operator(o.char_id)),
                         durin_count=sum(1 for o in team if o.name in DURIN_OPERATOR_NAMES),
                         abyssal_count=sum(1 for o in team if o.group_id == "abyssal" and not is_alter_operator(o.char_id)),
@@ -3390,7 +3390,7 @@ def _add_support_faction_terms(
                 sui_room_vars.append(x)
                 k_has_sui = True
             if need_bs:
-                c_bs = sum(1 for op in tc.operators if op.group_id == "blacksteel")
+                c_bs = sum(1 for op in tc.operators if op.group_id == "blacksteel" and not is_alter_operator(op.char_id))
                 if c_bs > 0:
                     bs_terms.append(c_bs * x)
             if need_rh:
@@ -3649,7 +3649,7 @@ def _add_support_faction_terms(
                 local_ctx = _build_local_team_context(facility, tc.operators, clean_ctx)
                 ev0 = evaluate_factory(facility, tc.operators, local_ctx, config, duration_hours=shift_hours)
                 if has_bs_sk and s_bs is not None:
-                    self_bs = sum(1 for op in tc.operators if op.group_id == "blacksteel")
+                    self_bs = sum(1 for op in tc.operators if op.group_id == "blacksteel" and not is_alter_operator(op.char_id))
                     rem_bs = max(0, 3 - local_ctx.tokens.blacksteel_in_base)
                     if rem_bs > 0:
                         tok1 = replace(local_ctx.tokens, blacksteel_in_base=local_ctx.tokens.blacksteel_in_base + 1)
