@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
+from itertools import combinations
 import math
 from typing import Any
 
@@ -12,31 +14,36 @@ from src.evaluator import (
     build_full_base_context,
     compute_room_drains,
     evaluate_control_center,
+    evaluate_factory,
     evaluate_full_cyclic_schedule,
     evaluate_full_shift,
     evaluate_office,
     evaluate_power_plant,
     evaluate_reception,
+    evaluate_trading_post,
 )
 from src.full_base_optimizer import (
     CCPowerRegime,
     Stage2TeamExtras,
     _add_stage2_cross_room_terms,
     _build_local_team_context,
-    _build_shift_b_stage2_regimes,
     _clean_full_base_context,
     _collect_stage1_syn_flags,
     _compute_stage2_team_extras,
     _discover_dorm_token_ops,
     _discover_office_op,
     _discover_reception_ops,
+    _eval_power_op_score,
     _evaluate_stage2_regime,
     _has_tf_skill,
     _make_dummy_dorm_op,
     _op_drone_score,
+    _owned_token_demand,
     _pack_dormitories,
     _pad_cc_ops,
     _pick_power_preset,
+    _reception_synergy_pairs,
+    _schedule_rank_key,
     _single_shift_score,
     _solve_milp_model_stage2,
     generate_room_teams_full,
@@ -55,6 +62,7 @@ from src.optimizer import (
 from src.roster import OwnedOperator
 from src.skills import (
     OPERATION_PLATFORM_NAMES,
+    BaseContext,
     BaseTokens,
     parse_control_skill,
     parse_office_skill,
@@ -369,15 +377,685 @@ def _ensure_single_office_alt(
     return off
 
 
-def _build_cyclic_support_triple(
+@dataclass(frozen=True)
+class SupportPowerCand:
+    op: OwnedOperator
+    drone_delta: float
+    drain_per_hour: float
+    has_elite: bool = False
+    blacksteel_count: int = 0
+    rhine_count: int = 0
+
+
+@dataclass(frozen=True)
+class SupportOfficeCand:
+    op: OwnedOperator
+    contact_speed_pct: float
+    drain_per_hour: float
+    has_elite: bool = False
+    blacksteel_count: int = 0
+    rhine_count: int = 0
+
+
+@dataclass(frozen=True)
+class SupportReceptionCand:
+    ops: tuple[OwnedOperator, ...]
+    clue_speed_pct: float
+    drains_per_hour: tuple[float, ...]
+    has_elite: bool = False
+    blacksteel_count: int = 0
+    rhine_count: int = 0
+
+
+_TOKEN_OFFICE_TAG_TO_DEMAND: dict[str, str] = {
+    "whisperain_pi": "pi",
+    "mulberry_wp": "wp",
+    "bassline_sr": "sr",
+}
+
+
+def _build_free_support_candidates(
+    reg_t: CCPowerRegime,
+    owned_ops: list[OwnedOperator],
+    config: dict[str, Any],
+    shift_hours: float,
+    *,
+    has_free_office: bool,
+    has_free_rec: bool,
+    free_power_ids: list[str],
+    disallow_bots_in_power: bool,
+) -> tuple[list[SupportPowerCand], list[SupportOfficeCand], list[SupportReceptionCand]]:
+    """Generate exact evaluator-scored MILP candidates for unlocked Power, Office, and Reception slots."""
+    facs = config["facilities"]
+    power_list = facs.get("power_plants", [])
+    office_def = facs.get("office")
+    rec_def = facs.get("reception")
+    dorm_list = facs.get("dormitories", [])
+    cc_def = facs.get("control_center")
+
+    # Build period context matching _evaluate_stage2_regime
+    dorm_dedicated = [op for ops in reg_t.dorm_token_ops.values() for op in ops]
+    dummy_count = max(0, reg_t.assumed_dorm_count - len(dorm_dedicated))
+    temp_dorms = _pack_dormitories(
+        dorm_list,
+        dorm_dedicated,
+        [_make_dummy_dorm_op(i) for i in range(dummy_count)],
+        max_total_override=reg_t.assumed_dorm_count,
+    )
+    assignments: dict[str, tuple[OwnedOperator, ...]] = {}
+    if cc_def:
+        assignments[cc_def["id"]] = reg_t.cc_ops
+    assignments.update(reg_t.power_assignments)
+    if office_def:
+        assignments[office_def["id"]] = reg_t.office_ops
+    if rec_def:
+        assignments[rec_def["id"]] = reg_t.reception_ops
+    assignments.update(temp_dorms)
+    base_ctx = build_full_base_context(assignments, config, duration_hours=shift_hours)
+
+    reserved = set(reg_t.reserved_ids)
+    avail = [op for op in owned_ops if op.char_id not in reserved]
+
+    pwr_cands: list[SupportPowerCand] = []
+    if free_power_ids and power_list:
+        p_def = power_list[0]
+        scored_p: list[SupportPowerCand] = []
+        for op in avail:
+            if not op.skills_for_room("POWER"):
+                continue
+            if op.name in ("Lancet-2", "Greyy the Lightningbearer"):
+                continue
+            if disallow_bots_in_power and op.name in OPERATION_PLATFORM_NAMES:
+                continue
+            eff_pct, drain = _eval_power_op_score(op, p_def, base_ctx, config, duration_hours=shift_hours)
+            drone_delta = 10.0 * (eff_pct / 100.0)
+            if drone_delta > 1e-6:
+                scored_p.append(
+                    SupportPowerCand(
+                        op=op,
+                        drone_delta=drone_delta,
+                        drain_per_hour=drain,
+                        has_elite=(op.group_id == "elite"),
+                        blacksteel_count=(1 if op.group_id == "blacksteel" else 0),
+                        rhine_count=(1 if op.group_id == "rhine" else 0),
+                    )
+                )
+        scored_p.sort(key=lambda c: (-c.drone_delta, c.drain_per_hour, c.op.name))
+        pwr_cands = [c for idx, c in enumerate(scored_p) if idx < 20 or c.drone_delta >= 1.5]
+
+    off_cands: list[SupportOfficeCand] = []
+    if has_free_office and office_def is not None:
+        scored_o: list[SupportOfficeCand] = []
+        for op in avail:
+            if not op.skills_for_room("HIRE"):
+                continue
+            ev_o = evaluate_office(office_def, (op,), base_ctx, config)
+            if ev_o.efficiency_pct > 1e-6:
+                scored_o.append(
+                    SupportOfficeCand(
+                        op=op,
+                        contact_speed_pct=ev_o.efficiency_pct,
+                        drain_per_hour=ev_o.max_drain_per_hour,
+                        has_elite=(op.group_id == "elite"),
+                        blacksteel_count=(1 if op.group_id == "blacksteel" else 0),
+                        rhine_count=(1 if op.group_id == "rhine" else 0),
+                    )
+                )
+        scored_o.sort(key=lambda c: (-c.contact_speed_pct, c.drain_per_hour, c.op.name))
+        off_cands = scored_o[:20]
+
+    rec_cands: list[SupportReceptionCand] = []
+    if has_free_rec and rec_def is not None:
+        rec_slots = int(rec_def["max_operators"])
+        meet_ops = [op for op in avail if op.skills_for_room("MEETING")]
+        solo_scored: list[tuple[float, float, OwnedOperator]] = []
+        for op in meet_ops:
+            ev_r = evaluate_reception(rec_def, (op,), base_ctx, config)
+            solo_scored.append((ev_r.efficiency_pct, ev_r.max_drain_per_hour, op))
+        solo_scored.sort(key=lambda x: (-x[0], x[1], x[2].name))
+        top_meet = [x[2] for x in solo_scored[:10]]
+        raw_teams: list[tuple[OwnedOperator, ...]] = [(op,) for op in top_meet]
+        if rec_slots >= 2:
+            for a, b in combinations(top_meet, 2):
+                raw_teams.append((a, b))
+            for a, b in _reception_synergy_pairs(meet_ops):
+                raw_teams.append((a, b))
+        seen_r: set[frozenset[str]] = set()
+        scored_r: list[SupportReceptionCand] = []
+        for team in raw_teams:
+            if len(team) > rec_slots:
+                continue
+            sig = frozenset(op.char_id for op in team)
+            if sig in seen_r:
+                continue
+            seen_r.add(sig)
+            ev_r = evaluate_reception(rec_def, team, base_ctx, config)
+            if ev_r.efficiency_pct > 1e-6:
+                scored_r.append(
+                    SupportReceptionCand(
+                        ops=team,
+                        clue_speed_pct=ev_r.efficiency_pct,
+                        drains_per_hour=ev_r.drains_per_hour,
+                        has_elite=any(o.group_id == "elite" for o in team),
+                        blacksteel_count=sum(1 for o in team if o.group_id == "blacksteel"),
+                        rhine_count=sum(1 for o in team if o.group_id == "rhine"),
+                    )
+                )
+        scored_r.sort(key=lambda c: (-c.clue_speed_pct, max(c.drains_per_hour, default=0.0), tuple(sorted(o.name for o in c.ops))))
+        rec_cands = scored_r[:35]
+
+    return pwr_cands, off_cands, rec_cands
+
+
+def _backfill_cyclic_free_support(
+    full_shifts: list[dict[str, tuple[OwnedOperator, ...]]],
+    triple: tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime],
+    owned_ops: list[OwnedOperator],
+    config: dict[str, Any],
+    *,
+    shift_hours: float,
+    gold_mode: str,
+    drone_lmd_value: float,
+) -> list[dict[str, tuple[OwnedOperator, ...]]]:
+    """Deterministically fill open Power, Office, and Reception slots when 10-cycle safe and strictly improving."""
+    facs = config["facilities"]
+    power_list = facs.get("power_plants", [])
+    office_def = facs.get("office")
+    rec_def = facs.get("reception")
+    dorm_defs = facs.get("dormitories", [])
+    dorm_ids = {d["id"] for d in dorm_defs}
+    n_shifts = len(full_shifts)
+
+    cur_shifts = [dict(s) for s in full_shifts]
+    cur_ev = evaluate_full_cyclic_schedule(
+        cur_shifts,
+        shift_hours=shift_hours,
+        config=config,
+        gold_mode=gold_mode,
+        drone_lmd_value=drone_lmd_value,
+        sim_cycles=10,
+    )
+    if not cur_ev.steady_state_feasible:
+        return full_shifts
+
+    pinned_by_t = [
+        {op.char_id for ops in triple[t].dorm_token_ops.values() for op in ops}
+        for t in range(n_shifts)
+    ]
+
+    def _remove_from_dorms(shift_map: dict[str, tuple[OwnedOperator, ...]], cid: str) -> None:
+        for d_def in dorm_defs:
+            did = d_def["id"]
+            ops = shift_map.get(did, ())
+            if any(o.char_id == cid for o in ops):
+                shift_map[did] = tuple(o for o in ops if o.char_id != cid)
+
+    def _try_place_with_rest(
+        base_shifts: list[dict[str, tuple[OwnedOperator, ...]]],
+        room_id: str,
+        new_ops: tuple[OwnedOperator, ...],
+        work_t: int,
+    ) -> tuple[list[dict[str, tuple[OwnedOperator, ...]]], Any] | None:
+        trial = [dict(s) for s in base_shifts]
+        old_ops = trial[work_t].get(room_id, ())
+        old_ids = {o.char_id for o in old_ops}
+        added_ops = [o for o in new_ops if o.char_id not in old_ids]
+        if not added_ops:
+            return None
+
+        # Verify added_ops aren't already working in another room in shift work_t or pinned in Dorm
+        working_other_t = {
+            o.char_id
+            for fid, ops in trial[work_t].items()
+            if fid not in dorm_ids and fid != room_id
+            for o in ops
+        }
+        for op in added_ops:
+            if op.char_id in working_other_t or op.char_id in pinned_by_t[work_t]:
+                return None
+
+        trial[work_t][room_id] = new_ops
+        for op in added_ops:
+            _remove_from_dorms(trial[work_t], op.char_id)
+
+        all_working_ids = {
+            o.char_id
+            for s in trial
+            for fid, ops in s.items()
+            if fid not in dorm_ids
+            for o in ops
+        }
+
+        # Ensure every added op has at least one Dorm rest shift (swapping out idle fillers if needed)
+        for op in added_ops:
+            cid = op.char_id
+            already_resting = any(
+                cid == d_op.char_id
+                for t2 in range(n_shifts)
+                if t2 != work_t
+                for d_id in dorm_ids
+                for d_op in trial[t2].get(d_id, ())
+            )
+            if already_resting:
+                continue
+            placed = False
+            for t_rest in range(n_shifts):
+                if t_rest == work_t:
+                    continue
+                working_t_rest = {
+                    o.char_id for fid, ops in trial[t_rest].items() if fid not in dorm_ids for o in ops
+                }
+                if cid in working_t_rest:
+                    continue
+                # 1. Empty Dorm slot
+                for d_def in dorm_defs:
+                    did = d_def["id"]
+                    d_ops = trial[t_rest].get(did, ())
+                    if len(d_ops) < int(d_def["max_operators"]):
+                        trial[t_rest][did] = d_ops + (op,)
+                        placed = True
+                        break
+                if placed:
+                    break
+                # 2. Swap out a non-draining idle filler (not working in ANY shift, not pinned)
+                for d_def in dorm_defs:
+                    did = d_def["id"]
+                    d_ops = list(trial[t_rest].get(did, ()))
+                    for idx, d_op in enumerate(d_ops):
+                        if d_op.char_id not in all_working_ids and d_op.char_id not in pinned_by_t[t_rest]:
+                            d_ops[idx] = op
+                            trial[t_rest][did] = tuple(d_ops)
+                            placed = True
+                            break
+                    if placed:
+                        break
+                if placed:
+                    break
+            if not placed:
+                return None
+
+        ev_try = evaluate_full_cyclic_schedule(
+            trial,
+            shift_hours=shift_hours,
+            config=config,
+            gold_mode=gold_mode,
+            drone_lmd_value=drone_lmd_value,
+            sim_cycles=10,
+        )
+        if not ev_try.steady_state_feasible:
+            return None
+        return (trial, ev_try)
+
+    def _eligible_ops_for_shift(t: int, room_id: str, skill_room: str) -> list[OwnedOperator]:
+        working_t = {
+            o.char_id
+            for fid, ops in cur_shifts[t].items()
+            if fid not in dorm_ids and fid != room_id
+            for o in ops
+        }
+        return [
+            op
+            for op in owned_ops
+            if op.char_id not in working_t
+            and op.char_id not in pinned_by_t[t]
+            and op.skills_for_room(skill_room)
+        ]
+
+    for t in range(n_shifts):
+        base_ctx_t = build_full_base_context(cur_shifts[t], config, duration_hours=shift_hours)
+
+        # 1. Fill any empty Power Plant slots
+        has_greyy_t = any(
+            o.name == "Greyy the Lightningbearer"
+            for p_def in power_list
+            for o in cur_shifts[t].get(p_def["id"], ())
+        )
+        for p_def in power_list:
+            pid = p_def["id"]
+            if cur_shifts[t].get(pid, ()):
+                continue
+            p_cands: list[tuple[float, float, str, OwnedOperator]] = []
+            for op in _eligible_ops_for_shift(t, pid, "POWER"):
+                if op.name in ("Lancet-2", "Greyy the Lightningbearer"):
+                    continue
+                if has_greyy_t and op.name in OPERATION_PLATFORM_NAMES:
+                    continue
+                eff_pct, drain = _eval_power_op_score(op, p_def, base_ctx_t, config, duration_hours=shift_hours)
+                if eff_pct > 1e-6:
+                    p_cands.append((-eff_pct, drain, op.name, op))
+            p_cands.sort()
+            best_trial: list[dict[str, tuple[OwnedOperator, ...]]] | None = None
+            best_ev = cur_ev
+            for _, _, _, op in p_cands[:12]:
+                res = _try_place_with_rest(cur_shifts, pid, (op,), t)
+                if res is not None and _schedule_rank_key(res[1]) > _schedule_rank_key(best_ev):
+                    best_trial, best_ev = res
+            if best_trial is not None:
+                cur_shifts = best_trial
+                cur_ev = best_ev
+                base_ctx_t = build_full_base_context(cur_shifts[t], config, duration_hours=shift_hours)
+
+        # 2. Fill empty HR Office slot
+        if office_def:
+            oid = office_def["id"]
+            if not cur_shifts[t].get(oid, ()):
+                o_cands: list[tuple[float, float, str, OwnedOperator]] = []
+                for op in _eligible_ops_for_shift(t, oid, "HIRE"):
+                    ev_o = evaluate_office(office_def, (op,), base_ctx_t, config)
+                    if ev_o.efficiency_pct > 1e-6:
+                        o_cands.append((-ev_o.efficiency_pct, ev_o.max_drain_per_hour, op.name, op))
+                o_cands.sort()
+                best_trial = None
+                best_ev = cur_ev
+                for _, _, _, op in o_cands[:12]:
+                    res = _try_place_with_rest(cur_shifts, oid, (op,), t)
+                    if res is not None and _schedule_rank_key(res[1]) > _schedule_rank_key(best_ev):
+                        best_trial, best_ev = res
+                if best_trial is not None:
+                    cur_shifts = best_trial
+                    cur_ev = best_ev
+                    base_ctx_t = build_full_base_context(cur_shifts[t], config, duration_hours=shift_hours)
+
+        # 3. Fill empty or partial Reception Room slot
+        if rec_def:
+            rid = rec_def["id"]
+            rec_slots = int(rec_def["max_operators"])
+            cur_rec = cur_shifts[t].get(rid, ())
+            if len(cur_rec) < rec_slots:
+                avail_rec = _eligible_ops_for_shift(t, rid, "MEETING")
+                if not cur_rec:
+                    solo_r: list[tuple[float, float, OwnedOperator]] = []
+                    for op in avail_rec:
+                        ev_r = evaluate_reception(rec_def, (op,), base_ctx_t, config)
+                        solo_r.append((ev_r.efficiency_pct, ev_r.max_drain_per_hour, op))
+                    solo_r.sort(key=lambda x: (-x[0], x[1], x[2].name))
+                    top_m = [x[2] for x in solo_r[:8]]
+                    raw_teams: list[tuple[OwnedOperator, ...]] = [(op,) for op in top_m]
+                    if rec_slots >= 2:
+                        for a, b in combinations(top_m, 2):
+                            raw_teams.append((a, b))
+                        for a, b in _reception_synergy_pairs(avail_rec):
+                            raw_teams.append((a, b))
+                else:
+                    cur_r_ids = {o.char_id for o in cur_rec}
+                    raw_teams = [
+                        cur_rec + (op,)
+                        for op in avail_rec
+                        if op.char_id not in cur_r_ids
+                    ]
+
+                seen_rt: set[frozenset[str]] = set()
+                r_cands: list[tuple[float, float, tuple[str, ...], tuple[OwnedOperator, ...]]] = []
+                for team in raw_teams:
+                    if len(team) > rec_slots:
+                        continue
+                    sig = frozenset(o.char_id for o in team)
+                    if sig in seen_rt:
+                        continue
+                    seen_rt.add(sig)
+                    ev_r = evaluate_reception(rec_def, team, base_ctx_t, config)
+                    if ev_r.efficiency_pct > 1e-6:
+                        r_cands.append((-ev_r.efficiency_pct, ev_r.max_drain_per_hour, tuple(sorted(o.name for o in team)), team))
+                r_cands.sort()
+                best_trial = None
+                best_ev = cur_ev
+                for _, _, _, team in r_cands[:16]:
+                    res = _try_place_with_rest(cur_shifts, rid, team, t)
+                    if res is not None and _schedule_rank_key(res[1]) > _schedule_rank_key(best_ev):
+                        best_trial, best_ev = res
+                if best_trial is not None:
+                    cur_shifts = best_trial
+                    cur_ev = best_ev
+
+    return cur_shifts
+
+
+def _cc_sec_bonus(op: OwnedOperator) -> float:
+    """Secondary utility score for filling open Control Center slots."""
+    sc = 0.0
+    for sk in op.skills_for_room("CONTROL"):
+        info = parse_control_skill(sk)
+        sc += info.dorm_all_rec * 10.0 + (-info.cc_all_drain_mod) * 5.0 + (-info.other_room_drain_mod) * 8.0
+        if sk.buff_id.startswith(("control_upMeetingSpeed", "control_train_spd", "control_hire_spd")):
+            sc += max(1.0, float(sk.base_efficiency)) * 0.1
+    return sc
+
+
+def _backfill_cyclic_cc(
+    full_shifts: list[dict[str, tuple[OwnedOperator, ...]]],
+    owned_ops: list[OwnedOperator],
+    config: dict[str, Any],
+    *,
+    shift_hours: float,
+    gold_mode: str,
+    drone_lmd_value: float,
+    triple: tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime] | None = None,
+) -> list[dict[str, tuple[OwnedOperator, ...]]]:
+    """Backfill open Control Center slots with spare ops if strictly improving & 10-cycle safe."""
+    facs = config["facilities"]
+    cc_def = facs.get("control_center")
+    if not cc_def:
+        return full_shifts
+    cc_id = cc_def["id"]
+    cc_slots = int(cc_def["max_operators"])
+    dorm_defs = facs.get("dormitories", [])
+    dorm_ids = {d["id"] for d in dorm_defs}
+    n_shifts = len(full_shifts)
+    cur_shifts = [dict(s) for s in full_shifts]
+    cur_ev = evaluate_full_cyclic_schedule(
+        cur_shifts, shift_hours=shift_hours, config=config, gold_mode=gold_mode, drone_lmd_value=drone_lmd_value, sim_cycles=10
+    )
+    if not cur_ev.steady_state_feasible:
+        return full_shifts
+
+    pinned_by_t = [
+        {op.char_id for ops in triple[t].dorm_token_ops.values() for op in ops}
+        if triple is not None and t < len(triple)
+        else set()
+        for t in range(n_shifts)
+    ]
+
+    def _remove_from_dorms(shift_map: dict[str, tuple[OwnedOperator, ...]], cid: str) -> None:
+        for d_def in dorm_defs:
+            did = d_def["id"]
+            ops = shift_map.get(did, ())
+            if any(o.char_id == cid for o in ops):
+                shift_map[did] = tuple(o for o in ops if o.char_id != cid)
+
+    def _try_add_cc_with_rest(
+        base_shifts: list[dict[str, tuple[OwnedOperator, ...]]],
+        work_t: int,
+        op: OwnedOperator,
+    ) -> tuple[list[dict[str, tuple[OwnedOperator, ...]]], Any] | None:
+        trial = [dict(s) for s in base_shifts]
+        cid = op.char_id
+        trial[work_t][cc_id] = trial[work_t].get(cc_id, ()) + (op,)
+        _remove_from_dorms(trial[work_t], cid)
+
+        all_working_ids = {
+            o.char_id
+            for s in trial
+            for fid, ops in s.items()
+            if fid not in dorm_ids
+            for o in ops
+        }
+        already_resting = any(
+            cid == d_op.char_id
+            for t2 in range(n_shifts)
+            if t2 != work_t
+            for d_id in dorm_ids
+            for d_op in trial[t2].get(d_id, ())
+        )
+        if not already_resting:
+            placed = False
+            for t_rest in range(n_shifts):
+                if t_rest == work_t:
+                    continue
+                working_t_rest = {
+                    o.char_id for fid, ops in trial[t_rest].items() if fid not in dorm_ids for o in ops
+                }
+                if cid in working_t_rest:
+                    continue
+                for d_def in dorm_defs:
+                    did = d_def["id"]
+                    d_ops = trial[t_rest].get(did, ())
+                    if len(d_ops) < int(d_def["max_operators"]):
+                        trial[t_rest][did] = d_ops + (op,)
+                        placed = True
+                        break
+                if placed:
+                    break
+                for d_def in dorm_defs:
+                    did = d_def["id"]
+                    d_ops = list(trial[t_rest].get(did, ()))
+                    for idx, d_op in enumerate(d_ops):
+                        if d_op.char_id not in all_working_ids and d_op.char_id not in pinned_by_t[t_rest]:
+                            d_ops[idx] = op
+                            trial[t_rest][did] = tuple(d_ops)
+                            placed = True
+                            break
+                    if placed:
+                        break
+                if placed:
+                    break
+            if not placed:
+                return None
+
+        ev_try = evaluate_full_cyclic_schedule(
+            trial,
+            shift_hours=shift_hours,
+            config=config,
+            gold_mode=gold_mode,
+            drone_lmd_value=drone_lmd_value,
+            sim_cycles=10,
+        )
+        if not ev_try.steady_state_feasible:
+            return None
+        return (trial, ev_try)
+
+    for t in range(n_shifts):
+        while len(cur_shifts[t].get(cc_id, ())) < cc_slots:
+            working_t = {op.char_id for fid, ops in cur_shifts[t].items() if fid not in dorm_ids for op in ops}
+            candidates = sorted(
+                (
+                    op
+                    for op in owned_ops
+                    if op.char_id not in working_t
+                    and op.char_id not in pinned_by_t[t]
+                    and op.skills_for_room("CONTROL")
+                ),
+                key=lambda o: (-_cc_sec_bonus(o), o.name),
+            )
+            chosen_trial: list[dict[str, tuple[OwnedOperator, ...]]] | None = None
+            chosen_ev = cur_ev
+            chosen_sec = -1.0
+            base_cc_drain = cur_ev.shifts[t].max_cc_drain_per_hour
+            chosen_drain = base_cc_drain
+            for op in candidates[:16]:
+                res = _try_add_cc_with_rest(cur_shifts, t, op)
+                if res is None:
+                    continue
+                trial, ev_try = res
+                rk_try = _schedule_rank_key(ev_try)
+                rk_cur = _schedule_rank_key(chosen_ev)
+                sec_op = _cc_sec_bonus(op)
+                try_drain = ev_try.shifts[t].max_cc_drain_per_hour
+                lowers_drain = try_drain < chosen_drain - 1e-6
+                if rk_try > rk_cur or (
+                    rk_try == rk_cur
+                    and (
+                        (sec_op > chosen_sec and sec_op > 1e-6)
+                        or (lowers_drain and chosen_sec <= 0.0)
+                    )
+                ):
+                    chosen_trial = trial
+                    chosen_ev = ev_try
+                    chosen_sec = sec_op
+                    chosen_drain = try_drain
+            if chosen_trial is None:
+                break
+            cur_shifts = chosen_trial
+            cur_ev = chosen_ev
+    return cur_shifts
+
+
+def _estimate_cc_extra_value(
+    cc_seed: list[OwnedOperator],
+    cand: OwnedOperator,
+    config: dict[str, Any],
+    power_ops: dict[str, tuple[OwnedOperator, ...]] | None = None,
+) -> float:
+    """Estimate exact hourly value gain of adding cand to cc_seed for this base layout."""
+    facs = config["facilities"]
+    cc_def = facs.get("control_center")
+    if not cc_def:
+        return 0.0
+    cc_id = cc_def["id"]
+    econ = config["economics"]
+    weights = econ["weights"]
+    w_tr = float(weights["trading_lmd"])
+    w_gold = float(weights["factory_gold_lmd_equiv"])
+    w_exp = float(weights["factory_exp"])
+    lmd_per_gold = float(econ["lmd_per_gold_bar"])
+
+    # Exact 0%-efficiency baseline hourly production values for this base's actual rooms/levels
+    base_tp_val_hr = 0.0
+    for tp in facs["trading_posts"]:
+        tp_cfg = econ["trading_post_base"][str(int(tp["level"]))]
+        order_probs = {int(k): float(v) for k, v in tp_cfg["order_probs"].items()}
+        base_hours = {int(k): float(v) for k, v in tp_cfg["base_hours"].items()}
+        exp_lmd = sum(p * bars * lmd_per_gold for bars, p in order_probs.items())
+        exp_hr = sum(p * base_hours[bars] for bars, p in order_probs.items())
+        if exp_hr > 0:
+            base_tp_val_hr += (exp_lmd / exp_hr) * w_tr
+
+    base_gold_val_hr = 0.0
+    base_exp_val_hr = 0.0
+    gold_base_hr = float(econ["gold_factory_base_bars_per_hour"])
+    exp_base_map = econ["exp_factory_base_exp_per_hour"]
+    for fac in facs["factories"]:
+        if fac.get("product") == "F_GOLD":
+            base_gold_val_hr += gold_base_hr * lmd_per_gold * w_gold
+        else:
+            base_exp_val_hr += float(exp_base_map[str(int(fac["level"]))]) * w_exp
+
+    base_assign: dict[str, tuple[OwnedOperator, ...]] = dict(power_ops or {})
+    base_assign[cc_id] = tuple(cc_seed)
+    cand_assign = dict(base_assign)
+    cand_assign[cc_id] = tuple(cc_seed) + (cand,)
+
+    tok0 = build_full_base_context(base_assign, config, duration_hours=12.0).tokens
+    tok1 = build_full_base_context(cand_assign, config, duration_hours=12.0).tokens
+
+    d_tp = tok1.cc_global_tp_eff - tok0.cc_global_tp_eff
+    d_fac = tok1.cc_global_fac_eff - tok0.cc_global_fac_eff
+    d_gold = tok1.cc_global_gold_eff - tok0.cc_global_gold_eff
+    d_kjerag_lim = tok1.cc_kjerag_tp_limit - tok0.cc_kjerag_tp_limit
+    d_kjerag_3op = tok1.cc_kjerag_3op_tp_eff - tok0.cc_kjerag_3op_tp_eff
+    d_eff_pp = tok1.effective_power_plants - tok0.effective_power_plants
+    d_drain = tok1.cc_other_room_drain_mod - tok0.cc_other_room_drain_mod
+
+    return (
+        base_tp_val_hr * (d_tp / 100.0)
+        + (base_gold_val_hr + base_exp_val_hr) * (d_fac / 100.0)
+        + base_gold_val_hr * (d_gold / 100.0)
+        + (30.0 if d_kjerag_lim > 0 else 0.0)
+        + (15.0 if d_kjerag_3op > 0 else 0.0)
+        + 80.0 * max(0, d_eff_pp)
+        + (-d_drain * 5.0)
+    )
+
+
+def _build_cyclic_support_triples(
     reg_main: CCPowerRegime,
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     shift_hours: float,
     allow_immortal_cc_reuse: bool = True,
     max_dorm_holders: int | None = None,
-) -> tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime]:
-    """Build a 3-period support triple (reg_0, reg_1, reg_2) with valid staggered rest."""
+    max_alt_variants: int = 2,
+) -> list[tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime]]:
+    """Build up to max_alt_variants 3-period support triples with valid staggered rest."""
     facs = config["facilities"]
     cc_def = facs.get("control_center")
     power_list = facs.get("power_plants", [])
@@ -396,40 +1074,121 @@ def _build_cyclic_support_triple(
     )
     assumed_dorm_count = min(total_dorm_slots, max(0, len(owned_ops) - total_working_slots))
 
-    all_dorm_holders = _discover_dorm_token_ops(owned_ops)
+    demand = _owned_token_demand(owned_ops)
+    all_dorm_holders = _discover_dorm_token_ops(owned_ops, demand=demand)
     holder_cap = assumed_dorm_count if max_dorm_holders is None else min(assumed_dorm_count, max(0, max_dorm_holders))
     active_dorm = all_dorm_holders[:holder_cap] if total_dorm_slots > 0 else []
     active_dorm_ids = {op.char_id for op in active_dorm}
 
     work_pool = [op for op in owned_ops if op.char_id not in active_dorm_ids]
     is_immortal = allow_immortal_cc_reuse and reg_main.cc_max_drain == 0.0 and len(reg_main.cc_ops) > 0
+    has_lancet_in_main = any(
+        op.name == "Lancet-2" for ops in reg_main.power_assignments.values() for op in ops
+    )
+    has_wild_mane = any(op.name == "Wild Mane" for op in owned_ops)
+    is_eun_robot_reg = reg_main.tokens.effective_power_plants > len(power_list)
+
+    off_tag_main = ""
+    if not is_immortal:
+        for op in reg_main.office_ops:
+            for sk in op.skills_for_room("HIRE"):
+                tag = parse_office_skill(sk).special_tag
+                if tag in ("whisperain_pi", "mulberry_wp", "bassline_sr"):
+                    off_tag_main = tag
+                    break
+    else:
+        off_tag_main = "whisperain_pi"
+
+    locked_off_ids: set[str] = set()
+    if office_def and off_tag_main in _TOKEN_OFFICE_TAG_TO_DEMAND and _TOKEN_OFFICE_TAG_TO_DEMAND[off_tag_main] in demand:
+        locked_off_ids = {
+            op.char_id
+            for op in reg_main.office_ops
+            if op.char_id not in active_dorm_ids
+            and any(parse_office_skill(sk).special_tag == off_tag_main for sk in op.skills_for_room("HIRE"))
+        }
 
     cc_slots = int(cc_def["max_operators"]) if cc_def else 0
     cc_main = tuple(op for op in reg_main.cc_ops if op.char_id not in active_dorm_ids)
+    cc_main_ids = {op.char_id for op in cc_main}
+
+    cc_triples: list[tuple[tuple[OwnedOperator, ...], tuple[OwnedOperator, ...], tuple[OwnedOperator, ...]]] = []
+
     if is_immortal:
-        cc_0 = cc_main
-        cc_1 = cc_main
-        cc_2 = cc_main
-        off_tag_main = "whisperain_pi"
+        cc_triples.append((cc_main, cc_main, cc_main))
     else:
-        alt_regs = _build_shift_b_stage2_regimes(reg_main, owned_ops, config, allow_immortal_cc_reuse=False)
-        cc_2_raw = alt_regs[0].cc_ops if alt_regs else ()
-        cc_main_ids = {op.char_id for op in cc_main}
-        alt_disjoint = [op for op in cc_2_raw if op.char_id not in active_dorm_ids and op.char_id not in cc_main_ids]
-        if len(cc_main) >= 4 and len(alt_disjoint) >= 2:
-            # 3/2/2 stagger keeps synergy core in P0+P1 and limits forced CC resters to [2, 2, 3]
-            core_3 = cc_main[:3]
-            flex_2 = cc_main[3:]
-            core_has_global = any(
-                parse_control_skill(sk).global_tp_eff > 0
-                or parse_control_skill(sk).global_fac_eff > 0
-                or parse_control_skill(sk).special_tag == "lgd_global_fac_3"
-                for op in core_3
-                for sk in op.skills_for_room("CONTROL")
+        # Do NOT exclude non-token Power (e.g. Greyy the Lightningbearer) or Reception ops when discovering Shift B CC archetypes
+        cc_b_forbidden = cc_main_ids | active_dorm_ids | locked_off_ids
+        alt_regs = generate_stage2_regimes(
+            owned_ops,
+            config,
+            forbidden_ids=frozenset(cc_b_forbidden),
+            reusable_dorm_ops=active_dorm,
+            max_regimes=8,
+        )
+
+        # Rank Shift B CC archetypes strictly by CC-only synergy value (Power is staggered separately)
+        def _alt_cc_rank(r: CCPowerRegime) -> tuple[bool, bool, float, float, float]:
+            t = r.tokens
+            is_unbacked_eun = (not has_lancet_in_main) and r.name.startswith(
+                ("automation_eunectes", "sr_bassline_eunectes", "wp_eunectes")
             )
-            if core_has_global:
-                # Deprioritize redundant global TP/Fac ops in alt_2 so Babel/Karlan synergy ops enter P1
-                def _alt_key(op: OwnedOperator) -> tuple[bool, bool, bool, str]:
+            has_karlan = (t.cc_kjerag_tp_limit > 0) or (t.cc_kjerag_3op_tp_eff > 0)
+            cc_val = (
+                (25.0 if t.cc_kjerag_tp_limit > 0 else 0.0)
+                + (15.0 if t.cc_kjerag_3op_tp_eff > 0 else 0.0)
+                + (-t.cc_other_room_drain_mod * 60.0)
+                + t.cc_global_tp_eff
+                + t.cc_global_fac_eff * 2.5
+                + t.cc_global_gold_eff * 2.0
+            )
+            return (is_unbacked_eun, not has_karlan, -cc_val, r.cc_max_drain, r.name)
+
+        alt_regs_sorted = sorted(alt_regs, key=_alt_cc_rank)
+        seen_cc_sigs: set[tuple[frozenset[str], frozenset[str], frozenset[str]]] = set()
+
+        def _build_cc_variant(alt_cc_ops: tuple[OwnedOperator, ...]) -> None:
+            alt_disjoint = [
+                op
+                for op in alt_cc_ops
+                if op.char_id not in active_dorm_ids
+                and op.char_id not in cc_main_ids
+                and (has_lancet_in_main or op.name != "Eunectes")
+            ]
+            if len(cc_main) >= 4 and len(alt_disjoint) >= 2:
+                core_3 = cc_main[:3]
+                flex_2 = cc_main[3:]
+                core_has_global = any(
+                    parse_control_skill(sk).global_tp_eff > 0
+                    or parse_control_skill(sk).global_fac_eff > 0
+                    or parse_control_skill(sk).special_tag == "lgd_global_fac_3"
+                    for op in core_3
+                    for sk in op.skills_for_room("CONTROL")
+                )
+
+                disjoint_names = {op.name for op in alt_disjoint}
+                has_karlan_pair = (
+                    "Gnosis" in disjoint_names and "SilverAsh the Reignfrost" in disjoint_names
+                )
+                has_babel_pair = (
+                    "Civilight Eterna" in disjoint_names and "Wiš'adel" in disjoint_names
+                )
+
+                def _alt_key(op: OwnedOperator) -> tuple[int, bool, bool, bool, str]:
+                    if core_has_global:
+                        if has_babel_pair and op.name in ("Civilight Eterna", "Wiš'adel"):
+                            pair_rank = 0
+                        elif has_karlan_pair and op.name in ("Gnosis", "SilverAsh the Reignfrost"):
+                            pair_rank = 1
+                        else:
+                            pair_rank = 2
+                    else:
+                        if has_karlan_pair and op.name in ("Gnosis", "SilverAsh the Reignfrost"):
+                            pair_rank = 0
+                        elif has_babel_pair and op.name in ("Civilight Eterna", "Wiš'adel"):
+                            pair_rank = 1
+                        else:
+                            pair_rank = 2
                     infos = [parse_control_skill(sk) for sk in op.skills_for_room("CONTROL")]
                     is_global_only = any(i.global_tp_eff > 0 or i.global_fac_eff > 0 for i in infos) and not any(
                         i.special_tag in ("wisadel_babel", "mlynar_business", "gnosis_karlan", "reignfrost_karlan")
@@ -440,134 +1199,450 @@ def _build_cyclic_support_triple(
                         for i in infos
                     )
                     is_drain_red = any(i.cc_all_drain_mod < 0 for i in infos)
-                    return (is_global_only, not is_synergy, not is_drain_red, op.name)
+                    if core_has_global:
+                        return (pair_rank, is_global_only, not is_synergy, not is_drain_red, op.name)
+                    return (pair_rank, not is_synergy, is_global_only, not is_drain_red, op.name)
 
                 alt_disjoint.sort(key=_alt_key)
+                alt_2 = tuple(alt_disjoint[:2])
+                cc2_seed = list(flex_2) + list(alt_2)
+                cc2_seed_ids = {op.char_id for op in cc2_seed}
+                excl_extra = (
+                    active_dorm_ids
+                    | {op.char_id for op in core_3}
+                    | cc2_seed_ids
+                    | locked_off_ids
+                )
+                alt_rest = [op for op in alt_disjoint[2:] if op.name != "Eunectes" and op.char_id not in excl_extra]
+                seen_extra = {op.char_id for op in alt_rest}
+                for op in work_pool:
+                    if op.char_id in excl_extra or op.char_id in seen_extra or _has_tf_skill(op) or op.name == "Eunectes":
+                        continue
+                    if not op.skills_for_room("CONTROL"):
+                        continue
+                    alt_rest.append(op)
+                    seen_extra.add(op.char_id)
 
-            alt_2 = tuple(alt_disjoint[:2])
-            alt_rest = list(alt_disjoint[2:])
-            alt_rest.sort(
-                key=lambda o: (
-                    not any(
-                        parse_control_skill(sk).global_tp_eff > 0
-                        or parse_control_skill(sk).global_fac_eff > 0
-                        for sk in o.skills_for_room("CONTROL")
-                    ),
-                    o.name,
+                scored_extra: list[tuple[float, float, str, OwnedOperator]] = []
+                for op in alt_rest:
+                    est_val = _estimate_cc_extra_value(cc2_seed, op, config, power_ops=None)
+                    drain_est = sum(
+                        parse_control_skill(sk).self_drain_mod + parse_control_skill(sk).cc_all_drain_mod
+                        for sk in op.skills_for_room("CONTROL")
+                    )
+                    scored_extra.append((-est_val, drain_est, op.name, op))
+                scored_extra.sort()
+                alt_extra = tuple(row[3] for row in scored_extra[: max(0, cc_slots - len(flex_2) - len(alt_2))])
+                cc_0 = core_3 + flex_2
+                cc_1 = core_3 + alt_2
+                cc_2_base = list(flex_2) + list(alt_2) + list(alt_extra)
+                if len(cc_2_base) < cc_slots:
+                    cc_2 = _pad_cc_ops(
+                        cc_2_base,
+                        work_pool,
+                        cc_slots,
+                        forbidden_ids=(
+                            active_dorm_ids
+                            | {op.char_id for op in core_3}
+                            | locked_off_ids
+                        ),
+                    )
+                else:
+                    cc_2 = tuple(cc_2_base[:cc_slots])
+            else:
+                cc_0 = cc_main
+                cc_1 = cc_main
+                cc_2 = tuple(alt_disjoint)
+
+            sig = (
+                frozenset(o.char_id for o in cc_0),
+                frozenset(o.char_id for o in cc_1),
+                frozenset(o.char_id for o in cc_2),
+            )
+            if sig not in seen_cc_sigs:
+                seen_cc_sigs.add(sig)
+                cc_triples.append((cc_0, cc_1, cc_2))
+
+        for alt_r in alt_regs_sorted:
+            if len(cc_triples) >= max(1, max_alt_variants):
+                break
+            _build_cc_variant(alt_r.cc_ops)
+        if not cc_triples:
+            _build_cc_variant(())
+
+    max_morale = float(config["morale"]["max_morale"])
+    dorm_rec = float(config["morale"]["dorm_recovery_per_hour"])
+
+    def _keep_token_power_only(
+        raw_pa: dict[str, tuple[OwnedOperator, ...]],
+    ) -> dict[str, tuple[OwnedOperator, ...]]:
+        out: dict[str, tuple[OwnedOperator, ...]] = {}
+        for p_def in power_list:
+            pid = p_def["id"]
+            kept: list[OwnedOperator] = []
+            for op in raw_pa.get(pid, ()):
+                if op.name in ("Lancet-2", "Greyy the Lightningbearer") and (is_eun_robot_reg or op.name == "Greyy the Lightningbearer"):
+                    kept.append(op)
+                elif op.name == "'Justice Knight'" and has_wild_mane:
+                    kept.append(op)
+                elif is_eun_robot_reg and op.name in OPERATION_PLATFORM_NAMES and reg_main.name.startswith(("automation_eunectes", "wp_eunectes", "sr_bassline_eunectes")):
+                    kept.append(op)
+            out[pid] = tuple(kept)
+        return out
+
+    triples_out: list[tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime]] = []
+    for v_idx, (cc_0, cc_1, cc_2) in enumerate(cc_triples):
+        cc_0_ids = {op.char_id for op in cc_0}
+        cc_1_ids = {op.char_id for op in cc_1}
+        cc_2_ids = {op.char_id for op in cc_2}
+
+        # Office: ONLY lock token-producing Office op when its token is actually demanded; else MILP chooses!
+        off_0: tuple[OwnedOperator, ...] = ()
+        off_1: tuple[OwnedOperator, ...] = ()
+        off_2: tuple[OwnedOperator, ...] = ()
+        if office_def and locked_off_ids:
+            cand_tok_off = tuple(
+                op
+                for op in reg_main.office_ops
+                if op.char_id in locked_off_ids and op.char_id not in cc_0_ids
+            )
+            if cand_tok_off:
+                off_0 = cand_tok_off
+                off_1 = tuple(op for op in off_0 if op.char_id not in cc_1_ids)
+        off_0_ids = {op.char_id for op in off_0}
+        off_1_ids = {op.char_id for op in off_1}
+        off_2_ids = {op.char_id for op in off_2}
+
+        # Reception: solved directly inside MILP (zero hardcoded Laios/Iana preference)
+        rec_0: tuple[OwnedOperator, ...] = ()
+        rec_1: tuple[OwnedOperator, ...] = ()
+        rec_2: tuple[OwnedOperator, ...] = ()
+
+        # Power: ONLY lock token-critical Power Plant operators (Lancet-2, Greyy alt, Justice Knight w/ Wild Mane, robot count)
+        p_excl_0 = cc_0_ids | off_0_ids
+        p_excl_1 = cc_1_ids | off_1_ids
+        p_excl_2 = cc_2_ids | off_2_ids
+        raw_pa_0, raw_pa_1, raw_pa_2 = _pick_staggered_power(
+            work_pool, power_list, reg_main.power_assignments, p_excl_0, p_excl_1, p_excl_2, is_immortal
+        )
+        pa_0 = _keep_token_power_only(raw_pa_0)
+        pa_1 = _keep_token_power_only(raw_pa_1)
+        pa_2 = _keep_token_power_only(raw_pa_2)
+
+        tag_suffix = "" if v_idx == 0 else f"_v{v_idx}"
+        regs: list[CCPowerRegime] = []
+        for t, (cc_t, pa_t, off_t, rec_t) in enumerate(
+            ((cc_0, pa_0, off_0, rec_0), (cc_1, pa_1, off_1, rec_1), (cc_2, pa_2, off_2, rec_2))
+        ):
+            regs.append(
+                _evaluate_stage2_regime(
+                    f"{reg_main.name}{tag_suffix}_c{t}",
+                    cc_t,
+                    pa_t,
+                    off_t,
+                    rec_t,
+                    active_dorm,
+                    assumed_dorm_count,
+                    config,
                 )
             )
-            alt_extra = tuple(alt_rest[: max(0, cc_slots - len(flex_2) - len(alt_2))])
-            cc_0 = core_3 + flex_2
-            cc_1 = core_3 + alt_2
-            cc_2_base = list(flex_2) + list(alt_2) + list(alt_extra)
-            if len(cc_2_base) < cc_slots:
-                cc_2 = _pad_cc_ops(
-                    cc_2_base,
-                    work_pool,
-                    cc_slots,
-                    forbidden_ids=(
-                        active_dorm_ids
-                        | {op.char_id for op in core_3}
-                        | {op.char_id for op in reg_main.office_ops}
-                    ),
-                )
-            else:
-                cc_2 = tuple(cc_2_base[:cc_slots])
-        else:
-            cc_0 = cc_main
-            cc_1 = cc_main
-            cc_2 = tuple(alt_disjoint)
-        off_tag_main = ""
-        for op in reg_main.office_ops:
-            for sk in op.skills_for_room("HIRE"):
-                tag = parse_office_skill(sk).special_tag
-                if tag in ("whisperain_pi", "mulberry_wp", "bassline_sr"):
-                    off_tag_main = tag
-                    break
 
-    cc_0_ids = {op.char_id for op in cc_0}
-    cc_1_ids = {op.char_id for op in cc_1}
-    cc_2_ids = {op.char_id for op in cc_2}
+        # Check whether any fixed support op burns too much morale for its assigned periods
+        # (e.g., low dorm recovery configs): drop its last worked period cleanly.
+        s_drains = [_compute_regime_support_drains(r, config, shift_hours) for r in regs]
+        all_sids = {cid for sd in s_drains for cid in sd}
+        overloaded_by_t: list[set[str]] = [set(), set(), set()]
+        for cid in all_sids:
+            worked_t = [t for t in range(3) if cid in s_drains[t]]
+            total_burn = sum(shift_hours * s_drains[t][cid] for t in worked_t)
+            rest_periods = 3 - len(worked_t)
+            if total_burn > max_morale + 1e-6 or total_burn > rest_periods * dorm_rec * shift_hours + 1e-6:
+                if len(worked_t) >= 2:
+                    overloaded_by_t[worked_t[-1]].add(cid)
+                elif worked_t:
+                    overloaded_by_t[worked_t[0]].add(cid)
 
-    # Office: main in P0 & P1, disjoint low-drain alt in P2
-    off_0 = tuple(op for op in reg_main.office_ops if op.char_id not in active_dorm_ids and op.char_id not in cc_0_ids)
-    if office_def and not off_0:
-        off_0 = _ensure_single_office_alt(work_pool, cc_0_ids | cc_1_ids, off_tag_main)
-    off_1 = tuple(op for op in off_0 if op.char_id not in cc_1_ids)
-    off_01_ids = {op.char_id for op in off_0} | {op.char_id for op in off_1}
-    off_2 = _ensure_single_office_alt(work_pool, cc_2_ids | off_01_ids) if office_def else ()
-
-    off_0_ids = {op.char_id for op in off_0}
-    off_1_ids = {op.char_id for op in off_1}
-    off_2_ids = {op.char_id for op in off_2}
-
-    # Reception: rotate 3 ops 2-on/1-off when rec_slots == 2
-    rec_prefs = tuple(op.name for op in reg_main.reception_ops) or ("Laios", "Iana", "Ch'en the Dawnstreak")
-    rec_excl = cc_0_ids | cc_1_ids | cc_2_ids | off_0_ids | off_1_ids | off_2_ids
-    rec_0, rec_1, rec_2 = _pick_staggered_reception(work_pool, rec_slots, rec_prefs, rec_excl) if reception_def else ((), (), ())
-
-    # Power: stagger across P0/P1/P2 while keeping Lancet-2 for Eunectes in P0/P1
-    p_excl_0 = cc_0_ids | off_0_ids | {op.char_id for op in rec_0}
-    p_excl_1 = cc_1_ids | off_1_ids | {op.char_id for op in rec_1}
-    p_excl_2 = cc_2_ids | off_2_ids | {op.char_id for op in rec_2}
-    pa_0, pa_1, pa_2 = _pick_staggered_power(
-        work_pool, power_list, reg_main.power_assignments, p_excl_0, p_excl_1, p_excl_2, is_immortal
-    )
-
-    regs: list[CCPowerRegime] = []
-    for t, (cc_t, pa_t, off_t, rec_t) in enumerate(
-        ((cc_0, pa_0, off_0, rec_0), (cc_1, pa_1, off_1, rec_1), (cc_2, pa_2, off_2, rec_2))
-    ):
-        regs.append(
-            _evaluate_stage2_regime(
-                f"{reg_main.name}_c{t}",
-                cc_t,
-                pa_t,
-                off_t,
-                rec_t,
+        for t in range(3):
+            drop_ids = overloaded_by_t[t]
+            if not drop_ids:
+                continue
+            rt = regs[t]
+            new_cc = tuple(op for op in rt.cc_ops if op.char_id not in drop_ids)
+            new_pa = {
+                pid: tuple(op for op in ops if op.char_id not in drop_ids)
+                for pid, ops in rt.power_assignments.items()
+            }
+            new_off = tuple(op for op in rt.office_ops if op.char_id not in drop_ids)
+            new_rec = tuple(op for op in rt.reception_ops if op.char_id not in drop_ids)
+            regs[t] = _evaluate_stage2_regime(
+                rt.name,
+                new_cc,
+                new_pa,
+                new_off,
+                new_rec,
                 active_dorm,
                 assumed_dorm_count,
                 config,
             )
-        )
+            s_drains[t] = _compute_regime_support_drains(regs[t], config, shift_hours)
 
-    # Check whether any fixed support op burns too much morale for its assigned periods
-    # (e.g., low dorm recovery configs): drop its last worked period cleanly.
-    max_morale = float(config["morale"]["max_morale"])
-    dorm_rec = float(config["morale"]["dorm_recovery_per_hour"])
-    s_drains = [_compute_regime_support_drains(r, config, shift_hours) for r in regs]
-    all_sids = {cid for sd in s_drains for cid in sd}
-    overloaded_by_t: list[set[str]] = [set(), set(), set()]
-    for cid in all_sids:
-        worked_t = [t for t in range(3) if cid in s_drains[t]]
-        total_burn = sum(shift_hours * s_drains[t][cid] for t in worked_t)
-        rest_periods = 3 - len(worked_t)
-        if total_burn > max_morale + 1e-6 or total_burn > rest_periods * dorm_rec * shift_hours + 1e-6:
-            if len(worked_t) >= 2:
-                overloaded_by_t[worked_t[-1]].add(cid)
-            elif worked_t:
-                overloaded_by_t[worked_t[0]].add(cid)
+            # Re-pad dropped Control Center slot(s) with morale-safe spare CC operators before MILP
+            if cc_def and len(new_cc) < cc_slots:
+                has_lancet_t = any(
+                    op.name == "Lancet-2" for ops in new_pa.values() for op in ops
+                )
+                max_one_shift_drain = min(max_morale, 2.0 * dorm_rec * shift_hours) / shift_hours
+                forbidden_pad = (
+                    active_dorm_ids
+                    | locked_off_ids
+                    | drop_ids
+                    | {op.char_id for op in new_cc}
+                    | {op.char_id for ops in new_pa.values() for op in ops}
+                    | {op.char_id for op in new_off}
+                    | {op.char_id for op in new_rec}
+                )
+                pad_scored: list[tuple[float, float, int, str, OwnedOperator]] = []
+                for op in work_pool:
+                    if op.char_id in forbidden_pad or _has_tf_skill(op):
+                        continue
+                    if not op.skills_for_room("CONTROL"):
+                        continue
+                    if op.name == "Eunectes" and not has_lancet_t:
+                        continue
+                    worked_other_cc = sum(
+                        1
+                        for t2 in range(3)
+                        if t2 != t and op.char_id in {o.char_id for o in regs[t2].cc_ops}
+                    )
+                    if worked_other_cc >= 2:
+                        continue
+                    worked_other_all = sum(
+                        1 for t2 in range(3) if t2 != t and op.char_id in s_drains[t2]
+                    )
+                    if worked_other_all >= 2:
+                        continue
+                    est_val = _estimate_cc_extra_value(list(new_cc), op, config, power_ops=new_pa)
+                    pad_scored.append((-est_val, -_cc_sec_bonus(op), worked_other_all, op.name, op))
+                pad_scored.sort()
 
-    for t in range(3):
-        drop_ids = overloaded_by_t[t]
-        if not drop_ids:
-            continue
-        rt = regs[t]
-        regs[t] = _evaluate_stage2_regime(
-            rt.name,
-            tuple(op for op in rt.cc_ops if op.char_id not in drop_ids),
-            {
-                pid: tuple(op for op in ops if op.char_id not in drop_ids)
-                for pid, ops in rt.power_assignments.items()
-            },
-            tuple(op for op in rt.office_ops if op.char_id not in drop_ids),
-            tuple(op for op in rt.reception_ops if op.char_id not in drop_ids),
-            active_dorm,
-            assumed_dorm_count,
-            config,
-        )
+                for _, _, _, _, cand in pad_scored:
+                    if len(new_cc) >= cc_slots:
+                        break
+                    trial_cc = new_cc + (cand,)
+                    trial_reg = _evaluate_stage2_regime(
+                        rt.name,
+                        trial_cc,
+                        new_pa,
+                        new_off,
+                        new_rec,
+                        active_dorm,
+                        assumed_dorm_count,
+                        config,
+                    )
+                    sd_try = _compute_regime_support_drains(trial_reg, config, shift_hours)
+                    cand_d = sd_try.get(cand.char_id, 0.0)
+                    if cand_d > max_one_shift_drain + 1e-6:
+                        continue
+                    trial_sd = [sd_try if i == t else s_drains[i] for i in range(3)]
+                    morale_ok = True
+                    for cid_chk in {cid for sd in trial_sd for cid in sd}:
+                        wt = [i for i in range(3) if cid_chk in trial_sd[i]]
+                        burn = sum(shift_hours * trial_sd[i][cid_chk] for i in wt)
+                        rest_p = 3 - len(wt)
+                        if burn > max_morale + 1e-6 or burn > rest_p * dorm_rec * shift_hours + 1e-6:
+                            morale_ok = False
+                            break
+                    if not morale_ok:
+                        continue
+                    new_cc = trial_cc
+                    regs[t] = trial_reg
+                    s_drains[t] = sd_try
+                    forbidden_pad.add(cand.char_id)
 
-    return (regs[0], regs[1], regs[2])
+        triples_out.append((regs[0], regs[1], regs[2]))
+
+    return triples_out
+
+
+def _build_cyclic_support_triple(
+    reg_main: CCPowerRegime,
+    owned_ops: list[OwnedOperator],
+    config: dict[str, Any],
+    shift_hours: float,
+    allow_immortal_cc_reuse: bool = True,
+    max_dorm_holders: int | None = None,
+) -> tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime]:
+    """Build a single 3-period support triple (reg_0, reg_1, reg_2) with valid staggered rest."""
+    return _build_cyclic_support_triples(
+        reg_main,
+        owned_ops,
+        config,
+        shift_hours=shift_hours,
+        allow_immortal_cc_reuse=allow_immortal_cc_reuse,
+        max_dorm_holders=max_dorm_holders,
+        max_alt_variants=1,
+    )[0]
+
+
+def _add_support_faction_terms(
+    solver: Any,
+    shift_tag: str,
+    rvars: dict[str, list[tuple[TeamCandidate, Any]]],
+    tpl_by_key: dict[str, RoomTemplate],
+    pwr_vars: list[tuple[SupportPowerCand, Any]],
+    off_vars: list[tuple[SupportOfficeCand, Any]],
+    rec_vars: list[tuple[SupportReceptionCand, Any]],
+    reg_t: CCPowerRegime,
+    config: dict[str, Any],
+    shift_hours: float,
+    sw: float,
+    gold_mode: str,
+    n_free_power_slots: int,
+) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
+    """Couple MILP-chosen free Power/Office/Reception faction tags to scaling TP/Factory teams."""
+    lmd_terms: list[Any] = []
+    gold_prod_terms: list[Any] = []
+    gold_lmd_eq_terms: list[Any] = []
+    gold_cons_terms: list[Any] = []
+
+    elite_sup_vars: list[Any] = []
+    bs_sup_terms: list[Any] = []
+    rh_sup_terms: list[Any] = []
+    elite_upper = 0
+    for pc, vp in pwr_vars:
+        if pc.has_elite:
+            elite_sup_vars.append(vp)
+        if pc.blacksteel_count > 0:
+            bs_sup_terms.append(pc.blacksteel_count * vp)
+        if pc.rhine_count > 0:
+            rh_sup_terms.append(pc.rhine_count * vp)
+    if any(pc.has_elite for pc, _ in pwr_vars):
+        elite_upper += max(0, n_free_power_slots)
+
+    for oc, vo in off_vars:
+        if oc.has_elite:
+            elite_sup_vars.append(vo)
+        if oc.blacksteel_count > 0:
+            bs_sup_terms.append(oc.blacksteel_count * vo)
+        if oc.rhine_count > 0:
+            rh_sup_terms.append(oc.rhine_count * vo)
+    if any(oc.has_elite for oc, _ in off_vars):
+        elite_upper += 1
+
+    for rc, vr in rec_vars:
+        if rc.has_elite:
+            elite_sup_vars.append(vr)
+        if rc.blacksteel_count > 0:
+            bs_sup_terms.append(rc.blacksteel_count * vr)
+        if rc.rhine_count > 0:
+            rh_sup_terms.append(rc.rhine_count * vr)
+    if any(rc.has_elite for rc, _ in rec_vars):
+        elite_upper += 1
+
+    if not (elite_sup_vars or bs_sup_terms or rh_sup_terms):
+        return lmd_terms, gold_prod_terms, gold_lmd_eq_terms, gold_cons_terms
+
+    s_elite = solver.Sum(elite_sup_vars) if elite_sup_vars else None
+    s_bs = solver.Sum(bs_sup_terms) if bs_sup_terms else None
+    s_rh = solver.Sum(rh_sup_terms) if rh_sup_terms else None
+
+    clean_ctx = _clean_full_base_context(
+        config,
+        reg_t.tokens,
+        regime_elite_facs=reg_t.regime_elite_facs,
+        regime_sui_facs=reg_t.regime_sui_facs,
+    )
+    z_idx = 0
+
+    for k, pairs in rvars.items():
+        facility = tpl_by_key[k].representative
+        room_type = facility["room_type"]
+        product = facility.get("product", "LMD")
+        if room_type == "TRADING" and s_elite is not None:
+            for tc, x in pairs:
+                if not any(sk.buff_id == "trade_ord_spd&tag[010]" for op in tc.operators for sk in op.trading_skills):
+                    continue
+                local_ctx = _build_local_team_context(facility, tc.operators, clean_ctx)
+                rem = max(0, 10 - local_ctx.num_elite_facilities)
+                if rem <= 0:
+                    continue
+                ev0 = evaluate_trading_post(facility, tc.operators, local_ctx, config)
+                ctx1 = BaseContext(
+                    num_trading_posts=local_ctx.num_trading_posts,
+                    num_gold_factories=local_ctx.num_gold_factories,
+                    num_recipe_types=local_ctx.num_recipe_types,
+                    stationed_names=local_ctx.stationed_names,
+                    trading_post_names=local_ctx.trading_post_names,
+                    num_elite_facilities=local_ctx.num_elite_facilities + 1,
+                    num_sui_facilities=local_ctx.num_sui_facilities,
+                    num_houei_in_trading=local_ctx.num_houei_in_trading,
+                    total_gold_production_lines=local_ctx.total_gold_production_lines,
+                    avg_orders_queued=local_ctx.avg_orders_queued,
+                    tokens=local_ctx.tokens,
+                )
+                ev1 = evaluate_trading_post(facility, tc.operators, ctx1, config)
+                dlmd = max(0.0, ev1.lmd_per_hour - ev0.lmd_per_hour)
+                dgc = max(0.0, ev1.gold_consumed_per_hour - ev0.gold_consumed_per_hour)
+                if dlmd > 1e-6:
+                    z_idx += 1
+                    z = solver.NumVar(0.0, float(rem), f"{shift_tag}_sf_el_{k}_{z_idx}")
+                    solver.Add(z <= float(rem) * x)
+                    solver.Add(z <= s_elite)
+                    if gold_mode == "balanced" and dgc > 1e-6 and elite_upper <= rem:
+                        solver.Add(z >= s_elite - float(elite_upper) * (1.0 - x))
+                    lmd_terms.append((sw * dlmd) * z)
+                    if dgc > 1e-6:
+                        gold_cons_terms.append((sw * dgc) * z)
+        elif product == "F_GOLD" and (s_bs is not None or s_rh is not None):
+            for tc, x in pairs:
+                has_bs_sk = s_bs is not None and any(
+                    sk.buff_id == "manu_formula_spd&cost_bd[000]" for op in tc.operators for sk in op.factory_skills
+                )
+                has_rh_sk = s_rh is not None and any(
+                    sk.buff_id == "manu_formula_spd&cost_bd[100]" for op in tc.operators for sk in op.factory_skills
+                )
+                if not (has_bs_sk or has_rh_sk):
+                    continue
+                local_ctx = _build_local_team_context(facility, tc.operators, clean_ctx)
+                ev0 = evaluate_factory(facility, tc.operators, local_ctx, config, duration_hours=shift_hours)
+                if has_bs_sk and s_bs is not None:
+                    rem_bs = max(0, 3 - local_ctx.tokens.blacksteel_in_base)
+                    if rem_bs > 0:
+                        tok1 = replace(local_ctx.tokens, blacksteel_in_base=local_ctx.tokens.blacksteel_in_base + 1)
+                        ev1 = evaluate_factory(
+                            facility, tc.operators, replace(local_ctx, tokens=tok1), config, duration_hours=shift_hours
+                        )
+                        d_gp = max(0.0, ev1.gold_produced_per_hour - ev0.gold_produced_per_hour)
+                        d_gl = max(0.0, ev1.gold_lmd_equiv_per_hour - ev0.gold_lmd_equiv_per_hour)
+                        if d_gp > 1e-6 or d_gl > 1e-6:
+                            z_idx += 1
+                            z = solver.NumVar(0.0, float(rem_bs), f"{shift_tag}_sf_bs_{k}_{z_idx}")
+                            solver.Add(z <= float(rem_bs) * x)
+                            solver.Add(z <= s_bs)
+                            if d_gp > 1e-6:
+                                gold_prod_terms.append((sw * d_gp) * z)
+                            if d_gl > 1e-6:
+                                gold_lmd_eq_terms.append((sw * d_gl) * z)
+                if has_rh_sk and s_rh is not None:
+                    rem_rh = max(0, 5 - local_ctx.tokens.rhine_in_base)
+                    if rem_rh > 0:
+                        tok1 = replace(local_ctx.tokens, rhine_in_base=local_ctx.tokens.rhine_in_base + 1)
+                        ev1 = evaluate_factory(
+                            facility, tc.operators, replace(local_ctx, tokens=tok1), config, duration_hours=shift_hours
+                        )
+                        d_gp = max(0.0, ev1.gold_produced_per_hour - ev0.gold_produced_per_hour)
+                        d_gl = max(0.0, ev1.gold_lmd_equiv_per_hour - ev0.gold_lmd_equiv_per_hour)
+                        if d_gp > 1e-6 or d_gl > 1e-6:
+                            z_idx += 1
+                            z = solver.NumVar(0.0, float(rem_rh), f"{shift_tag}_sf_rh_{k}_{z_idx}")
+                            solver.Add(z <= float(rem_rh) * x)
+                            solver.Add(z <= s_rh)
+                            if d_gp > 1e-6:
+                                gold_prod_terms.append((sw * d_gp) * z)
+                            if d_gl > 1e-6:
+                                gold_lmd_eq_terms.append((sw * d_gl) * z)
+
+    return lmd_terms, gold_prod_terms, gold_lmd_eq_terms, gold_cons_terms
 
 
 def _solve_cyclic_milp_model(
@@ -580,9 +1655,19 @@ def _solve_cyclic_milp_model(
     dorm_free_cap_by_t: list[int],
     config: dict[str, Any],
     gold_mode: str,
-    time_limit_ms: int = 6000,
-) -> tuple[list[dict[str, tuple[OwnedOperator, ...]]], list[set[str]]] | None:
-    """Solve 3-period cyclic MILP with exact per-op morale budgets and 20-slot Dorm cap."""
+    time_limit_ms: int = 30000,
+    free_power_by_t: list[list[SupportPowerCand]] | None = None,
+    free_power_slots_by_t: list[list[str]] | None = None,
+    free_office_by_t: list[list[SupportOfficeCand]] | None = None,
+    free_rec_by_t: list[list[SupportReceptionCand]] | None = None,
+    drone_lmd_value: float = 0.0,
+    regimes_by_t: list[CCPowerRegime] | None = None,
+) -> tuple[
+    list[dict[str, tuple[OwnedOperator, ...]]],
+    list[set[str]],
+    list[dict[str, tuple[OwnedOperator, ...]]],
+] | None:
+    """Solve 3-period cyclic MILP jointly across TP, Factories, and free Power/Office/Reception slots."""
     num_shifts = len(teams_by_t)
     tpl_by_key = {t.key: t for t in templates}
     all_fids = [fid for tpl in templates for fid in tpl.facility_ids]
@@ -590,21 +1675,28 @@ def _solve_cyclic_milp_model(
     max_morale = float(morale_cfg["max_morale"])
     dorm_rec = float(morale_cfg["dorm_recovery_per_hour"])
     dorm_gain_per_period = dorm_rec * shift_hours
+    office_def = config["facilities"].get("office")
+    rec_def = config["facilities"].get("reception")
 
     def _build_and_solve(ratio_override: float | None = None) -> tuple[
         list[dict[str, tuple[OwnedOperator, ...]]],
         list[set[str]],
+        list[dict[str, tuple[OwnedOperator, ...]]],
         float,
         float,
         float,
     ] | None:
         solver = _create_milp_solver()
-        solver.SetTimeLimit(time_limit_ms)
+        pass_limit_ms = max(10000, time_limit_ms // 2) if gold_mode == "balanced" else time_limit_ms
+        solver.SetTimeLimit(pass_limit_ms)
 
         vars_by_t: list[dict[str, list[tuple[TeamCandidate, Any]]]] = []
+        pwr_vars_by_t: list[list[tuple[SupportPowerCand, Any]]] = [[] for _ in range(num_shifts)]
+        off_vars_by_t: list[list[tuple[SupportOfficeCand, Any]]] = [[] for _ in range(num_shifts)]
+        rec_vars_by_t: list[list[tuple[SupportReceptionCand, Any]]] = [[] for _ in range(num_shifts)]
         op_work_vars: dict[tuple[str, int], list[Any]] = {}
         op_drain_terms: dict[tuple[str, int], list[tuple[float, Any]]] = {}
-        all_prod_cids: set[str] = set()
+        all_var_cids: set[str] = set()
 
         for t in range(num_shifts):
             rvars: dict[str, list[tuple[TeamCandidate, Any]]] = {}
@@ -621,15 +1713,55 @@ def _solve_cyclic_milp_model(
                     op_drains = drains_map.get(tc.op_ids, ())
                     for op, d_val in zip(tc.operators, op_drains):
                         cid = op.char_id
-                        all_prod_cids.add(cid)
+                        all_var_cids.add(cid)
                         op_work_vars.setdefault((cid, t), []).append(v)
                         op_drain_terms.setdefault((cid, t), []).append((d_val * shift_hours, v))
                 solver.Add(solver.Sum([v for _, v in rlist]) == tpl.required_count)
                 rvars[k] = rlist
             vars_by_t.append(rvars)
 
+            # Free Power Plant slots
+            if free_power_by_t and free_power_slots_by_t and free_power_slots_by_t[t] and free_power_by_t[t]:
+                p_list: list[tuple[SupportPowerCand, Any]] = []
+                for idx, pc in enumerate(free_power_by_t[t]):
+                    vp = solver.BoolVar(f"p{t}_{idx}")
+                    p_list.append((pc, vp))
+                    cid = pc.op.char_id
+                    all_var_cids.add(cid)
+                    op_work_vars.setdefault((cid, t), []).append(vp)
+                    op_drain_terms.setdefault((cid, t), []).append((pc.drain_per_hour * shift_hours, vp))
+                solver.Add(solver.Sum([vp for _, vp in p_list]) <= len(free_power_slots_by_t[t]))
+                pwr_vars_by_t[t] = p_list
+
+            # Free HR Office slot
+            if free_office_by_t and office_def and free_office_by_t[t]:
+                o_list: list[tuple[SupportOfficeCand, Any]] = []
+                for idx, oc in enumerate(free_office_by_t[t]):
+                    vo = solver.BoolVar(f"o{t}_{idx}")
+                    o_list.append((oc, vo))
+                    cid = oc.op.char_id
+                    all_var_cids.add(cid)
+                    op_work_vars.setdefault((cid, t), []).append(vo)
+                    op_drain_terms.setdefault((cid, t), []).append((oc.drain_per_hour * shift_hours, vo))
+                solver.Add(solver.Sum([vo for _, vo in o_list]) <= 1)
+                off_vars_by_t[t] = o_list
+
+            # Free Reception Room slot
+            if free_rec_by_t and rec_def and free_rec_by_t[t]:
+                rc_list: list[tuple[SupportReceptionCand, Any]] = []
+                for idx, rc in enumerate(free_rec_by_t[t]):
+                    vr = solver.BoolVar(f"rc{t}_{idx}")
+                    rc_list.append((rc, vr))
+                    for op, d_val in zip(rc.ops, rc.drains_per_hour):
+                        cid = op.char_id
+                        all_var_cids.add(cid)
+                        op_work_vars.setdefault((cid, t), []).append(vr)
+                        op_drain_terms.setdefault((cid, t), []).append((d_val * shift_hours, vr))
+                solver.Add(solver.Sum([vr for _, vr in rc_list]) <= 1)
+                rec_vars_by_t[t] = rc_list
+
         all_support_cids = {cid for sd in support_drains_by_t for cid in sd}
-        all_cids = all_prod_cids | all_support_cids
+        all_cids = all_var_cids | all_support_cids
 
         rest_vars: dict[tuple[str, int], Any] = {}
         dorm_usage_by_t: list[list[Any]] = [[] for _ in range(num_shifts)]
@@ -683,7 +1815,11 @@ def _solve_cyclic_milp_model(
         gold_lmd_eq_terms: list[Any] = []
         gold_cons_terms: list[Any] = []
         exp_terms: list[Any] = []
+        sec_terms: list[Any] = []
         sw = 1.0 / num_shifts
+        w_drone = drone_lmd_value if drone_lmd_value > 0 else 0.05
+        w_office = 0.005
+        w_rec = 0.005
 
         for t in range(num_shifts):
             rvars = vars_by_t[t]
@@ -700,6 +1836,13 @@ def _solve_cyclic_milp_model(
                     if tc.exp_per_hour > 0:
                         exp_terms.append((sw * tc.exp_per_hour) * v)
 
+            for pc, vp in pwr_vars_by_t[t]:
+                sec_terms.append((sw * w_drone * pc.drone_delta) * vp)
+            for oc, vo in off_vars_by_t[t]:
+                sec_terms.append((sw * (w_office * oc.contact_speed_pct + 0.0005)) * vo)
+            for rc, vr in rec_vars_by_t[t]:
+                sec_terms.append((sw * (w_rec * rc.clue_speed_pct + 0.0005)) * vr)
+
             x_lmd, x_gcons, x_exp = _add_shift_cross_room_terms(solver, f"c{t}", rvars, tpl_by_key, sw)
             lmd_terms.extend(x_lmd)
             gold_cons_terms.extend(x_gcons)
@@ -714,6 +1857,28 @@ def _solve_cyclic_milp_model(
             gold_cons_terms.extend(s2_gc)
             exp_terms.extend(s2_exp)
 
+            if regimes_by_t is not None and t < len(regimes_by_t):
+                n_fp = len(free_power_slots_by_t[t]) if (free_power_slots_by_t and t < len(free_power_slots_by_t)) else 0
+                sf_lmd, sf_gp, sf_gl, sf_gc = _add_support_faction_terms(
+                    solver=solver,
+                    shift_tag=f"c{t}",
+                    rvars=rvars,
+                    tpl_by_key=tpl_by_key,
+                    pwr_vars=pwr_vars_by_t[t],
+                    off_vars=off_vars_by_t[t],
+                    rec_vars=rec_vars_by_t[t],
+                    reg_t=regimes_by_t[t],
+                    config=config,
+                    shift_hours=shift_hours,
+                    sw=sw,
+                    gold_mode=gold_mode,
+                    n_free_power_slots=n_fp,
+                )
+                lmd_terms.extend(sf_lmd)
+                gold_prod_terms.extend(sf_gp)
+                gold_lmd_eq_terms.extend(sf_gl)
+                gold_cons_terms.extend(sf_gc)
+
         weights = config["economics"]["weights"]
         w_tr = float(weights["trading_lmd"])
         w_gold = float(weights["factory_gold_lmd_equiv"])
@@ -726,6 +1891,7 @@ def _solve_cyclic_milp_model(
         g_cons_expr = solver.Sum(gold_cons_terms) if gold_cons_terms else 0.0
         exp_expr = solver.Sum(exp_terms) if exp_terms else 0.0
 
+        sec_expr = solver.Sum(sec_terms) if sec_terms else 0.0
         if gold_mode == "balanced":
             eff_lmd = solver.NumVar(0.0, 50_000.0, "eff_lmd")
             solver.Add(eff_lmd <= lmd_expr)
@@ -739,16 +1905,17 @@ def _solve_cyclic_milp_model(
             solver.Add(surplus_gold <= big_m * has_surplus)
 
             solver.Maximize(
-                w_gold * (eff_lmd + 0.05 * lmd_per_gold * surplus_gold) + w_exp * exp_expr
+                w_gold * (eff_lmd + 0.05 * lmd_per_gold * surplus_gold) + w_exp * exp_expr + sec_expr
             )
         else:
-            solver.Maximize(w_tr * lmd_expr + w_gold * g_lmd_eq_expr + w_exp * exp_expr)
+            solver.Maximize(w_tr * lmd_expr + w_gold * g_lmd_eq_expr + w_exp * exp_expr + sec_expr)
 
         status = solver.Solve()
         if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
             return None
 
         out_assigns: list[dict[str, tuple[OwnedOperator, ...]]] = []
+        sup_assigns: list[dict[str, tuple[OwnedOperator, ...]]] = [{} for _ in range(num_shifts)]
         rest_by_t: list[set[str]] = [set() for _ in range(num_shifts)]
         for t in range(num_shifts):
             prod_t: dict[str, tuple[OwnedOperator, ...]] = {fid: () for fid in all_fids}
@@ -760,6 +1927,20 @@ def _solve_cyclic_milp_model(
                     prod_t[fid] = tc.operators
             out_assigns.append(prod_t)
 
+            if free_power_slots_by_t and free_power_slots_by_t[t]:
+                chosen_p = [pc for pc, vp in pwr_vars_by_t[t] if vp.solution_value() > 0.5]
+                chosen_p.sort(key=lambda pc: (-pc.drone_delta, pc.drain_per_hour, pc.op.name))
+                for pid, pc in zip(free_power_slots_by_t[t], chosen_p):
+                    sup_assigns[t][pid] = (pc.op,)
+            if office_def:
+                chosen_o = [oc for oc, vo in off_vars_by_t[t] if vo.solution_value() > 0.5]
+                if chosen_o:
+                    sup_assigns[t][office_def["id"]] = (chosen_o[0].op,)
+            if rec_def:
+                chosen_r = [rc for rc, vr in rec_vars_by_t[t] if vr.solution_value() > 0.5]
+                if chosen_r:
+                    sup_assigns[t][rec_def["id"]] = chosen_r[0].ops
+
         for (cid, t), r_var in rest_vars.items():
             if r_var.solution_value() > 0.5:
                 rest_by_t[t].add(cid)
@@ -767,19 +1948,19 @@ def _solve_cyclic_milp_model(
         lmd_val = float(lmd_expr.solution_value()) if hasattr(lmd_expr, "solution_value") else float(lmd_expr)
         gp_val = float(g_prod_expr.solution_value()) if hasattr(g_prod_expr, "solution_value") else float(g_prod_expr)
         gc_val = float(g_cons_expr.solution_value()) if hasattr(g_cons_expr, "solution_value") else float(g_cons_expr)
-        return out_assigns, rest_by_t, lmd_val, gp_val, gc_val
+        return out_assigns, rest_by_t, sup_assigns, lmd_val, gp_val, gc_val
 
     res = _build_and_solve(ratio_override=None)
     if res is None:
         return None
-    out_assigns, rest_by_t, lmd_val, gp_val, gc_val = res
+    out_assigns, rest_by_t, sup_assigns, lmd_val, gp_val, gc_val = res
 
     if gold_mode == "balanced" and gc_val > gp_val + 1e-6 and gc_val > 1e-6:
         res2 = _build_and_solve(ratio_override=lmd_val / gc_val)
         if res2 is not None:
-            out_assigns, rest_by_t = res2[0], res2[1]
+            out_assigns, rest_by_t, sup_assigns = res2[0], res2[1], res2[2]
 
-    return out_assigns, rest_by_t
+    return out_assigns, rest_by_t, sup_assigns
 
 
 def _pack_cyclic_period_assignment(
@@ -788,6 +1969,7 @@ def _pack_cyclic_period_assignment(
     rest_ids: set[str],
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
+    extra_support: dict[str, tuple[OwnedOperator, ...]] | None = None,
 ) -> dict[str, tuple[OwnedOperator, ...]]:
     """Merge support + production rooms and pack Dorms prioritizing token holders and resting ops."""
     facs = config["facilities"]
@@ -803,6 +1985,10 @@ def _pack_cyclic_period_assignment(
     reception_def = facs.get("reception")
     if reception_def:
         out[reception_def["id"]] = reg.reception_ops
+    if extra_support:
+        for sid, s_ops in extra_support.items():
+            if s_ops:
+                out[sid] = s_ops
 
     dorm_list = facs.get("dormitories", [])
     if dorm_list:
@@ -870,7 +2056,7 @@ def optimize_cyclic_three_shifts(
                 syn_flags,
                 excluded_ids=reg.reserved_ids,
                 duration_hours=shift_hours,
-                max_teams=70,
+                max_teams=80,
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
             )
@@ -900,7 +2086,7 @@ def optimize_cyclic_three_shifts(
             gold_mode=gold_mode,
             solve_a=True,
             solve_b=False,
-            time_limit_ms=2000,
+            time_limit_ms=8000,
         )
         prod_a = solved[0] if solved else {f["id"]: () for f in facilities_ordered}
         used = set(reg.reserved_ids) | {op.char_id for ops in prod_a.values() for op in ops}
@@ -914,7 +2100,7 @@ def optimize_cyclic_three_shifts(
     shortlist: list[CCPowerRegime] = []
     shortlist_names: set[str] = set()
     for _sc, r in scored_regimes:
-        if len(shortlist) >= 3:
+        if len(shortlist) >= 5:
             break
         shortlist.append(r)
         shortlist_names.add(r.name)
@@ -953,7 +2139,7 @@ def optimize_cyclic_three_shifts(
                 syn_flags,
                 excluded_ids=reg.reserved_ids,
                 duration_hours=shift_hours,
-                max_teams=80,
+                max_teams=90,
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
             )
@@ -988,112 +2174,192 @@ def optimize_cyclic_three_shifts(
 
     prod_slots = sum(int(f["max_operators"]) for f in facilities_ordered)
     dorm_rec = float(effective_config["morale"]["dorm_recovery_per_hour"])
+    demand = _owned_token_demand(owned_ops)
+    demanded_dorm_holders = _discover_dorm_token_ops(owned_ops, demand=demand)
+    n_dh = len(demanded_dorm_holders)
+    base_caps = list(dict.fromkeys(c for c in (n_dh, 3, 2, 0) if 0 <= c <= n_dh))
     best_eval: FullCyclicEvaluation | None = None
+    facs_cfg = effective_config["facilities"]
+    power_list_cfg = facs_cfg.get("power_plants", [])
+    office_def_cfg = facs_cfg.get("office")
+    rec_def_cfg = facs_cfg.get("reception")
+    seen_triple_sigs: set[tuple[Any, ...]] = set()
 
     for reg_main in shortlist:
-        for holder_cap in (None, 3, 2, 0):
-            triple = _build_cyclic_support_triple(
+        for holder_cap in base_caps:
+            triples = _build_cyclic_support_triples(
                 reg_main,
                 owned_ops,
                 effective_config,
                 shift_hours=shift_hours,
                 allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 max_dorm_holders=holder_cap,
+                max_alt_variants=1,
             )
-            support_drains_by_t = [
-                _compute_regime_support_drains(reg_t, effective_config, shift_hours) for reg_t in triple
-            ]
-            dorm_free_cap_by_t = [
-                max(0, total_dorm_slots - sum(len(ops) for ops in reg_t.dorm_token_ops.values()))
-                for reg_t in triple
-            ]
-
-            # Fast pre-MILP Dorm-slot pigeonhole feasibility check (avoids wasted SCIP timeouts)
-            all_sids = {cid for sd in support_drains_by_t for cid in sd}
-            forced_support_rest = [0, 0, 0]
-            flex_support_rest = 0
-            for cid in all_sids:
-                worked_t = [t for t in range(3) if cid in support_drains_by_t[t]]
-                total_burn = sum(shift_hours * support_drains_by_t[t][cid] for t in worked_t)
-                if len(worked_t) == 2 and total_burn > 1e-9:
-                    off_t = 3 - worked_t[0] - worked_t[1]
-                    forced_support_rest[off_t] += 1
-                elif len(worked_t) == 1 and total_burn > 1e-9:
-                    flex_support_rest += 1
-
-            free_after_forced = [dorm_free_cap_by_t[t] - forced_support_rest[t] for t in range(3)]
-            if any(f < 0 for f in free_after_forced):
-                continue
-            if (
-                prod_slots > 0
-                and dorm_rec * shift_hours > 1e-9
-                and sum(free_after_forced) - flex_support_rest < int(math.ceil(1.5 * prod_slots))
-            ):
-                continue
-
-            teams_by_t: list[dict[str, list[TeamCandidate]]] = []
-            extras_by_t: list[dict[str, dict[frozenset[str], Stage2TeamExtras]]] = []
-            op_drains_by_t: list[dict[str, dict[frozenset[str], tuple[float, ...]]]] = []
-
-            for reg_t in triple:
-                tm, ex, dr = _get_period_data(reg_t)
-                teams_by_t.append(tm)
-                extras_by_t.append(ex)
-                op_drains_by_t.append(dr)
-
-            solved = _solve_cyclic_milp_model(
-                shift_hours=shift_hours,
-                templates=templates,
-                teams_by_t=teams_by_t,
-                extras_by_t=extras_by_t,
-                op_drains_by_t=op_drains_by_t,
-                support_drains_by_t=support_drains_by_t,
-                dorm_free_cap_by_t=dorm_free_cap_by_t,
-                config=effective_config,
-                gold_mode=gold_mode,
-                time_limit_ms=4500,
-            )
-            if solved is None:
-                continue
-
-            prod_assigns, rest_by_t = solved
-            full_shifts: list[dict[str, tuple[OwnedOperator, ...]]] = []
-            for t in range(3):
-                reg_t = triple[t]
-                prod_t = prod_assigns[t]
-                other_prod_ids = {
-                    op.char_id
-                    for t2 in range(3)
-                    if t2 != t
-                    for ops in prod_assigns[t2].values()
-                    for op in ops
-                }
-                used_t = (
-                    set(reg_t.reserved_ids)
-                    | set(rest_by_t[t])
-                    | other_prod_ids
-                    | {op.char_id for ops in prod_t.values() for op in ops}
+            for triple in triples:
+                tsig = tuple(
+                    (
+                        frozenset(o.char_id for o in r.cc_ops),
+                        frozenset((pid, frozenset(o.char_id for o in pops)) for pid, pops in r.power_assignments.items()),
+                        frozenset(o.char_id for o in r.office_ops),
+                        frozenset(o.char_id for o in r.reception_ops),
+                        frozenset(o.char_id for ops in r.dorm_token_ops.values() for o in ops),
+                    )
+                    for r in triple
                 )
-                prod_t = _fill_partial_rooms(prod_t, facilities_ordered, owned_ops, used_t)
-                full_shifts.append(
-                    _pack_cyclic_period_assignment(reg_t, prod_t, rest_by_t[t], owned_ops, effective_config)
+                if tsig in seen_triple_sigs:
+                    continue
+                seen_triple_sigs.add(tsig)
+
+                support_drains_by_t = [
+                    _compute_regime_support_drains(reg_t, effective_config, shift_hours) for reg_t in triple
+                ]
+                dorm_free_cap_by_t = [
+                    max(0, total_dorm_slots - sum(len(ops) for ops in reg_t.dorm_token_ops.values()))
+                    for reg_t in triple
+                ]
+
+                # Fast pre-MILP Dorm-slot pigeonhole feasibility check (fixed support + prod only)
+                all_sids = {cid for sd in support_drains_by_t for cid in sd}
+                forced_support_rest = [0, 0, 0]
+                flex_support_rest = 0
+                for cid in all_sids:
+                    worked_t = [t for t in range(3) if cid in support_drains_by_t[t]]
+                    total_burn = sum(shift_hours * support_drains_by_t[t][cid] for t in worked_t)
+                    if len(worked_t) == 2 and total_burn > 1e-9:
+                        off_t = 3 - worked_t[0] - worked_t[1]
+                        forced_support_rest[off_t] += 1
+                    elif len(worked_t) == 1 and total_burn > 1e-9:
+                        flex_support_rest += 1
+
+                free_after_forced = [dorm_free_cap_by_t[t] - forced_support_rest[t] for t in range(3)]
+                if any(f < 0 for f in free_after_forced):
+                    continue
+                if (
+                    prod_slots > 0
+                    and dorm_rec * shift_hours > 1e-9
+                    and sum(free_after_forced) - flex_support_rest < int(math.ceil(1.5 * prod_slots))
+                ):
+                    continue
+
+                teams_by_t: list[dict[str, list[TeamCandidate]]] = []
+                extras_by_t: list[dict[str, dict[frozenset[str], Stage2TeamExtras]]] = []
+                op_drains_by_t: list[dict[str, dict[frozenset[str], tuple[float, ...]]]] = []
+                free_power_by_t: list[list[SupportPowerCand]] = []
+                free_power_slots_by_t: list[list[str]] = []
+                free_office_by_t: list[list[SupportOfficeCand]] = []
+                free_rec_by_t: list[list[SupportReceptionCand]] = []
+
+                for reg_t in triple:
+                    tm, ex, dr = _get_period_data(reg_t)
+                    teams_by_t.append(tm)
+                    extras_by_t.append(ex)
+                    op_drains_by_t.append(dr)
+
+                    fp_ids = [
+                        p_def["id"]
+                        for p_def in power_list_cfg
+                        if not reg_t.power_assignments.get(p_def["id"])
+                    ]
+                    has_greyy_t = any(
+                        op.name == "Greyy the Lightningbearer"
+                        for ops in reg_t.power_assignments.values()
+                        for op in ops
+                    )
+                    pc, oc, rc = _build_free_support_candidates(
+                        reg_t,
+                        owned_ops,
+                        effective_config,
+                        shift_hours,
+                        has_free_office=bool(office_def_cfg and not reg_t.office_ops),
+                        has_free_rec=bool(rec_def_cfg and not reg_t.reception_ops),
+                        free_power_ids=fp_ids,
+                        disallow_bots_in_power=has_greyy_t,
+                    )
+                    free_power_slots_by_t.append(fp_ids)
+                    free_power_by_t.append(pc)
+                    free_office_by_t.append(oc)
+                    free_rec_by_t.append(rc)
+
+                solved = _solve_cyclic_milp_model(
+                    shift_hours=shift_hours,
+                    templates=templates,
+                    teams_by_t=teams_by_t,
+                    extras_by_t=extras_by_t,
+                    op_drains_by_t=op_drains_by_t,
+                    support_drains_by_t=support_drains_by_t,
+                    dorm_free_cap_by_t=dorm_free_cap_by_t,
+                    config=effective_config,
+                    gold_mode=gold_mode,
+                    time_limit_ms=30000,
+                    free_power_by_t=free_power_by_t,
+                    free_power_slots_by_t=free_power_slots_by_t,
+                    free_office_by_t=free_office_by_t,
+                    free_rec_by_t=free_rec_by_t,
+                    drone_lmd_value=drone_lmd_value,
+                    regimes_by_t=list(triple),
+                )
+                if solved is None:
+                    continue
+
+                prod_assigns, rest_by_t, sup_assigns = solved
+                full_shifts: list[dict[str, tuple[OwnedOperator, ...]]] = []
+                for t in range(3):
+                    reg_t = triple[t]
+                    prod_t = prod_assigns[t]
+                    sup_t = sup_assigns[t]
+                    other_work_ids = {
+                        op.char_id
+                        for t2 in range(3)
+                        if t2 != t
+                        for d_map in (prod_assigns[t2], sup_assigns[t2])
+                        for ops in d_map.values()
+                        for op in ops
+                    }
+                    used_t = (
+                        set(reg_t.reserved_ids)
+                        | set(rest_by_t[t])
+                        | other_work_ids
+                        | {op.char_id for ops in prod_t.values() for op in ops}
+                        | {op.char_id for ops in sup_t.values() for op in ops}
+                    )
+                    prod_t = _fill_partial_rooms(prod_t, facilities_ordered, owned_ops, used_t)
+                    packed_t = _pack_cyclic_period_assignment(
+                        reg_t, prod_t, rest_by_t[t], owned_ops, effective_config, extra_support=sup_t
+                    )
+                    full_shifts.append(packed_t)
+
+                full_shifts = _backfill_cyclic_free_support(
+                    full_shifts,
+                    triple,
+                    owned_ops,
+                    effective_config,
+                    shift_hours=shift_hours,
+                    gold_mode=gold_mode,
+                    drone_lmd_value=drone_lmd_value,
                 )
 
-            ev = evaluate_full_cyclic_schedule(
-                full_shifts,
-                shift_hours=shift_hours,
-                config=effective_config,
-                gold_mode=gold_mode,
-                drone_lmd_value=drone_lmd_value,
-                sim_cycles=10,
-            )
-            if ev.steady_state_feasible and (
-                best_eval is None or ev.objective_per_hour > best_eval.objective_per_hour + 1e-6
-            ):
-                best_eval = ev
-            # If full dorm-holder allocation succeeded, skip lower fallback caps
-            if ev.steady_state_feasible:
-                break
+                full_shifts = _backfill_cyclic_cc(
+                    full_shifts,
+                    owned_ops,
+                    effective_config,
+                    shift_hours=shift_hours,
+                    gold_mode=gold_mode,
+                    drone_lmd_value=drone_lmd_value,
+                    triple=triple,
+                )
+
+                ev = evaluate_full_cyclic_schedule(
+                    full_shifts,
+                    shift_hours=shift_hours,
+                    config=effective_config,
+                    gold_mode=gold_mode,
+                    drone_lmd_value=drone_lmd_value,
+                    sim_cycles=10,
+                )
+                if ev.steady_state_feasible:
+                    if best_eval is None or _schedule_rank_key(ev) > _schedule_rank_key(best_eval):
+                        best_eval = ev
 
     if best_eval is None:
         empty = {f["id"]: () for f in facilities_ordered}
