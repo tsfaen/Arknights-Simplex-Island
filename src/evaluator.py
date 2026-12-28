@@ -27,11 +27,14 @@ from src.skills import (
     BaseContext,
     BaseTokens,
     is_alter_operator,
+    is_cc_smiley_skill,
     parse_control_skill,
     parse_dorm_skill,
     parse_office_skill,
     parse_power_skill,
     parse_reception_skill,
+    reception_operator_innate_pct,
+    reception_room_and_ambience_pct,
     skill_applies_to_product,
     time_avg_jaye_e0_bonus,
     time_avg_linear_ramp,
@@ -387,8 +390,12 @@ def _compute_cc_drains_internal(
                 else:
                     self_mods[idx] -= 0.5
             elif tag == "mutsumi_passion_tp":
-                self_mods[idx] += 0.01 * (passion // 8)
-            elif tag == "sakiko_passion_drain" and passion >= 40 and not has_mutsumi_reset:
+                has_self_reset = has_sakiko and any(
+                    s.buff_id == "control_mp_cost_reset[000]" for s in op.skills_for_room("CONTROL")
+                )
+                if not has_self_reset:
+                    self_mods[idx] += 0.01 * (passion // 8)
+            elif tag == "sakiko_passion_drain" and passion >= 40:
                 self_mods[idx] += 0.05
             elif tag == "nyamu_sakiko_drain" and has_sakiko:
                 for j, other in enumerate(cc_ops):
@@ -419,9 +426,11 @@ def _compute_power_room_drone_pct(
     power_operation_platforms: int,
     power_laterano_count: int,
     duration_hours: float = 24.0,
+    rhine_in_base: int = 0,
+    stationed_names: frozenset[str] | set[str] = frozenset(),
+    max_drone_cap: int = 235,
 ) -> float:
     """Single source of truth for a Power Plant's hourly drone recovery speed bonus (%)."""
-    max_drone_cap = 100 + 50 * num_power_plants
     drone_pct = 5.0 * len(operators) if operators else 0.0
     for op in operators:
         for sk in op.skills_for_room("POWER"):
@@ -430,6 +439,10 @@ def _compute_power_room_drone_pct(
             tag = pinfo.special_tag
             if tag == "greyy_max_drone":
                 drone_pct += min(25.0, float(max_drone_cap // 10))
+            elif tag == "muelsyse_rhine":
+                self_counted = 1 if op.name in stationed_names else 0
+                other_rhine = max(0, rhine_in_base - self_counted)
+                drone_pct += 3.0 * min(5, other_rhine)
             elif tag == "friston_kaltsit" and "Kal'tsit" in cc_names:
                 drone_pct += 5.0
             elif tag == "phonor_logos" and logos_in_training:
@@ -716,6 +729,7 @@ def build_full_base_context(
     # Power Plant drone recovery speed (single source of truth shared with evaluate_power_plant)
     logos_in_training = any(t.name == "Logos" for t in training_ops)
     power_laterano_count = sum(1 for p_ops in power_ops_by_room for op in p_ops if op.nation_id == "laterano")
+    max_drone_cap = int(config.get("economics", {}).get("max_drone_cap", 235))
     drone_speed_bonus_pct = sum(
         _compute_power_room_drone_pct(
             p_ops,
@@ -726,11 +740,20 @@ def build_full_base_context(
             power_operation_platforms=power_operation_platforms,
             power_laterano_count=power_laterano_count,
             duration_hours=duration_hours,
+            rhine_in_base=rhine_in_base,
+            stationed_names=stationed_names,
+            max_drone_cap=max_drone_cap,
         )
         for p_ops in power_ops_by_room
     )
 
     # Global & faction CC buffs
+    cc_smiley_count = sum(
+        1
+        for op in cc_ops
+        for sk in op.skills_for_room("CONTROL")
+        if is_cc_smiley_skill(sk.buff_id)
+    )
     cc_global_tp_eff = 0.0
     cc_global_fac_eff = 0.0
     cc_global_gold_eff = 0.0
@@ -745,12 +768,14 @@ def build_full_base_context(
     cc_kjerag_3op_tp_eff = 0.0
     cc_hoederer_tp_limit = 0
     cc_other_room_drain_mod = 0.0
+    cc_support_room_drain_mod = 0.0
     cc_dorm_all_rec = 0.0
     cc_dorm_elite_rec = 0.0
     cc_hire_speed_pct = 0.0
     cc_saileach_hire_active = False
     cc_clue_speed_strongest = 0.0
     cc_clue_speed_extra = 0.0
+    cc_ines_clue_speed_pct = 0.0
     gladiia_cc_active = False
 
     for op in cc_ops:
@@ -789,14 +814,18 @@ def build_full_base_context(
                     cc_hoederer_tp_limit,
                     2 if sk.buff_id == "control_meeting&ord[001]" else 1,
                 )
+                cc_ines_clue_speed_pct = max(cc_ines_clue_speed_pct, 5.0)
             elif tag == "wisadel_babel":
                 val = -0.20 if "Civilight Eterna" in cc_names else -0.10
                 cc_other_room_drain_mod = min(cc_other_room_drain_mod, val)
+                cc_support_room_drain_mod = min(cc_support_room_drain_mod, val)
             elif tag == "mlynar_business":
-                cc_other_room_drain_mod = min(cc_other_room_drain_mod, -0.10)
+                cc_other_room_drain_mod = min(cc_other_room_drain_mod, -0.05 * cc_smiley_count)
+                cc_support_room_drain_mod = min(cc_support_room_drain_mod, -(0.10 + 0.05 * cc_smiley_count))
             elif tag == "chongyue_solitary":
                 val = -(0.05 + 0.05 * (worldly_plight // 20))
                 cc_other_room_drain_mod = min(cc_other_room_drain_mod, val)
+                cc_support_room_drain_mod = min(cc_support_room_drain_mod, val)
             elif tag == "flametail_pinus":
                 cc_pinus_exp_eff = 10.0
                 cc_pinus_gold_eff = -10.0
@@ -862,11 +891,13 @@ def build_full_base_context(
         cc_kjerag_3op_tp_eff=cc_kjerag_3op_tp_eff,
         cc_hoederer_tp_limit=cc_hoederer_tp_limit,
         cc_other_room_drain_mod=cc_other_room_drain_mod,
+        cc_support_room_drain_mod=cc_support_room_drain_mod,
         cc_dorm_all_rec=cc_dorm_all_rec,
         cc_dorm_elite_rec=cc_dorm_elite_rec,
         cc_hire_speed_pct=cc_hire_speed_pct,
         cc_saileach_hire_active=cc_saileach_hire_active,
         cc_clue_speed_pct=cc_clue_speed_strongest + cc_clue_speed_extra,
+        cc_ines_clue_speed_pct=cc_ines_clue_speed_pct,
         office_clue_speed_pct=office_clue_speed_pct,
         wild_mane_fac_eff=5.0 if justice_knight_in_power else 0.0,
         effective_power_plants=effective_power_plants,
@@ -1680,6 +1711,7 @@ def evaluate_power_plant(
     base_drain = float(config["morale"]["base_drain_per_hour"].get(str(n), 1.0)) if n else 0.0
     min_drain = float(config["morale"].get("min_drain_per_hour", 0.05))
     tok = base_ctx.tokens
+    max_drone_cap = int(config.get("economics", {}).get("max_drone_cap", 235))
     drone_pct = _compute_power_room_drone_pct(
         operators,
         num_power_plants=tok.num_power_plants,
@@ -1689,11 +1721,14 @@ def evaluate_power_plant(
         power_operation_platforms=tok.power_operation_platforms,
         power_laterano_count=tok.power_laterano_count,
         duration_hours=duration_hours,
+        rhine_in_base=tok.rhine_in_base,
+        stationed_names=base_ctx.stationed_names,
+        max_drone_cap=max_drone_cap,
     )
     drains: list[float] = []
     for op in operators:
         d_mod = sum(parse_power_skill(sk).self_drain_mod for sk in op.skills_for_room("POWER"))
-        drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_other_room_drain_mod), 6))
+        drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_support_room_drain_mod), 6))
     return RoomEvaluation(
         facility_id=facility["id"],
         room_type="POWER",
@@ -1738,7 +1773,7 @@ def evaluate_office(
                 speed_pct += step * tok.total_dorm_levels
             elif oinfo.special_tag == "kaltsit_alt_elite_facs":
                 speed_pct += 4.0 * min(5, base_ctx.num_elite_facilities)
-        drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_other_room_drain_mod), 6))
+        drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_support_room_drain_mod), 6))
     speed_pct += (5.0 if n > 0 else 0.0) + tok.cc_hire_speed_pct
     if tok.cc_saileach_hire_active and n > 0 and speed_pct < 30.0:
         speed_pct += 20.0
@@ -1759,6 +1794,7 @@ def evaluate_reception(
     operators: tuple[OwnedOperator, ...],
     base_ctx: BaseContext,
     config: dict[str, Any],
+    duration_hours: float = 24.0,
 ) -> RoomEvaluation:
     """Evaluate Reception Room clue search speed and morale drain."""
     n = len(operators)
@@ -1769,13 +1805,18 @@ def evaluate_reception(
     drains: list[float] = []
     tok = base_ctx.tokens
     for op in operators:
+        clue_pct += reception_operator_innate_pct(op.rarity, op.elite)
+        if op.name == "Ines" and tok.cc_ines_clue_speed_pct > 0:
+            clue_pct += tok.cc_ines_clue_speed_pct
         d_mod = 0.0
         for sk in op.skills_for_room("MEETING"):
             rinfo = parse_reception_skill(sk)
             clue_pct += rinfo.clue_speed_pct
             d_mod += rinfo.self_drain_mod
             tag = rinfo.special_tag
-            if tag == "iana_intel":
+            if tag == "ines_ramp":
+                clue_pct += time_avg_linear_ramp(20.0, 2.0, 30.0, duration_hours)
+            elif tag == "iana_intel":
                 clue_pct += 5.0 * tok.intelligence_reserve
             elif tag == "laios_monster_meal":
                 clue_pct += 2.0 * tok.monster_meal
@@ -1811,7 +1852,9 @@ def evaluate_reception(
                 clue_pct += 10.0
             elif tag == "ri_recon_orchid" and "Violet Mizutsune Orchid" in tok.cc_names:
                 clue_pct += 10.0
-        drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_other_room_drain_mod), 6))
+        drains.append(round(max(min_drain, base_drain + d_mod + tok.cc_support_room_drain_mod), 6))
+    if n > 0:
+        clue_pct += reception_room_and_ambience_pct(int(facility["level"]), tok.total_dorm_levels)
     clue_pct += tok.cc_clue_speed_pct + tok.office_clue_speed_pct
     return RoomEvaluation(
         facility_id=facility["id"],
@@ -1946,7 +1989,7 @@ def evaluate_full_shift(
         rooms[o_def["id"]] = evaluate_office(o_def, assignments.get(o_def["id"], ()), base_ctx, config)
     if facs.get("reception"):
         r_def = facs["reception"]
-        rooms[r_def["id"]] = evaluate_reception(r_def, assignments.get(r_def["id"], ()), base_ctx, config)
+        rooms[r_def["id"]] = evaluate_reception(r_def, assignments.get(r_def["id"], ()), base_ctx, config, duration_hours=duration_hours)
     for d_def in facs.get("dormitories", []):
         rooms[d_def["id"]] = evaluate_dormitory(d_def, assignments.get(d_def["id"], ()), base_ctx, config)
 

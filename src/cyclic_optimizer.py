@@ -75,6 +75,7 @@ from src.skills import (
     parse_control_skill,
     parse_office_skill,
     parse_reception_skill,
+    reception_operator_innate_pct,
 )
 
 
@@ -149,7 +150,7 @@ def _compute_regime_support_drains(
         for op, d in zip(ev.operators, ev.drains_per_hour):
             drains[op.char_id] = d
     if reception_def and reg.reception_ops:
-        ev = evaluate_reception(reception_def, reg.reception_ops, base_ctx, config)
+        ev = evaluate_reception(reception_def, reg.reception_ops, base_ctx, config, duration_hours=duration_hours)
         for op, d in zip(ev.operators, ev.drains_per_hour):
             drains[op.char_id] = d
     return drains
@@ -171,7 +172,9 @@ def _pick_staggered_reception(
     def _rec_key(op: OwnedOperator) -> tuple[bool, bool, float, int, str]:
         infos = [parse_reception_skill(sk) for sk in op.skills_for_room("MEETING")]
         has_bad_drain = any(i.self_drain_mod > 0 for i in infos)
-        spd = sum(i.clue_speed_pct for i in infos)
+        spd = reception_operator_innate_pct(op.rarity, op.elite) + sum(
+            27.5 if i.special_tag == "ines_ramp" else i.clue_speed_pct for i in infos
+        )
         return (has_bad_drain, _has_tf_skill(op), -spd, -op.rarity, op.name)
 
     chosen: list[OwnedOperator] = []
@@ -604,7 +607,7 @@ def _backfill_cyclic_free_support(
                 if not cur_rec:
                     solo_r: list[tuple[float, float, OwnedOperator]] = []
                     for op in avail_rec:
-                        ev_r = evaluate_reception(rec_def, (op,), base_ctx_t, config)
+                        ev_r = evaluate_reception(rec_def, (op,), base_ctx_t, config, duration_hours=shift_hours)
                         solo_r.append((ev_r.efficiency_pct, ev_r.max_drain_per_hour, op))
                     solo_r.sort(key=lambda x: (-x[0], x[1], x[2].name))
                     top_m = [x[2] for x in solo_r[:8]]
@@ -631,7 +634,7 @@ def _backfill_cyclic_free_support(
                     if sig in seen_rt:
                         continue
                     seen_rt.add(sig)
-                    ev_r = evaluate_reception(rec_def, team, base_ctx_t, config)
+                    ev_r = evaluate_reception(rec_def, team, base_ctx_t, config, duration_hours=shift_hours)
                     if ev_r.efficiency_pct > 1e-6:
                         r_cands.append((-ev_r.efficiency_pct, ev_r.max_drain_per_hour, tuple(sorted(o.name for o in team)), team))
                 r_cands.sort()

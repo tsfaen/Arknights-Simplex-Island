@@ -212,11 +212,19 @@ class FullBaseInvariantTests(unittest.TestCase):
         self.assertAlmostEqual(ev_qan.rooms["office"].efficiency_pct, 40.0)
         self.assertAlmostEqual(ev_qan.rooms["office"].drains_per_hour[0], 1.0)
 
-        # Solo Reception ops paired with a neutral op (0 clue speed, no solo skill) -> 0% bonus, 0.95 drain
+        # Solo Reception ops paired with a neutral op (0 clue speed, no solo skill) -> skill + innate + Lv3 RR(11) + 4k amb(15)
+        from src.skills import reception_operator_innate_pct, reception_room_and_ambience_pct
+        rr_amb = reception_room_and_ambience_pct(3, 20)
         neutral = self.by_name["Amiya"]
         for name in ("Harmonie", "Ho'olheyak", "Odda", "Ripresa", "Kazemaru"):
-            expected_base = 15.0 if name == "Kazemaru" else 0.0
-            ev = evaluate_full_shift({"reception": (self.by_name[name], neutral)}, self.cfg_243)
+            op = self.by_name[name]
+            expected_base = (
+                (15.0 if name == "Kazemaru" else 0.0)
+                + reception_operator_innate_pct(op.rarity, op.elite)
+                + reception_operator_innate_pct(neutral.rarity, neutral.elite)
+                + rr_amb
+            )
+            ev = evaluate_full_shift({"reception": (op, neutral)}, self.cfg_243)
             self.assertAlmostEqual(ev.rooms["reception"].efficiency_pct, expected_base, msg=name)
             self.assertAlmostEqual(ev.rooms["reception"].drains_per_hour[0], 0.95, msg=name)
 
@@ -232,13 +240,20 @@ class FullBaseInvariantTests(unittest.TestCase):
             ("Cairn", 0.0, 1.0),
             ("Laios", 20.0, 1.0),
         ]
-        for name, exp_eff, exp_drain in untriggered_rec:
-            ev = evaluate_full_shift({"reception": (self.by_name[name],)}, self.cfg_243)
+        for name, exp_skill, exp_drain in untriggered_rec:
+            op = self.by_name[name]
+            exp_eff = exp_skill + reception_operator_innate_pct(op.rarity, op.elite) + rr_amb
+            ev = evaluate_full_shift({"reception": (op,)}, self.cfg_243)
             self.assertAlmostEqual(ev.rooms["reception"].efficiency_pct, exp_eff, msg=name)
             self.assertAlmostEqual(ev.rooms["reception"].drains_per_hour[0], exp_drain, msg=name)
 
-        ev_ws = evaluate_full_shift({"reception": (self.by_name["Windscoot"],)}, self.cfg_lv1_office)
-        self.assertAlmostEqual(ev_ws.rooms["reception"].efficiency_pct, 0.0)
+        ws = self.by_name["Windscoot"]
+        ev_ws = evaluate_full_shift({"reception": (ws,)}, self.cfg_lv1_office)
+        exp_ws = reception_operator_innate_pct(ws.rarity, ws.elite) + reception_room_and_ambience_pct(
+            int(self.cfg_lv1_office["facilities"]["reception"]["level"]),
+            sum(int(d["level"]) for d in self.cfg_lv1_office["facilities"]["dormitories"]),
+        )
+        self.assertAlmostEqual(ev_ws.rooms["reception"].efficiency_pct, exp_ws)
         self.assertAlmostEqual(ev_ws.rooms["reception"].drains_per_hour[0], 1.0)
 
         # Virtuosa + Whisperain without Ebenholz -> PI is NOT converted to SR

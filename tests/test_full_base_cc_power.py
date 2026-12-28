@@ -269,20 +269,20 @@ class FullBaseCCPowerTests(unittest.TestCase):
         kaltsit = _make_op(self.db, "Kal'tsit")
 
         ev_252 = evaluate_full_shift({"power_1": (greyy_alt,), "power_2": (spuria,)}, self.cfg_252, duration_hours=24.0)
-        # 2-5-2 max drone cap = 200 -> Greyy alt +20% +5% innate; Spuria 24h avg = 19.375% +5% innate
-        self.assertAlmostEqual(ev_252.rooms["power_1"].efficiency_pct, 25.0)
+        # EN max drone cap = 235 -> Greyy alt +23% +5% innate = 28%; Spuria 24h avg = 19.375% +5% innate = 24.375%
+        self.assertAlmostEqual(ev_252.rooms["power_1"].efficiency_pct, 28.0)
         self.assertAlmostEqual(ev_252.rooms["power_2"].efficiency_pct, 24.375)
-        self.assertAlmostEqual(ev_252.tokens.drone_speed_bonus_pct, 49.375)
+        self.assertAlmostEqual(ev_252.tokens.drone_speed_bonus_pct, 52.375)
 
         ev_243 = evaluate_full_shift(
             {"control": (kaltsit,), "power_1": (greyy_alt,), "power_2": (friston,)},
             self.cfg_243,
             duration_hours=24.0,
         )
-        # 2-4-3 max drone cap = 250 -> Greyy alt +25% +5% innate; Friston +10% +5% (Kal'tsit) +5% innate
-        self.assertAlmostEqual(ev_243.rooms["power_1"].efficiency_pct, 30.0)
+        # EN max drone cap = 235 -> Greyy alt +23% +5% innate = 28%; Friston +10% +5% (Kal'tsit) +5% innate = 20%
+        self.assertAlmostEqual(ev_243.rooms["power_1"].efficiency_pct, 28.0)
         self.assertAlmostEqual(ev_243.rooms["power_2"].efficiency_pct, 20.0)
-        self.assertAlmostEqual(ev_243.tokens.drone_speed_bonus_pct, 50.0)
+        self.assertAlmostEqual(ev_243.tokens.drone_speed_bonus_pct, 48.0)
 
     def test_global_cc_fallback_and_team_candidate_tag_counts(self) -> None:
         # Global CC fallback without Swire/Amiya/Kal'tsit (include 2 Power fillers so CC ops stay in CC)

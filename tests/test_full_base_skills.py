@@ -284,7 +284,8 @@ class FullBaseSkillsTests(unittest.TestCase):
         ev = evaluate_full_shift(assignments, self.cfg_243)
         self.assertEqual(ev.max_cc_drain_per_hour, 0.0)
         self.assertEqual(ev.tokens.intelligence_reserve, 5)
-        self.assertAlmostEqual(ev.rooms["reception"].efficiency_pct, 30.0)
+        # Iana E2 5* (5+4+16=25%) + skill(5+25=30%) + Lv3 RR(11%) + 4k amb(15%) = 81%
+        self.assertAlmostEqual(ev.rooms["reception"].efficiency_pct, 81.0)
         # Fiammetta excludes Nightingale's all-dorm +0.15/hr -> 3.5 + 2.0 = 5.5/hr (stored as -5.5)
         self.assertAlmostEqual(ev.rooms["dorm_1"].drains_per_hour[0], -5.5)
         self.assertEqual(ev.rooms["dorm_1"].product, "SWAP")
@@ -600,7 +601,8 @@ class FullBaseSkillsTests(unittest.TestCase):
         self.assertEqual(ev3.tokens.monster_meal, 5)
         self.assertAlmostEqual(ev3.rooms["fac_1"].efficiency_pct, 36.0)  # Marcille 30% + 5% + 1% innate
         self.assertAlmostEqual(ev3.rooms["tp_1"].efficiency_pct, 36.0)   # Chilchuck 30% + 5% + 1% innate
-        self.assertAlmostEqual(ev3.rooms["reception"].efficiency_pct, 30.0)
+        # Laios E2 5* (25%) + skill(20+10=30%) + Lv3 RR(11%) + 4k amb(15%) = 81%
+        self.assertAlmostEqual(ev3.rooms["reception"].efficiency_pct, 81.0)
         self.assertAlmostEqual(ev3.rooms["dorm_1"].drains_per_hour[1], -(3.5 + 0.15 + 0.75))
         self.assertAlmostEqual(ev3.rooms["dorm_2"].drains_per_hour[0], -(3.5 + 0.06))
 
@@ -624,14 +626,14 @@ class FullBaseSkillsTests(unittest.TestCase):
         self.assertAlmostEqual(ev_pwr.rooms["power_1"].efficiency_pct, 15.0)
         self.assertAlmostEqual(ev_pwr.rooms["power_2"].efficiency_pct, 25.0)
 
-        # Reception: Harmonie paired with 2nd op -> 0% bonus, normal 2-op drain 0.95 (no +50%/+2 leak)
+        # Reception: Harmonie E2 5*(25%) + 12F E0 2*(5% + 20% skill) + Lv3 RR(11%) + 4k amb(15%) = 76%
         ev_rec1 = evaluate_full_shift({"reception": (harmonie, filler)}, self.cfg_243)
-        self.assertAlmostEqual(ev_rec1.rooms["reception"].efficiency_pct, 20.0)  # 12F +20% only
+        self.assertAlmostEqual(ev_rec1.rooms["reception"].efficiency_pct, 76.0)
         self.assertAlmostEqual(ev_rec1.rooms["reception"].drains_per_hour[0], 0.95)
 
-        # Reception: Surfer alone -> 10% base, normal 1-op drain 1.0 (no +15%/+0.5 leak)
+        # Reception: Surfer E2 5*(25%) + 10% skill + Lv3 RR(11%) + 4k amb(15%) = 61%, normal 1-op drain 1.0
         ev_rec2 = evaluate_full_shift({"reception": (surfer,)}, self.cfg_243)
-        self.assertAlmostEqual(ev_rec2.rooms["reception"].efficiency_pct, 10.0)
+        self.assertAlmostEqual(ev_rec2.rooms["reception"].efficiency_pct, 61.0)
         self.assertAlmostEqual(ev_rec2.rooms["reception"].drains_per_hour[0], 1.0)
 
         # Office: Lin in Lv.3 Office (2 extra slots) -> 20% + 2*10% + 5% innate = 45% (not 55%)
@@ -860,6 +862,157 @@ class FullBaseSkillsTests(unittest.TestCase):
         # Limit = 10 + 4(Lappland) - 6 = 8 -> Jaye adds 4*8 = 32 -> 100%
         self.assertEqual(ev1_8.effective_order_limit, 8)
         self.assertAlmostEqual(ev1_8.efficiency_pct, 100.0, places=6)
+
+    def test_mlynar_smiley_propagation_and_comparison_rules(self) -> None:
+        mlynar = _make_op(self.db, "Młynar", elite=2)
+        dobermann = _make_op(self.db, "Dobermann", elite=0)
+        scavenger = _make_op(self.db, "Scavenger", elite=0)
+        red = _make_op(self.db, "Projekt Red", elite=0)
+        nearl = _make_op(self.db, "Nearl", elite=0)
+        wisadel = _make_op(self.db, "Wiš'adel", elite=2)
+        civilight = _make_op(self.db, "Civilight Eterna", elite=2)
+        filler = _make_op(self.db, "12F", elite=0)
+
+        # Młynar solo (1 Smiley: himself) -> -0.05 FAC/TP, -0.15 PP/RR/HR
+        ev1 = evaluate_full_shift(
+            {"control": (mlynar,), "fac_1": (filler,), "power_1": (filler,), "office": (filler,)},
+            self.cfg_252,
+        )
+        self.assertAlmostEqual(ev1.tokens.cc_other_room_drain_mod, -0.05)
+        self.assertAlmostEqual(ev1.tokens.cc_support_room_drain_mod, -0.15)
+        self.assertAlmostEqual(ev1.rooms["fac_1"].drains_per_hour[0], 0.95)
+        self.assertAlmostEqual(ev1.rooms["power_1"].drains_per_hour[0], 0.85)
+        self.assertAlmostEqual(ev1.rooms["office"].drains_per_hour[0], 0.85)
+
+        # Młynar + 4 Smileys (5 total) -> -0.25 FAC/TP, -0.35 PP/RR/HR
+        ev5 = evaluate_full_shift(
+            {
+                "control": (mlynar, dobermann, scavenger, red, nearl),
+                "fac_1": (filler,),
+                "power_1": (filler,),
+                "reception": (filler,),
+            },
+            self.cfg_252,
+        )
+        self.assertAlmostEqual(ev5.tokens.cc_other_room_drain_mod, -0.25)
+        self.assertAlmostEqual(ev5.tokens.cc_support_room_drain_mod, -0.35)
+        self.assertAlmostEqual(ev5.rooms["fac_1"].drains_per_hour[0], 0.75)
+        self.assertAlmostEqual(ev5.rooms["power_1"].drains_per_hour[0], 0.65)
+        self.assertAlmostEqual(ev5.rooms["reception"].drains_per_hour[0], 0.65)
+
+        # Comparison rules: Wiš'adel + Civilight (-0.20 all) vs Młynar + 1 Smiley (-0.10 FAC/TP, -0.20 PP/RR/HR)
+        ev_cmp = evaluate_full_shift(
+            {"control": (wisadel, civilight, mlynar, dobermann)},
+            self.cfg_252,
+        )
+        self.assertAlmostEqual(ev_cmp.tokens.cc_other_room_drain_mod, -0.20)
+        self.assertAlmostEqual(ev_cmp.tokens.cc_support_room_drain_mod, -0.20)
+
+        # With 2 extra Smileys (3 total): FAC/TP still -0.20 (Wiš'adel), PP/RR/HR = -0.25 (Młynar)
+        ev_cmp2 = evaluate_full_shift(
+            {"control": (wisadel, civilight, mlynar, dobermann, scavenger)},
+            self.cfg_252,
+        )
+        self.assertAlmostEqual(ev_cmp2.tokens.cc_other_room_drain_mod, -0.20)
+        self.assertAlmostEqual(ev_cmp2.tokens.cc_support_room_drain_mod, -0.25)
+
+    def test_muelsyse_power_plant_rhine_scaling_and_alter_exclusion(self) -> None:
+        muelsyse = _make_op(self.db, "Muelsyse", elite=2)
+        ifrit = _make_op(self.db, "Ifrit", elite=2)
+        saria = _make_op(self.db, "Saria", elite=2)
+        mayer = _make_op(self.db, "Mayer", elite=2)
+        ptilopsis = _make_op(self.db, "Ptilopsis", elite=2)
+        silence = _make_op(self.db, "Silence", elite=2)
+        magallan = _make_op(self.db, "Magallan", elite=2)
+        silence_alt = _make_op(self.db, "Silence the Paradigmatic", elite=2)
+        astgenne_alt = _make_op(self.db, "Astgenne the Lightchaser", elite=2)
+
+        # Alone: 10% skill + 5% innate = 15%
+        ev0 = evaluate_full_shift({"power_1": (muelsyse,)}, self.cfg_243)
+        self.assertAlmostEqual(ev0.rooms["power_1"].efficiency_pct, 15.0)
+
+        # With 3 real Rhine ops + 2 Alters: only 3 count -> 10% + 9% + 5% = 24%
+        ev3 = evaluate_full_shift(
+            {
+                "power_1": (muelsyse,),
+                "fac_1": (ifrit, saria, mayer),
+                "fac_2": (silence_alt, astgenne_alt),
+            },
+            self.cfg_243,
+        )
+        self.assertAlmostEqual(ev3.rooms["power_1"].efficiency_pct, 24.0)
+
+        # With 6 other real Rhine ops (over cap 5): capped at 10% + 15% + 5% = 30%
+        ev_cap = evaluate_full_shift(
+            {
+                "power_1": (muelsyse,),
+                "fac_1": (ifrit, saria, mayer),
+                "fac_2": (ptilopsis, silence, magallan),
+            },
+            self.cfg_243,
+        )
+        self.assertAlmostEqual(ev_cap.rooms["power_1"].efficiency_pct, 30.0)
+        self.assertAlmostEqual(ev_cap.tokens.drone_speed_bonus_pct, 30.0)
+
+    def test_reception_full_formula_ines_ramp_and_wisadel_bonus(self) -> None:
+        chen = _make_op(self.db, "Ch'en", elite=2)
+        red = _make_op(self.db, "Projekt Red", elite=2)
+        ines = _make_op(self.db, "Ines", elite=2)
+        wisadel = _make_op(self.db, "Wiš'adel", elite=2)
+
+        # Guide benchmark: Lv.3 RR in 2-5-2 (4k ambience) with E2 Ch'en + E2 Red = 11+15+(51+50) = 127%
+        ev_cr = evaluate_full_shift({"reception": (chen, red)}, self.cfg_252)
+        self.assertAlmostEqual(ev_cr.rooms["reception"].efficiency_pct, 127.0)
+
+        # E2 Ines alone over 12h: 11+15 + (5+5+16+27.5) = 79.5%
+        ev_i12 = evaluate_full_shift({"reception": (ines,)}, self.cfg_252, duration_hours=12.0)
+        self.assertAlmostEqual(ev_i12.rooms["reception"].efficiency_pct, 79.5)
+
+        # E2 Ines alone over 24h: skill ramps to avg 28.75% -> 11+15+26+28.75 = 80.75%
+        ev_i24 = evaluate_full_shift({"reception": (ines,)}, self.cfg_252, duration_hours=24.0)
+        self.assertAlmostEqual(ev_i24.rooms["reception"].efficiency_pct, 80.75)
+
+        # Wiš'adel in CC adds +5% to Ines in Reception (84.5% at 12h), and +0% without Ines
+        ev_wi = evaluate_full_shift({"control": (wisadel,), "reception": (ines,)}, self.cfg_252, duration_hours=12.0)
+        self.assertAlmostEqual(ev_wi.rooms["reception"].efficiency_pct, 84.5)
+        ev_wn = evaluate_full_shift({"control": (wisadel,), "reception": (chen,)}, self.cfg_252, duration_hours=12.0)
+        self.assertAlmostEqual(ev_wn.rooms["reception"].efficiency_pct, 11 + 15 + 51)
+
+    def test_greyy_alt_en_drone_cap_config_override(self) -> None:
+        greyy_alt = _make_op(self.db, "Greyy the Lightningbearer", elite=2)
+        # Default EN max_drone_cap=235 -> +23% + 5% innate = 28% on BOTH 2-5-2 and 2-4-3
+        ev_252 = evaluate_full_shift({"power_1": (greyy_alt,)}, self.cfg_252)
+        ev_243 = evaluate_full_shift({"power_1": (greyy_alt,)}, self.cfg_243)
+        self.assertAlmostEqual(ev_252.rooms["power_1"].efficiency_pct, 28.0)
+        self.assertAlmostEqual(ev_243.rooms["power_1"].efficiency_pct, 28.0)
+
+        # Override max_drone_cap=250 -> +25% + 5% innate = 30%
+        cfg_cn = json.loads(json.dumps(self.cfg_243))
+        cfg_cn["economics"]["max_drone_cap"] = 250
+        ev_cn = evaluate_full_shift({"power_1": (greyy_alt,)}, cfg_cn)
+        self.assertAlmostEqual(ev_cn.rooms["power_1"].efficiency_pct, 30.0)
+
+    def test_mutsumi_wakaba_e2_self_drain_reset(self) -> None:
+        mutsumi = _make_op(self.db, "Mutsumi Wakaba", elite=2)
+        sakiko = _make_op(self.db, "Sakiko Togawa", elite=2)
+        uika = _make_op(self.db, "Uika Misumi", elite=2)
+        umiri = _make_op(self.db, "Umiri Yahata", elite=2)
+        nyamu = _make_op(self.db, "Nyamu Yūtenji", elite=2)
+
+        # Without Sakiko: Passion = 20 (Mutsumi) + 10 (Umiri) + 10 (Nyamu) = 40
+        # 3 ops in CC -> base 0.85; Mutsumi takes +0.01*(40//8) = +0.05 -> 0.90
+        ev_no_sak = evaluate_full_shift({"control": (mutsumi, umiri, nyamu)}, self.cfg_252)
+        self.assertEqual(ev_no_sak.tokens.passion, 40)
+        self.assertAlmostEqual(ev_no_sak.rooms["control"].drains_per_hour[0], 0.90)
+
+        # With Sakiko: 4 ops in CC -> base 0.80; Passion = 40
+        # Mutsumi ignores her own +0.05 drain -> 0.80
+        # Sakiko STILL takes her own +0.05 (Passion>=40) + 0.05 (Nyamu) = +0.10 -> 0.90
+        ev_sak = evaluate_full_shift({"control": (mutsumi, sakiko, umiri, nyamu)}, self.cfg_252)
+        self.assertEqual(ev_sak.tokens.passion, 40)
+        self.assertAlmostEqual(ev_sak.rooms["control"].drains_per_hour[0], 0.80)
+        self.assertAlmostEqual(ev_sak.rooms["control"].drains_per_hour[1], 0.90)
+        self.assertIsNotNone(uika)
 
 
 if __name__ == "__main__":

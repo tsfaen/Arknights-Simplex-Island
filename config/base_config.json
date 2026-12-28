@@ -14,6 +14,7 @@
     "dorm_recovery_notes": "Default 2.0/hr corresponds to Lv.1 Dormitories (1.6 base + 0.4 at 1000 ambience) in a 2-5-2 Max Right base; use 3.5/hr for Lv.5 Dormitories (2.0 base + 1.5 at 5000 ambience)."
   },
   "economics": {
+    "max_drone_cap": 235,
     "lmd_per_gold_bar": 500.0,
     "gold_factory_base_bars_per_hour": 0.8333333333333334,
     "exp_factory_base_exp_per_hour": {

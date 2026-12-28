@@ -158,6 +158,45 @@ def is_alter_operator(char_id: str) -> bool:
     return bool(_RE_ALTER_CHAR_ID.match(char_id))
 
 
+def is_cc_smiley_skill(buff_id: str) -> bool:
+    """Return True if buff_id is a Control Center '-0.05 MD in CC' skill propagated by Młynar E2."""
+    return buff_id.startswith("control_mp_cost[")
+
+
+def reception_operator_innate_pct(rarity: int, elite: int) -> float:
+    """Return an operator's innate Reception Room clue speed bonus (%): 5% + rarity + elite."""
+    if rarity >= 6:
+        rarity_bonus = 5.0
+    elif rarity == 5:
+        rarity_bonus = 4.0
+    elif rarity == 4:
+        rarity_bonus = 2.0
+    else:
+        rarity_bonus = 0.0
+    if elite >= 2:
+        elite_bonus = 16.0
+    elif elite == 1:
+        elite_bonus = 8.0
+    else:
+        elite_bonus = 0.0
+    return 5.0 + rarity_bonus + elite_bonus
+
+
+def reception_room_and_ambience_pct(reception_level: int, total_dorm_levels: int) -> float:
+    """Return Reception Room level bonus (+7/9/11%) plus base total ambience bonus (+0/5/10/15%)."""
+    level_bonus = {1: 7.0, 2: 9.0, 3: 11.0}.get(reception_level, 7.0)
+    total_ambience = 1000 * max(0, total_dorm_levels)
+    if total_ambience >= 4000:
+        ambience_bonus = 15.0
+    elif total_ambience >= 3000:
+        ambience_bonus = 10.0
+    elif total_ambience >= 2000:
+        ambience_bonus = 5.0
+    else:
+        ambience_bonus = 0.0
+    return level_bonus + ambience_bonus
+
+
 # Exact Arknights RIIC facility & operator group constants (verified from game data)
 OPERATION_PLATFORM_NAMES: frozenset[str] = frozenset({
     "Lancet-2",
@@ -248,11 +287,13 @@ class BaseTokens:
     cc_kjerag_3op_tp_eff: float = 0.0
     cc_hoederer_tp_limit: int = 0
     cc_other_room_drain_mod: float = 0.0
+    cc_support_room_drain_mod: float = 0.0
     cc_dorm_all_rec: float = 0.0
     cc_dorm_elite_rec: float = 0.0
     cc_hire_speed_pct: float = 0.0
     cc_saileach_hire_active: bool = False
     cc_clue_speed_pct: float = 0.0
+    cc_ines_clue_speed_pct: float = 0.0
     office_clue_speed_pct: float = 0.0
     wild_mane_fac_eff: float = 0.0
 
@@ -531,6 +572,8 @@ def parse_power_skill(sk: ActiveSkill) -> PowerSkillInfo:
     elif bid == "power_rec_spd&addition[001]":
         special_tag = "spuria_drone_ramp"
         drone_pct = 0.0
+    elif bid == "power_rec_rhine[000]":
+        special_tag = "muelsyse_rhine"
     else:
         m = _RE_MORALE_CONSUMED.search(desc)
         if m:
@@ -621,6 +664,7 @@ def parse_reception_skill(sk: ActiveSkill) -> ReceptionSkillInfo:
         special_tag = "chen_alter_wp"
     elif bid == "meet_spd_hast[000]":
         special_tag = "ines_ramp"
+        clue_pct = 0.0
     elif bid in ("meet_spd&sami[100]", "meet_spd&sami[110]"):
         special_tag = "surfer_blacksteel"
     elif bid == "meet_spd&sami[000]":

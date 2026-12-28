@@ -52,6 +52,7 @@ from src.skills import (
     parse_office_skill,
     parse_power_skill,
     parse_reception_skill,
+    reception_operator_innate_pct,
     skill_applies_to_product,
 )
 
@@ -433,6 +434,7 @@ def _token_signature(reg: CCPowerRegime) -> tuple[Any, ...]:
         round(t.cc_kjerag_3op_tp_eff, 2),
         t.cc_hoederer_tp_limit,
         round(t.cc_other_room_drain_mod, 3),
+        round(t.cc_support_room_drain_mod, 3),
         round(t.wild_mane_fac_eff, 2),
         t.effective_power_plants,
         t.power_operation_platforms,
@@ -458,6 +460,7 @@ def _stage2_token_signature(reg: CCPowerRegime) -> tuple[Any, ...]:
         round(t.cc_hire_speed_pct, 2),
         t.cc_saileach_hire_active,
         round(t.cc_clue_speed_pct, 2),
+        round(t.cc_ines_clue_speed_pct, 2),
         round(t.office_clue_speed_pct, 2),
         round(t.drone_speed_bonus_pct, 2),
         t.office_extra_slots,
@@ -494,6 +497,7 @@ def _cc_only_token_signature(reg: CCPowerRegime) -> tuple[Any, ...]:
         round(t.cc_kjerag_3op_tp_eff, 2),
         t.cc_hoederer_tp_limit,
         round(t.cc_other_room_drain_mod, 3),
+        round(t.cc_support_room_drain_mod, 3),
         t.felvine,
         t.ursus_beverage,
         t.worldly_plight,
@@ -768,6 +772,8 @@ def generate_cc_power_regimes(
 
     if gp or babel:
         cc_specs.append(("global_babel", gp + babel, [default_pwr_key], True))
+    if groups["mlynar"]:
+        cc_specs.append(("mlynar_smileys", groups["mlynar"] + gp, [default_pwr_key], False))
     if gp:
         cc_specs.append(("global_no_babel", gp + fac_f, [default_pwr_key], False))
     if karlan:
@@ -2295,11 +2301,19 @@ def _discover_reception_ops(
     base_ctx: BaseContext | None = None,
     config: dict[str, Any] | None = None,
     max_drain: float | None = None,
+    duration_hours: float = 24.0,
 ) -> tuple[OwnedOperator, ...]:
     """Pick up to max_ops Reception operators maximizing exact clue speed without hurting drain/production."""
     if max_ops <= 0:
         return ()
     avail = [op for op in pool if op.char_id not in exclude_ids and op.skills_for_room("MEETING")]
+    if len(avail) < 6:
+        seen_ids = {op.char_id for op in avail}
+        extras = sorted(
+            (op for op in pool if op.char_id not in exclude_ids and op.char_id not in seen_ids),
+            key=lambda o: (-reception_operator_innate_pct(o.rarity, o.elite), _has_tf_skill(o), -o.rarity, o.name),
+        )
+        avail.extend(extras[: 6 - len(avail)])
     if not avail:
         return ()
 
@@ -2309,7 +2323,7 @@ def _discover_reception_ops(
         search_pool = non_tf if len(non_tf) >= max_ops else avail
 
         def _solo_score(op: OwnedOperator) -> tuple[bool, float, float, int, str]:
-            ev = evaluate_reception(rec_def, (op,), base_ctx, config)
+            ev = evaluate_reception(rec_def, (op,), base_ctx, config, duration_hours=duration_hours)
             bad = ev.max_drain_per_hour > (max_drain + 1e-6 if max_drain is not None else 1.0 + 1e-6)
             return (bad, -ev.efficiency_pct, ev.max_drain_per_hour, -op.rarity, op.name)
 
@@ -2331,7 +2345,7 @@ def _discover_reception_ops(
             if sig in seen_c:
                 continue
             seen_c.add(sig)
-            ev = evaluate_reception(rec_def, team, base_ctx, config)
+            ev = evaluate_reception(rec_def, team, base_ctx, config, duration_hours=duration_hours)
             over = ev.max_drain_per_hour > (max_drain + 1e-6 if max_drain is not None else 1.0 + 1e-6)
             key = (over, -ev.efficiency_pct, -len(team), ev.max_drain_per_hour, tuple(sorted(op.name for op in team)))
             if best_key is None or key < best_key:
@@ -2353,7 +2367,9 @@ def _discover_reception_ops(
     def _rec_key(op: OwnedOperator) -> tuple[bool, bool, float, int, str]:
         infos = [parse_reception_skill(sk) for sk in op.skills_for_room("MEETING")]
         has_bad_drain = any(i.self_drain_mod > 0 for i in infos)
-        spd = sum(i.clue_speed_pct for i in infos)
+        spd = reception_operator_innate_pct(op.rarity, op.elite) + sum(
+            27.5 if i.special_tag == "ines_ramp" else i.clue_speed_pct for i in infos
+        )
         return (has_bad_drain, _has_tf_skill(op), -spd, -op.rarity, op.name)
 
     for op in sorted(avail, key=_rec_key):
@@ -2421,7 +2437,7 @@ def _evaluate_stage2_regime(
     if reception_def and reception_ops:
         support_max_drain = max(
             support_max_drain,
-            evaluate_reception(reception_def, reception_ops, base_ctx, config).max_drain_per_hour,
+            evaluate_reception(reception_def, reception_ops, base_ctx, config, duration_hours=24.0).max_drain_per_hour,
         )
 
     num_pp = len(facs.get("power_plants", []))
@@ -3131,9 +3147,16 @@ def _build_free_support_candidates(
     if has_free_rec and rec_def is not None:
         rec_slots = int(rec_def["max_operators"])
         meet_ops = [op for op in avail if op.skills_for_room("MEETING")]
+        if len(meet_ops) < 6:
+            seen_ids = {op.char_id for op in meet_ops}
+            extras = sorted(
+                (op for op in avail if op.char_id not in seen_ids),
+                key=lambda o: (-reception_operator_innate_pct(o.rarity, o.elite), _has_tf_skill(o), -o.rarity, o.name),
+            )
+            meet_ops.extend(extras[: 6 - len(meet_ops)])
         solo_scored: list[tuple[float, float, OwnedOperator]] = []
         for op in meet_ops:
-            ev_r = evaluate_reception(rec_def, (op,), base_ctx, config)
+            ev_r = evaluate_reception(rec_def, (op,), base_ctx, config, duration_hours=shift_hours)
             solo_scored.append((ev_r.efficiency_pct, ev_r.max_drain_per_hour, op))
         solo_scored.sort(key=lambda x: (-x[0], x[1], x[2].name))
         top_meet = [x[2] for x in solo_scored[:10]]
@@ -3152,7 +3175,7 @@ def _build_free_support_candidates(
             if sig in seen_r:
                 continue
             seen_r.add(sig)
-            ev_r = evaluate_reception(rec_def, team, base_ctx, config)
+            ev_r = evaluate_reception(rec_def, team, base_ctx, config, duration_hours=shift_hours)
             if ev_r.efficiency_pct > 1e-6:
                 scored_r.append(
                     SupportReceptionCand(
