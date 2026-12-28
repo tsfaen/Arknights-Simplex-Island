@@ -14,8 +14,7 @@ from src.full_base_optimizer import (
     optimize_full_shift_stage1,
     optimize_two_shifts_stage1,
 )
-from src.layout import build_full_base_config, build_layout_config
-from src.optimizer import optimize_two_shifts
+from src.layout import build_full_base_config
 from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
 from src.skills import BaseContext, BaseTokens
 
@@ -98,27 +97,6 @@ class FullBaseCCPowerTests(unittest.TestCase):
             dorm_levels=[5, 5, 5, 5],
         )
         cls.cfg_243["morale"] = dict(cls.base_config["morale"], dorm_recovery_per_hour=3.5)
-
-    def test_stage1_beats_tp_factory_only_on_252_and_243(self) -> None:
-        for cfg_full, cfg_tf, label in (
-            (self.cfg_252, build_layout_config(self.base_config, [3, 3], [2, 2, 1], [3, 3]), "2-5-2"),
-            (
-                self.cfg_243,
-                dict(
-                    build_layout_config(self.base_config, [3, 3], [3, 3], [3, 3]),
-                    morale=dict(self.base_config["morale"], dorm_recovery_per_hour=3.5),
-                ),
-                "2-4-3",
-            ),
-        ):
-            base_res = optimize_two_shifts(self.all_ops, cfg_tf, mode="cycle_avg", gold_mode="uncapped")
-            s1_res = optimize_two_shifts_stage1(self.all_ops, cfg_full, mode="cycle_avg", gold_mode="uncapped")
-            self.assertTrue(s1_res.steady_state_feasible, f"{label} schedule must be steady-state feasible")
-            self.assertGreater(
-                s1_res.objective_per_hour,
-                base_res.objective_per_hour,
-                f"{label} Stage 1 ({s1_res.objective_per_hour:.1f}) must beat TP+Fac-only ({base_res.objective_per_hour:.1f})",
-            )
 
     def test_stage1_discovers_gnosis_degenbrecher_combo(self) -> None:
         roster = [
@@ -256,17 +234,6 @@ class FullBaseCCPowerTests(unittest.TestCase):
         self.assertAlmostEqual(ev.shift_a.tokens.cc_other_room_drain_mod, -0.20)
         self.assertGreater(ev.shift_a_hours, 26.7)
 
-    def test_stage1_balanced_gold_and_focus_modes(self) -> None:
-        ev_bal = optimize_two_shifts_stage1(self.all_ops, self.cfg_252, mode="cycle_avg", gold_mode="balanced", focus="parity")
-        ev_gold = optimize_two_shifts_stage1(self.all_ops, self.cfg_252, mode="cycle_avg", gold_mode="uncapped", focus="gold")
-        ev_exp = optimize_two_shifts_stage1(self.all_ops, self.cfg_252, mode="cycle_avg", gold_mode="uncapped", focus="exp")
-
-        self.assertTrue(ev_bal.steady_state_feasible)
-        self.assertTrue(ev_gold.steady_state_feasible)
-        self.assertTrue(ev_exp.steady_state_feasible)
-        self.assertGreater(ev_gold.avg_gold_produced_per_hour, ev_exp.avg_gold_produced_per_hour)
-        self.assertGreater(ev_exp.avg_exp_per_hour, ev_gold.avg_exp_per_hour)
-
     def test_multiple_automation_operators_stack_order_independently(self) -> None:
         weedy = _make_op(self.db, "Weedy")
         passenger = _make_op(self.db, "Passenger")
@@ -358,6 +325,361 @@ class FullBaseCCPowerTests(unittest.TestCase):
         )
         self.assertAlmostEqual(ev_direct.rooms["tp_1"].efficiency_pct, 75.0)
         self.assertAlmostEqual(teams[0].lmd_per_hour, ev_direct.rooms["tp_1"].lmd_per_hour, places=3)
+
+    def test_data_driven_special_candidate_detection_no_name_list(self) -> None:
+        from src.full_base_optimizer import select_candidates_for_facility_full
+        from src.roster import ActiveSkill
+
+        def _sk(buff_id: str, room_type: str, eff: float, buff_name: str = "Skill") -> ActiveSkill:
+            return ActiveSkill(
+                slot_index=0,
+                buff_id=buff_id,
+                buff_name=buff_name,
+                room_type=room_type,
+                buff_category=room_type,
+                unlock_phase="PHASE_0",
+                unlock_level=1,
+                base_efficiency=eff,
+                targets=(),
+                description="",
+            )
+
+        # Synthetic unseen operator names carrying real non-scalar buff_ids
+        syn_pi = OwnedOperator(
+            char_id="syn_pi_01",
+            name="Synthetic PI Consumer",
+            rarity=6,
+            profession="SNIPER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_sk("manu_prod_spd_bd[010]", "MANUFACTURE", 0.0, "Synthetic PI Skill"),),
+        )
+        syn_cap = OwnedOperator(
+            char_id="syn_cap_01",
+            name="Synthetic Cap Feeder",
+            rarity=5,
+            profession="DEFENDER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_sk("manu_prod_limit&cost[010]", "MANUFACTURE", 0.0, "Synthetic Cap Skill"),),
+        )
+        syn_var_tp = OwnedOperator(
+            char_id="syn_var_tp_01",
+            name="Synthetic Variable TP",
+            rarity=5,
+            profession="SUPPORTER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_sk("trade_ord_spd_variable3[000]", "TRADING", 0.0, "Synthetic Variable Order Skill"),),
+        )
+        # Surround with plain scalar Factory/TP fillers and tiny max_candidates so only top specials survive
+        plain_fac_fillers = [
+            OwnedOperator(
+                char_id=f"plain_f_{i}",
+                name=f"Plain Fac {i}",
+                rarity=4,
+                profession="GUARD",
+                nation_id="",
+                group_id="",
+                team_id="",
+                elite=1,
+                level=1,
+                max_morale=24.0,
+                active_skills=(_sk("manu_prod_spd[000]", "MANUFACTURE", 15.0, "Plain"),),
+            )
+            for i in range(15)
+        ]
+        plain_tp_fillers = [
+            OwnedOperator(
+                char_id=f"plain_t_{i}",
+                name=f"Plain TP {i}",
+                rarity=4,
+                profession="GUARD",
+                nation_id="",
+                group_id="",
+                team_id="",
+                elite=1,
+                level=1,
+                max_morale=24.0,
+                active_skills=(_sk("trade_ord_spd[000]", "TRADING", 20.0, "Plain"),),
+            )
+            for i in range(15)
+        ]
+
+        tok_pi = BaseTokens(full_base_active=True, perception_info=50, dorm_operators_count=20)
+        fac = self.cfg_252["facilities"]["factories"][0]
+        picked_fac = select_candidates_for_facility_full(
+            plain_fac_fillers + [syn_pi, syn_cap],
+            fac,
+            tok_pi,
+            {},
+            max_candidates=10,
+            config=self.cfg_252,
+        )
+        picked_fac_names = {o.name for o in picked_fac}
+        self.assertIn("Synthetic PI Consumer", picked_fac_names)
+        # Note: manu_prod_limit&cost[010] is a Bubble capacity feeder (special when Bubble/Vermeil present)
+        self.assertEqual(picked_fac[0].name, "Synthetic PI Consumer")
+
+        tp = self.cfg_252["facilities"]["trading_posts"][0]
+        picked_tp = select_candidates_for_facility_full(
+            plain_tp_fillers + [syn_var_tp],
+            tp,
+            BaseTokens(full_base_active=True),
+            {},
+            max_candidates=10,
+            config=self.cfg_252,
+        )
+        picked_tp_names = {o.name for o in picked_tp}
+        self.assertIn("Synthetic Variable TP", picked_tp_names)
+
+    def test_data_driven_cc_archetype_discovery_includes_all_distinct_regimes(self) -> None:
+        from src.full_base_optimizer import _discover_cc_groups, generate_stage2_regimes
+        from src.roster import ActiveSkill
+
+        regs = generate_stage2_regimes(self.all_ops, self.cfg_243, max_regimes=None)
+        reg_names = [r.name for r in regs]
+        for expected_prefixes in (
+            ("r6_immortal",),
+            ("automation_eunectes",),
+            ("karlan_global",),
+            ("karlan_babel",),
+            ("sui_wp", "wp_sui_mulberry"),
+            ("ave_mujica_passion",),
+            ("factory_factions",),
+            ("sr_bassline_eunectes",),
+            ("minimal_clean",),
+        ):
+            self.assertTrue(
+                any(name.startswith(expected_prefixes) for name in reg_names),
+                f"Expected archetype prefix in {expected_prefixes} missing from {reg_names}",
+            )
+        sui_reg = next(r for r in regs if r.name.startswith(("sui_wp", "wp_sui_mulberry")))
+        self.assertGreater(sui_reg.tokens.worldly_plight, 0)
+
+        def _ctrl_sk(buff_id: str) -> ActiveSkill:
+            return ActiveSkill(
+                slot_index=0,
+                buff_id=buff_id,
+                buff_name="Synthetic",
+                room_type="CONTROL",
+                buff_category="CONTROL",
+                unlock_phase="PHASE_0",
+                unlock_level=1,
+                base_efficiency=0.0,
+                targets=(),
+                description="",
+            )
+
+        syn_mujica = OwnedOperator(
+            char_id="syn_mujica_01",
+            name="Synthetic Unseen Passion Op",
+            rarity=5,
+            profession="SUPPORTER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_ctrl_sk("control_mp_cost&trade[000]"),),
+        )
+        syn_eunectes = OwnedOperator(
+            char_id="syn_eun_01",
+            name="Synthetic Unseen PowerBot Op",
+            rarity=6,
+            profession="DEFENDER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_ctrl_sk("control_pow_bot[000]"),),
+        )
+        groups = _discover_cc_groups([syn_mujica, syn_eunectes])
+        self.assertIn("syn_mujica_01", {op.char_id for op in groups["ave_mujica"]})
+        self.assertIn("syn_eun_01", {op.char_id for op in groups["eunectes"]})
+
+    def test_shift_b_stage2_regimes_returns_multiple_distinct_cc_archetypes(self) -> None:
+        from src.full_base_optimizer import (
+            _build_shift_b_stage2_regimes,
+            _cc_only_token_signature,
+            generate_stage2_regimes,
+        )
+
+        regs_a = generate_stage2_regimes(self.all_ops, self.cfg_243, max_regimes=None)
+        reg_a = next(r for r in regs_a if r.name.startswith("karlan_"))
+        dorm_ids_a = {op.char_id for ops in reg_a.dorm_token_ops.values() for op in ops}
+        working_a_ids = set(reg_a.reserved_ids) - dorm_ids_a
+
+        b_regs = _build_shift_b_stage2_regimes(
+            reg_a,
+            self.all_ops,
+            self.cfg_243,
+            allow_immortal_cc_reuse=True,
+            max_shift_b=None,
+        )
+        self.assertGreaterEqual(len(b_regs), 3)
+        distinct_cc_sigs = {_cc_only_token_signature(r) for r in b_regs}
+        self.assertGreaterEqual(len(distinct_cc_sigs), 3)
+        for rb in b_regs:
+            dorm_ids_b = {op.char_id for ops in rb.dorm_token_ops.values() for op in ops}
+            working_b_ids = set(rb.reserved_ids) - dorm_ids_b
+            self.assertEqual(working_a_ids & working_b_ids, set())
+
+    def test_two_shift_milp_jointly_optimizes_unlocked_support_and_faction_synergy(self) -> None:
+        from src.full_base_optimizer import optimize_two_shifts_stage2
+        from src.roster import ActiveSkill
+
+        def _sk(buff_id: str, room_type: str, eff: float, buff_name: str = "Skill") -> ActiveSkill:
+            return ActiveSkill(
+                slot_index=0,
+                buff_id=buff_id,
+                buff_name=buff_name,
+                room_type=room_type,
+                buff_category=room_type,
+                unlock_phase="PHASE_0",
+                unlock_level=1,
+                base_efficiency=eff,
+                targets=(),
+                description="",
+            )
+
+        cfg_small = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[2],
+            exp_levels=[2],
+            power_levels=[3],
+            dorm_levels=[1, 1],
+        )
+        cfg_small["morale"] = dict(self.base_config["morale"], dorm_recovery_per_hour=2.0)
+
+        mantra = _make_op(self.db, "Mantra", elite=2)
+        elite_support = OwnedOperator(
+            char_id="syn_elite_pwr",
+            name="SynElitePower",
+            rarity=6,
+            profession="CASTER",
+            nation_id="rhodes",
+            group_id="elite",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_sk("power_rec_spd[000]", "POWER", 10.0, "Elite Power"),),
+        )
+        # Dual-role op who is high-value in Gold Factory AND moderately fast in HR Office
+        dual_role = OwnedOperator(
+            char_id="syn_dual_role",
+            name="SynDualRole",
+            rarity=5,
+            profession="SUPPORTER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(
+                _sk("manu_prod_spd[002]", "MANUFACTURE", 35.0, "Strong Fac"),
+                _sk("hire_spd[000]", "HIRE", 45.0, "Fast Office"),
+            ),
+        )
+        spare_office = OwnedOperator(
+            char_id="syn_off_only",
+            name="SynOfficeOnly",
+            rarity=4,
+            profession="GUARD",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_sk("hire_spd[000]", "HIRE", 30.0, "Office"),),
+        )
+        spare_pwr = OwnedOperator(
+            char_id="syn_pwr_high",
+            name="SynPowerHigh",
+            rarity=4,
+            profession="CASTER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_sk("power_rec_spd[000]", "POWER", 20.0, "Strong Power"),),
+        )
+        named = [
+            mantra,
+            elite_support,
+            dual_role,
+            spare_office,
+            spare_pwr,
+            _make_op(self.db, "Swire", elite=2),
+            _make_op(self.db, "Kal'tsit", elite=2),
+            _make_op(self.db, "Ascalon", elite=2),
+            _make_op(self.db, "Mon3tr", elite=2),
+        ]
+        used = {o.char_id for o in named}
+        r6 = {"Ash", "Blitz", "Frost", "Tachanka", "Ela", "Doc", "Fuze"}
+        fillers = [op for op in self.all_ops if op.char_id not in used and op.name not in r6][:30]
+        roster = named + fillers
+
+        ev = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", gold_mode="uncapped")
+        self.assertTrue(ev.steady_state_feasible)
+
+        dorm_ids = {d["id"] for d in cfg_small["facilities"]["dormitories"]}
+        work_a = {
+            op.char_id
+            for fid, rm in ev.shift_a.rooms.items()
+            if fid not in dorm_ids
+            for op in rm.operators
+        }
+        work_b = {
+            op.char_id
+            for fid, rm in ev.shift_b.rooms.items()
+            if fid not in dorm_ids
+            for op in rm.operators
+        }
+        # No non-immortal working operator reused across Shift A and Shift B
+        self.assertEqual(work_a & work_b, set())
+
+        # Unlocked Power, Office, and Reception slots are filled on both shifts
+        for sh_label, sh in (("A", ev.shift_a), ("B", ev.shift_b)):
+            self.assertGreaterEqual(len(sh.rooms["power_1"].operators), 1, f"Shift {sh_label} Power empty")
+            self.assertGreaterEqual(len(sh.rooms["office"].operators), 1, f"Shift {sh_label} Office empty")
+            self.assertGreaterEqual(len(sh.rooms["reception"].operators), 1, f"Shift {sh_label} Reception empty")
+
+        # Joint MILP should pair SynElitePower (only +10% drone, lower than +20% SynPowerHigh) with Mantra's TP shift
+        # and place SynDualRole in Factory rather than sacrificing +35% Factory for +45% Office.
+        mantra_shift = ev.shift_a if any(o.name == "Mantra" for o in ev.shift_a.rooms["tp_1"].operators) else ev.shift_b
+        if any(o.name == "Mantra" for o in mantra_shift.rooms["tp_1"].operators):
+            pwr_names = {o.name for o in mantra_shift.rooms["power_1"].operators}
+            self.assertIn("SynElitePower", pwr_names)
+        dual_in_fac = any(
+            o.char_id == "syn_dual_role"
+            for sh in (ev.shift_a, ev.shift_b)
+            for fid, rm in sh.rooms.items()
+            if fid.startswith("fac_")
+            for o in rm.operators
+        )
+        self.assertTrue(dual_in_fac, "Expected dual-role op in Factory rather than pre-locked in Office")
 
 
 if __name__ == "__main__":

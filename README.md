@@ -88,8 +88,11 @@ python optimize_base.py --roster config/my_roster.csv --focus exp
 # Export JSON schedule
 python optimize_base.py --roster config/my_roster.csv --schedule 3x12h --output schedule_3x12h.json
 
-# Run test suite
+# Run fast test suite (skips opt-in 421-op full-roster benchmarks)
 python -m unittest discover -s tests -v
+
+# Run full 421-op benchmark & integration suite (opt-in, cached across configs)
+python tests/test_full_roster_benchmarks.py
 ```
 
 ## License & Legal Notices

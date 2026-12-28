@@ -658,6 +658,21 @@ class FullBaseSkillsTests(unittest.TestCase):
         )
         self.assertAlmostEqual(ev_sui.rooms["tp_1"].efficiency_pct, 28.0)
 
+    def test_kirara_order_flow_visualization_does_not_self_stack(self) -> None:
+        from src.evaluator import build_full_base_context
+
+        pozemka = _make_op(self.db, "Pozëmka", elite=2)
+        tuye = _make_op(self.db, "Tuye", elite=2)
+        kirara = _make_op(self.db, "Kirara", elite=2)
+        assign = {"tp_1": (pozemka, tuye, kirara)}
+
+        # cfg_252 has 3 Gold Factories + 1 Durin (Pozëmka) = 4 base lines -> Kirara adds +4 once (= 8, NOT 12)
+        ctx = build_full_base_context(assign, self.cfg_252)
+        self.assertEqual(ctx.total_gold_production_lines, 8)
+        ev = evaluate_full_shift(assign, self.cfg_252)
+        # Pozëmka: 5% * 8 = 40%; Tuye: 5% + 15% * 4 = 65%; Kirara: 5% -> 110.0% (NOT 160.0%)
+        self.assertAlmostEqual(ev.rooms["tp_1"].efficiency_pct, 110.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,11 +6,7 @@ import json
 import unittest
 from pathlib import Path
 
-from src.full_base_optimizer import (
-    optimize_full_shift_stage2,
-    optimize_two_shifts_stage1,
-    optimize_two_shifts_stage2,
-)
+from src.full_base_optimizer import optimize_full_shift_stage2
 from src.layout import build_full_base_config
 from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
 
@@ -119,17 +115,6 @@ class FullBaseCrossRoomTests(unittest.TestCase):
         )
         cls.cfg_243["morale"] = dict(cls.base_config["morale"], dorm_recovery_per_hour=3.5)
 
-    def test_stage2_beats_stage1_on_252_and_243(self) -> None:
-        for cfg, label in ((self.cfg_252, "2-5-2"), (self.cfg_243, "2-4-3")):
-            s1 = optimize_two_shifts_stage1(self.all_ops, cfg, mode="cycle_avg", gold_mode="uncapped")
-            s2 = optimize_two_shifts_stage2(self.all_ops, cfg, mode="cycle_avg", gold_mode="uncapped")
-            self.assertTrue(s2.steady_state_feasible, f"{label} Stage 2 must be steady-state feasible")
-            self.assertGreater(
-                s2.objective_per_hour,
-                s1.objective_per_hour,
-                f"{label} Stage 2 ({s2.objective_per_hour:.1f}) must beat Stage 1 ({s1.objective_per_hour:.1f})",
-            )
-
     def test_stage2_discovers_rosmontis_pi_chain(self) -> None:
         core_names = [
             "Whisperain", "Iris", "Czerny", "Rosmontis", "Ebenholz",
@@ -228,33 +213,6 @@ class FullBaseCrossRoomTests(unittest.TestCase):
         self.assertEqual(len(dorm_ids), ev.tokens.dorm_operators_count)
         self.assertLessEqual(ev.tokens.dorm_operators_count, len(roster) - len(work_ids))
         self.assertTrue(set(dorm_ids).isdisjoint(set(work_ids)))
-
-    def test_stage2_balanced_gold_and_focus_modes(self) -> None:
-        ev_bal = optimize_two_shifts_stage2(self.all_ops, self.cfg_252, mode="cycle_avg", gold_mode="balanced", focus="parity")
-        ev_gold = optimize_two_shifts_stage2(self.all_ops, self.cfg_252, mode="cycle_avg", gold_mode="uncapped", focus="gold")
-        ev_exp = optimize_two_shifts_stage2(self.all_ops, self.cfg_252, mode="cycle_avg", gold_mode="uncapped", focus="exp")
-
-        self.assertTrue(ev_bal.steady_state_feasible)
-        self.assertTrue(ev_gold.steady_state_feasible)
-        self.assertTrue(ev_exp.steady_state_feasible)
-        self.assertGreater(ev_gold.avg_gold_produced_per_hour, ev_exp.avg_gold_produced_per_hour)
-        self.assertGreater(ev_exp.avg_exp_per_hour, ev_gold.avg_exp_per_hour)
-
-    def test_stage2_greedy_shift_a_and_low_drain_office(self) -> None:
-        ev_cycle = optimize_two_shifts_stage2(self.all_ops, self.cfg_243, mode="cycle_avg", gold_mode="uncapped")
-        ev_greedy = optimize_two_shifts_stage2(self.all_ops, self.cfg_243, mode="greedy_shift_a", gold_mode="uncapped")
-
-        self.assertTrue(ev_cycle.steady_state_feasible)
-        self.assertTrue(ev_greedy.steady_state_feasible)
-        self.assertGreaterEqual(
-            ev_greedy.shift_a.instant_value_per_hour + 1e-6,
-            ev_cycle.shift_a.instant_value_per_hour,
-        )
-        # Shift B (6.86h on 2-4-3 Lv.5 Dorms) has ample morale headroom, so exact support refinement
-        # should pick a high-speed HR Office operator (>= +45%) rather than sacrificing speed for low drain.
-        off_b = ev_cycle.shift_b.rooms["office"]
-        self.assertGreaterEqual(off_b.efficiency_pct, 45.0)
-        self.assertLessEqual(off_b.max_drain_per_hour * ev_cycle.shift_b_hours, 24.0 + 1e-6)
 
 
 if __name__ == "__main__":
