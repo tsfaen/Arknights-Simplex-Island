@@ -68,8 +68,6 @@ ROBOT_PRIORITY_ORDER: tuple[str, ...] = (
     "Castle-3",
 )
 
-R6_NAMES: tuple[str, ...] = ("Ash", "Blitz", "Frost", "Tachanka", "Ela")
-
 FULL_BASE_SPECIAL_BUFF_PREFIXES: tuple[str, ...] = (
     # Trading Post non-scalar, token, order-limit, and facility-scaling skills
     "trade_ord_closure",
@@ -446,11 +444,186 @@ def _token_signature(reg: CCPowerRegime) -> tuple[Any, ...]:
     )
 
 
+def _stage2_token_signature(reg: CCPowerRegime) -> tuple[Any, ...]:
+    t = reg.tokens
+    return _token_signature(reg) + (
+        t.soundless_resonance,
+        t.monster_meal,
+        t.passion,
+        t.intelligence_reserve,
+        round(t.cc_dorm_all_rec, 3),
+        round(t.cc_dorm_elite_rec, 3),
+        round(t.cc_hire_speed_pct, 2),
+        t.cc_saileach_hire_active,
+        round(t.cc_clue_speed_pct, 2),
+        round(t.office_clue_speed_pct, 2),
+        round(t.drone_speed_bonus_pct, 2),
+        t.office_extra_slots,
+        t.blacksteel_in_base,
+        t.rhine_in_base,
+        t.durin_in_base,
+        t.minos_in_base,
+        t.wandering_medics_in_base,
+        t.sui_non_dorm,
+        t.abyssal_in_base,
+        t.abyssal_non_dorm,
+        t.gladiia_cc_active,
+        round(reg.support_max_drain, 3),
+        reg.assumed_dorm_count,
+        reg.regime_elite_facs,
+        reg.regime_sui_facs,
+    )
+
+
+def _discover_cc_groups(pool: list[OwnedOperator]) -> dict[str, list[OwnedOperator]]:
+    """Discover Control Center archetype operator groups strictly from skill tags, buff_ids, and factions."""
+    groups: dict[str, list[OwnedOperator]] = {
+        "babel": [],
+        "mlynar": [],
+        "karlan": [],
+        "eunectes": [],
+        "pudding": [],
+        "greyy_alt": [],
+        "fac_factions": [],
+        "tp_factions": [],
+        "soubo": [],
+        "sui": [],
+        "ave_mujica": [],
+        "rainbow": [],
+        "wild_mane": [],
+    }
+    wild_mane_targets: list[str] = []
+    for op in pool:
+        for sk in op.skills_for_room("POWER"):
+            pinfo = parse_power_skill(sk)
+            if pinfo.special_tag == "justice_knight_wild_mane" and sk.description:
+                wild_mane_targets.append(sk.description)
+
+    def _add(key: str, op: OwnedOperator) -> None:
+        if all(existing.char_id != op.char_id for existing in groups[key]):
+            groups[key].append(op)
+
+    for op in pool:
+        ctrl_skills = op.skills_for_room("CONTROL")
+        pwr_skills = op.skills_for_room("POWER")
+        ctrl_tags = {parse_control_skill(sk).special_tag for sk in ctrl_skills}
+        ctrl_bids = [sk.buff_id for sk in ctrl_skills]
+        pwr_tags = {parse_power_skill(sk).special_tag for sk in pwr_skills}
+        pwr_bids = [sk.buff_id for sk in pwr_skills]
+
+        if (
+            ctrl_tags & {"wisadel_babel", "wisadel_conspirator", "civilight_amiya_rec"}
+            or any(b.startswith(("control_mp_expand_double", "control_meeting&ord", "control_mp_cost_double")) for b in ctrl_bids)
+        ):
+            _add("babel", op)
+        if "mlynar_business" in ctrl_tags or any(b.startswith("control_mp_lonely") for b in ctrl_bids):
+            _add("mlynar", op)
+        if (
+            ctrl_tags & {"gnosis_karlan", "reignfrost_karlan"}
+            or any(b == "control_tra_limit&spd[000]" or b.startswith("control_tra_limit&spd3") for b in ctrl_bids)
+        ):
+            _add("karlan", op)
+        if "eunectes_power_bot" in ctrl_tags or any(b.startswith("control_pow_bot") for b in ctrl_bids):
+            _add("eunectes", op)
+        if "pudding_overclock" in ctrl_tags or any(b.startswith("control_token_prod_spd[") for b in ctrl_bids):
+            _add("pudding", op)
+        if (
+            pwr_tags & {"greyy_power_count", "greyy_max_drone"}
+            or any(b.startswith(("power_count", "power_rec_drone")) for b in pwr_bids)
+        ):
+            _add("greyy_alt", op)
+        if (
+            ctrl_tags & {"flametail_pinus", "viviana_knight", "jessica_alt_blacksteel"}
+            or any(b.startswith(("control_mp_psk", "control_prod_fraction", "control_bd_spd")) for b in ctrl_bids)
+        ):
+            _add("fac_factions", op)
+        if (
+            ctrl_tags & {"delphine_glasgow", "umiri_siracusa"}
+            or any(b.startswith(("control_tra_limit&spd[010]", "control_tra_limit&spd2")) for b in ctrl_bids)
+        ):
+            _add("tp_factions", op)
+        if (
+            ctrl_tags & {"rathalos_felvine", "kirin_yato_felvine", "soubo_global_tp_7", "soubo_global_fac_2"}
+            or any(b.startswith(("control_mp_bd2", "control_mp_cost&bd2[010]", "control_token_tra_spd", "control_token_prod_spd2")) for b in ctrl_bids)
+        ):
+            _add("soubo", op)
+        if ctrl_tags & {
+            "chongyue_wp",
+            "chongyue_solitary",
+            "ling_morale_bd",
+            "ling_sui_reset",
+            "dusk_wp",
+            "dusk_pi",
+        }:
+            _add("sui", op)
+        if (
+            op.team_id == "mujica"
+            or any("passion" in t for t in ctrl_tags)
+            or any(
+                b.startswith((
+                    "control_mp_cost&trade",
+                    "control_mp_bd&trade",
+                    "control_dorm_bd",
+                    "control_hire_spd&bd",
+                    "control_meeting_spd&bd",
+                    "control_prod_bd_spd",
+                    "control_mp_cost&bd3",
+                    "control_mp_cost_reset",
+                    "control_mp&meet_spd",
+                ))
+                for b in ctrl_bids
+            )
+        ):
+            _add("ave_mujica", op)
+        if ctrl_tags & {"rainbow_cc_rec", "ela_cc_drain_others", "ash_intel", "tachanka_ursus_beverage"} or (
+            op.team_id == "rainbow" and bool(ctrl_skills)
+        ):
+            _add("rainbow", op)
+        if wild_mane_targets and any(op.name in desc for desc in wild_mane_targets):
+            _add("wild_mane", op)
+
+    # Deterministic ordering within each discovered group (drain-reducing / higher-rarity anchors first)
+    groups["babel"].sort(
+        key=lambda o: (
+            -max((max(0.0, -parse_control_skill(sk).other_room_drain_mod) for sk in o.skills_for_room("CONTROL")), default=0.0),
+            -o.rarity,
+            o.name,
+        )
+    )
+    groups["rainbow"].sort(
+        key=lambda o: (
+            0
+            if any(
+                parse_control_skill(sk).special_tag in ("rainbow_cc_rec", "ela_cc_drain_others")
+                for sk in o.skills_for_room("CONTROL")
+            )
+            else 1,
+            -o.rarity,
+            o.name,
+        )
+    )
+    for k in (
+        "mlynar",
+        "karlan",
+        "eunectes",
+        "pudding",
+        "greyy_alt",
+        "fac_factions",
+        "tp_factions",
+        "soubo",
+        "sui",
+        "ave_mujica",
+        "wild_mane",
+    ):
+        groups[k].sort(key=lambda o: (-o.rarity, o.name))
+    return groups
+
+
 def generate_cc_power_regimes(
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     forbidden_ids: frozenset[str] = frozenset(),
-    max_regimes: int = 16,
+    max_regimes: int | None = None,
 ) -> list[CCPowerRegime]:
     """Generate distinct high-value Control Center + Power Plant synergy regimes."""
     facs = config["facilities"]
@@ -459,17 +632,7 @@ def generate_cc_power_regimes(
     cc_slots = int(cc_def["max_operators"]) if cc_def else 0
 
     pool = [op for op in owned_ops if op.char_id not in forbidden_ids]
-    by_name = {op.name: op for op in pool}
-
-    def _named(*names: str) -> list[OwnedOperator]:
-        out: list[OwnedOperator] = []
-        seen: set[str] = set()
-        for nm in names:
-            op = by_name.get(nm)
-            if op is not None and op.char_id not in seen:
-                out.append(op)
-                seen.add(op.char_id)
-        return out
+    groups = _discover_cc_groups(pool)
 
     # Power Plant presets
     power_presets: dict[str, dict[str, tuple[OwnedOperator, ...]]] = {}
@@ -566,47 +729,53 @@ def generate_cc_power_regimes(
     cc_specs: list[tuple[str, list[OwnedOperator], list[str], bool]] = []
 
     gp = _global_pair()
-    babel = _named("Wiš'adel", "Civilight Eterna")
-    if not babel:
-        babel = _named("Młynar")
-    karlan = _named("Gnosis", "SilverAsh the Reignfrost")
+    babel = groups["babel"] or groups["mlynar"]
+    karlan = groups["karlan"]
+    fac_f = [
+        op
+        for op in groups["fac_factions"]
+        if not any(
+            parse_control_skill(sk).special_tag == "jessica_alt_blacksteel"
+            for sk in op.skills_for_room("CONTROL")
+        )
+    ]
 
     if gp or babel:
         cc_specs.append(("global_babel", gp + babel, [default_pwr_key], True))
     if gp:
-        fac_f = _named("Flametail", "Viviana")
         cc_specs.append(("global_no_babel", gp + fac_f, [default_pwr_key], False))
     if karlan:
-        cc_specs.append(("karlan_global", karlan + gp + _named("Młynar"), [default_pwr_key], True))
+        cc_specs.append(("karlan_global", karlan + gp + groups["mlynar"], [default_pwr_key], True))
         if babel:
             cc_specs.append(("karlan_babel", karlan + babel + gp[:1], [default_pwr_key], True))
-    if "Eunectes" in by_name:
+    if groups["eunectes"]:
         eun_pwr_keys = [k for k in ("eunectes_lancet_drone", "eunectes_lancet_robots", "eunectes_lancet") if k in power_presets]
         if not eun_pwr_keys:
             eun_pwr_keys = [default_pwr_key]
-        eun_core_a = _named("Eunectes") + gp + karlan[:1]
+        eun_anchor = groups["eunectes"][:1]
+        eun_core_a = eun_anchor + gp + karlan[:1]
         cc_specs.append(("automation_eunectes", eun_core_a, eun_pwr_keys, True))
-        if "Pudding" in by_name:
-            cc_specs.append(("automation_eunectes_pudding", _named("Eunectes", "Pudding") + gp, eun_pwr_keys, True))
+        if groups["pudding"]:
+            cc_specs.append(("automation_eunectes_pudding", eun_anchor + groups["pudding"][:1] + gp, eun_pwr_keys, True))
         if babel:
-            cc_specs.append(("automation_eunectes_babel", _named("Eunectes") + babel + gp, eun_pwr_keys, False))
-    if "Greyy the Lightningbearer" in by_name and "greyy_alt_pp" in power_presets:
+            cc_specs.append(("automation_eunectes_babel", eun_anchor + babel + gp, eun_pwr_keys, False))
+    if groups["greyy_alt"] and "greyy_alt_pp" in power_presets:
         cc_specs.append(("greyy_alt_global", gp + babel, ["greyy_alt_pp"], True))
         if karlan:
             cc_specs.append(("greyy_alt_karlan", karlan + gp, ["greyy_alt_pp"], False))
-    if "Pudding" in by_name and "all_robots" in power_presets:
-        cc_specs.append(("automation_pudding", _named("Pudding") + gp + _named("Flametail", "Viviana"), ["all_robots"], True))
-    if "Flametail" in by_name or "Viviana" in by_name or "Jessica the Liberated" in by_name:
-        cc_specs.append(("factory_factions", _named("Flametail", "Viviana", "Jessica the Liberated") + gp, [default_pwr_key], False))
-    if "justice_knight_drone" in power_presets and "Wild Mane" in by_name:
+    if groups["pudding"] and "all_robots" in power_presets:
+        cc_specs.append(("automation_pudding", groups["pudding"][:1] + gp + fac_f, ["all_robots"], True))
+    if groups["fac_factions"]:
+        cc_specs.append(("factory_factions", groups["fac_factions"] + gp, [default_pwr_key], False))
+    if "justice_knight_drone" in power_presets and groups["wild_mane"]:
         cc_specs.append(("wild_mane_jk", gp + babel, ["justice_knight_drone"], False))
-    if "Delphine" in by_name or "Umiri Yahata" in by_name:
-        cc_specs.append(("tp_factions", _named("Delphine", "Umiri Yahata") + karlan[:1] + gp, [default_pwr_key], False))
-    if "Rathalos S Noir Corne" in by_name and "Kirin R Yato" in by_name:
-        cc_specs.append(("soubo_felvine", _named("Rathalos S Noir Corne", "Kirin R Yato") + gp + karlan[:1], [default_pwr_key], False))
-    if "Chongyue" in by_name or "Ling" in by_name or "Dusk" in by_name:
-        cc_specs.append(("sui_wp", _named("Chongyue", "Ling", "Dusk") + gp, [default_pwr_key], False))
-    r6 = _named(*R6_NAMES)
+    if groups["tp_factions"]:
+        cc_specs.append(("tp_factions", groups["tp_factions"] + karlan[:1] + gp, [default_pwr_key], False))
+    if len(groups["soubo"]) >= 2:
+        cc_specs.append(("soubo_felvine", groups["soubo"] + gp + karlan[:1], [default_pwr_key], False))
+    if groups["sui"]:
+        cc_specs.append(("sui_wp", groups["sui"] + gp, [default_pwr_key], False))
+    r6 = groups["rainbow"]
     if len(r6) >= 4:
         cc_specs.append(("r6_immortal", r6, [default_pwr_key], True))
     cc_specs.append(("minimal_clean", [], [default_pwr_key], True))
@@ -670,6 +839,8 @@ def generate_cc_power_regimes(
         return (-syn_score, r.combined_max_drain, -r.drone_rate_per_hour)
 
     all_regs.sort(key=_heuristic_rank)
+    if max_regimes is None:
+        return [r for _kf, r in all_regs]
 
     # Always preserve key archetype representatives within max_regimes
     chosen: list[CCPowerRegime] = []
@@ -2255,7 +2426,7 @@ def generate_stage2_regimes(
     config: dict[str, Any],
     forbidden_ids: frozenset[str] = frozenset(),
     reusable_dorm_ops: list[OwnedOperator] | None = None,
-    max_regimes: int = 12,
+    max_regimes: int | None = None,
 ) -> list[CCPowerRegime]:
     """Generate high-synergy full-base regimes covering CC, Power, Office, Reception, and Dorm tokens."""
     facs = config["facilities"]
@@ -2299,17 +2470,7 @@ def generate_stage2_regimes(
 
     # Work pool excludes active_dorm_holders so they stay cleanly in Dormitories
     work_pool = [op for op in pool if op.char_id not in active_dorm_ids]
-    work_by_name = {op.name: op for op in work_pool}
-
-    def _named(*names: str) -> list[OwnedOperator]:
-        out: list[OwnedOperator] = []
-        seen: set[str] = set()
-        for nm in names:
-            op = work_by_name.get(nm)
-            if op is not None and op.char_id not in seen:
-                out.append(op)
-                seen.add(op.char_id)
-        return out
+    work_groups = _discover_cc_groups(work_pool)
 
     # Power presets from work_pool using exact evaluator scoring (captures Philae/Spuria/etc.)
     total_dorm_levels = sum(int(d["level"]) for d in dorm_list)
@@ -2332,12 +2493,12 @@ def generate_stage2_regimes(
         power_presets["none"] = {}
     default_pwr = "max_drone" if "max_drone" in power_presets else next(iter(power_presets))
 
-    # Inherit all proven Stage 1 CC+Power cores on work_pool
-    s1_regs = generate_cc_power_regimes(work_pool, config, max_regimes=8)
+    # Inherit all distinct CC+Power cores on work_pool without heuristic pre-truncation
+    s1_regs = generate_cc_power_regimes(work_pool, config, max_regimes=None)
 
-    sui = _named("Chongyue", "Ling", "Dusk")
-    eunectes = _named("Eunectes")
-    ave_mujica = _named("Uika Misumi", "Sakiko Togawa", "Mutsumi Wakaba", "Umiri Yahata", "Nyamu Yūtenji")
+    sui = work_groups["sui"]
+    eunectes = work_groups["eunectes"][:1]
+    ave_mujica = work_groups["ave_mujica"]
     has_bassline = any(
         any(parse_office_skill(sk).special_tag == "bassline_sr" for sk in op.skills_for_room("HIRE"))
         for op in work_pool
@@ -2452,6 +2613,25 @@ def generate_stage2_regimes(
         cc_ops = _pad_cc_ops([op for op in core if op.char_id not in pwr_ids], work_pool, cc_slots, pwr_ids) if cc_slots > 0 else ()
         _register_stage2_spec(rname, cc_ops, pa, off_tag, rec_prefs, use_dt)
 
+    # Deduplicate by exact token + support-drain signature, keeping lowest combined drain then highest drone rate
+    best_by_tok: dict[tuple[Any, ...], CCPowerRegime] = {}
+    for reg in built:
+        tsig = _stage2_token_signature(reg)
+        prev_reg = best_by_tok.get(tsig)
+        if prev_reg is None:
+            best_by_tok[tsig] = reg
+        else:
+            better = (
+                reg.combined_max_drain < prev_reg.combined_max_drain - 1e-6
+                or (
+                    abs(reg.combined_max_drain - prev_reg.combined_max_drain) <= 1e-6
+                    and reg.drone_rate_per_hour > prev_reg.drone_rate_per_hour + 1e-6
+                )
+            )
+            if better:
+                best_by_tok[tsig] = reg
+    built = list(best_by_tok.values())
+
     # Rank by estimated combined production power + drain efficiency
     def _s2_rank(r: CCPowerRegime) -> tuple[float, float, float]:
         t = r.tokens
@@ -2470,6 +2650,8 @@ def generate_stage2_regimes(
         return (-sc, r.combined_max_drain, -r.drone_rate_per_hour)
 
     built.sort(key=_s2_rank)
+    if max_regimes is None:
+        return built
     chosen: list[CCPowerRegime] = []
     chosen_names: set[str] = set()
     for must_prefixes in (
@@ -3010,7 +3192,7 @@ def optimize_full_shift_stage2(
     gold_mode: str = "uncapped",
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
-    max_regimes: int = 12,
+    max_regimes: int | None = None,
 ) -> FullShiftEvaluation:
     """Optimize a single shift across CC, Power, Office, Reception, Dormitories, TP, and Factories."""
     if gold_mode not in ("uncapped", "balanced"):
@@ -3359,7 +3541,7 @@ def optimize_two_shifts_stage2(
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
     allow_immortal_cc_reuse: bool = True,
-    max_regimes: int = 8,
+    max_regimes: int | None = None,
 ) -> FullTwoShiftEvaluation:
     """Jointly optimize two rotating shifts across CC, Power, Office, Reception, Dorms, TP, and Factories."""
     if mode not in ("cycle_avg", "greedy_shift_a"):
@@ -3383,7 +3565,7 @@ def optimize_two_shifts_stage2(
     dorm_rec = float(effective_config["morale"]["dorm_recovery_per_hour"])
     t_b = max_morale / dorm_rec
 
-    # Phase 1: fast 24h MILP shortlist of top 3 Stage 2 regimes (plus immortal R6 if enabled)
+    # Phase 1: score all distinct full-base CC+Power archetypes via 24h MILP and shortlist top 4 (+ immortal R6)
     regimes_a = generate_stage2_regimes(owned_ops, effective_config, max_regimes=max_regimes)
     scored_regimes: list[tuple[float, CCPowerRegime]] = []
     for reg in regimes_a:
@@ -3442,7 +3624,7 @@ def optimize_two_shifts_stage2(
     shortlist: list[CCPowerRegime] = []
     shortlist_names: set[str] = set()
     for _sc, r in scored_regimes:
-        if len(shortlist) >= 3:
+        if len(shortlist) >= 4:
             break
         shortlist.append(r)
         shortlist_names.add(r.name)

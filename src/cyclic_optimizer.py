@@ -2021,7 +2021,7 @@ def optimize_cyclic_three_shifts(
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
     allow_immortal_cc_reuse: bool = True,
-    max_regimes: int = 6,
+    max_regimes: int | None = None,
 ) -> FullCyclicEvaluation:
     """Optimize a 3-period cyclic full-base schedule (e.g. 3x12h or 3x8h) with exact 20-slot Dorm cap."""
     if shift_hours <= 0:
@@ -2043,7 +2043,7 @@ def optimize_cyclic_three_shifts(
     dorm_list = effective_config["facilities"].get("dormitories", [])
     total_dorm_slots = sum(int(d["max_operators"]) for d in dorm_list)
 
-    # Phase 1: score Stage 2 regimes at shift_hours and shortlist top 3 (+ immortal R6 if enabled)
+    # Phase 1: score all distinct full-base CC+Power archetypes at shift_hours and shortlist top 6 (+ immortal R6)
     regimes_a = generate_stage2_regimes(owned_ops, effective_config, max_regimes=max_regimes)
     scored_regimes: list[tuple[float, CCPowerRegime]] = []
     for reg in regimes_a:
@@ -2100,7 +2100,7 @@ def optimize_cyclic_three_shifts(
     shortlist: list[CCPowerRegime] = []
     shortlist_names: set[str] = set()
     for _sc, r in scored_regimes:
-        if len(shortlist) >= 5:
+        if len(shortlist) >= 6:
             break
         shortlist.append(r)
         shortlist_names.add(r.name)

@@ -445,6 +445,74 @@ class FullBaseCCPowerTests(unittest.TestCase):
         picked_tp_names = {o.name for o in picked_tp}
         self.assertIn("Synthetic Variable TP", picked_tp_names)
 
+    def test_data_driven_cc_archetype_discovery_includes_all_distinct_regimes(self) -> None:
+        from src.full_base_optimizer import _discover_cc_groups, generate_stage2_regimes
+        from src.roster import ActiveSkill
+
+        regs = generate_stage2_regimes(self.all_ops, self.cfg_243, max_regimes=None)
+        reg_names = [r.name for r in regs]
+        for expected_prefixes in (
+            ("r6_immortal",),
+            ("automation_eunectes",),
+            ("karlan_global",),
+            ("karlan_babel",),
+            ("sui_wp", "wp_sui_mulberry"),
+            ("ave_mujica_passion",),
+            ("factory_factions",),
+            ("sr_bassline_eunectes",),
+            ("minimal_clean",),
+        ):
+            self.assertTrue(
+                any(name.startswith(expected_prefixes) for name in reg_names),
+                f"Expected archetype prefix in {expected_prefixes} missing from {reg_names}",
+            )
+        sui_reg = next(r for r in regs if r.name.startswith(("sui_wp", "wp_sui_mulberry")))
+        self.assertGreater(sui_reg.tokens.worldly_plight, 0)
+
+        def _ctrl_sk(buff_id: str) -> ActiveSkill:
+            return ActiveSkill(
+                slot_index=0,
+                buff_id=buff_id,
+                buff_name="Synthetic",
+                room_type="CONTROL",
+                buff_category="CONTROL",
+                unlock_phase="PHASE_0",
+                unlock_level=1,
+                base_efficiency=0.0,
+                targets=(),
+                description="",
+            )
+
+        syn_mujica = OwnedOperator(
+            char_id="syn_mujica_01",
+            name="Synthetic Unseen Passion Op",
+            rarity=5,
+            profession="SUPPORTER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_ctrl_sk("control_mp_cost&trade[000]"),),
+        )
+        syn_eunectes = OwnedOperator(
+            char_id="syn_eun_01",
+            name="Synthetic Unseen PowerBot Op",
+            rarity=6,
+            profession="DEFENDER",
+            nation_id="",
+            group_id="",
+            team_id="",
+            elite=2,
+            level=30,
+            max_morale=24.0,
+            active_skills=(_ctrl_sk("control_pow_bot[000]"),),
+        )
+        groups = _discover_cc_groups([syn_mujica, syn_eunectes])
+        self.assertIn("syn_mujica_01", {op.char_id for op in groups["ave_mujica"]})
+        self.assertIn("syn_eun_01", {op.char_id for op in groups["eunectes"]})
+
 
 if __name__ == "__main__":
     unittest.main()
