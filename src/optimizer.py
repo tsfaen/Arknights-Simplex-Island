@@ -355,6 +355,7 @@ def _evaluate_team_candidate(
     base_ctx: BaseContext,
     config: dict[str, Any],
     duration_hours: float,
+    cap_window_hours: float | None = None,
 ) -> TeamCandidate:
     """Evaluate a team with clean context and record exact incremental cross-room deltas."""
     weights = config["economics"]["weights"]
@@ -375,7 +376,9 @@ def _evaluate_team_candidate(
     )
 
     if room_type == "TRADING":
-        ev: RoomEvaluation = evaluate_trading_post(facility, combo, local_ctx, config, duration_hours=duration_hours)
+        ev: RoomEvaluation = evaluate_trading_post(
+            facility, combo, local_ctx, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+        )
         primary_val = float(weights["trading_lmd"]) * ev.lmd_per_hour
         has_tv = any(
             sk.buff_id in TRADING_TIME_VARYING_BUFF_IDS
@@ -383,7 +386,9 @@ def _evaluate_team_candidate(
             for sk in op.trading_skills
         )
     else:
-        ev = evaluate_factory(facility, combo, local_ctx, config, duration_hours=duration_hours)
+        ev = evaluate_factory(
+            facility, combo, local_ctx, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+        )
         if ev.product == "F_GOLD":
             primary_val = float(weights["factory_gold_lmd_equiv"]) * ev.gold_lmd_equiv_per_hour
         else:
@@ -424,7 +429,9 @@ def _evaluate_team_candidate(
                 total_gold_production_lines=base_ctx.total_gold_production_lines + 2,
                 avg_orders_queued=base_ctx.avg_orders_queued,
             )
-            ev_gl = evaluate_trading_post(facility, combo, ctx_gl, config, duration_hours=duration_hours)
+            ev_gl = evaluate_trading_post(
+                facility, combo, ctx_gl, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+            )
             gold_line_delta_lmd = max(0.0, ev_gl.lmd_per_hour - ev.lmd_per_hour)
             gold_line_delta_gold = max(0.0, ev_gl.gold_consumed_per_hour - ev.gold_consumed_per_hour)
 
@@ -441,7 +448,9 @@ def _evaluate_team_candidate(
                 total_gold_production_lines=local_ctx.total_gold_production_lines,
                 avg_orders_queued=local_ctx.avg_orders_queued,
             )
-            ev_p = evaluate_trading_post(facility, combo, ctx_p, config, duration_hours=duration_hours)
+            ev_p = evaluate_trading_post(
+                facility, combo, ctx_p, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+            )
             return (
                 max(0.0, ev_p.lmd_per_hour - ev.lmd_per_hour),
                 max(0.0, ev_p.gold_consumed_per_hour - ev.gold_consumed_per_hour),
@@ -470,7 +479,9 @@ def _evaluate_team_candidate(
                 total_gold_production_lines=local_ctx.total_gold_production_lines,
                 avg_orders_queued=local_ctx.avg_orders_queued,
             )
-            ev_g = evaluate_factory(facility, combo, ctx_g, config, duration_hours=duration_hours)
+            ev_g = evaluate_factory(
+                facility, combo, ctx_g, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+            )
             zima_gummy_delta_exp = max(0.0, ev_g.exp_per_hour - ev.exp_per_hour)
 
     return TeamCandidate(
@@ -528,6 +539,7 @@ def generate_room_teams(
     duration_hours: float = 24.0,
     max_teams: int = 240,
     syn_flags: dict[str, bool] | None = None,
+    cap_window_hours: float | None = None,
 ) -> list[TeamCandidate]:
     """Generate starvation-free candidate teams for one room template."""
     candidates = select_candidates_for_facility(owned_ops, facility, syn_flags=syn_flags)
@@ -550,7 +562,7 @@ def generate_room_teams(
 
     clean_ctx = _clean_base_context(config)
     scored: list[TeamCandidate] = [
-        _evaluate_team_candidate(facility, combo, clean_ctx, config, duration_hours)
+        _evaluate_team_candidate(facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours)
         for combo in combinations(candidates, team_size)
     ]
     scored.sort(key=lambda t: (-t.primary_value, t.max_drain))
@@ -613,15 +625,21 @@ def reevaluate_teams_for_duration(
     facility: dict[str, Any],
     config: dict[str, Any],
     duration_hours: float,
+    cap_window_hours: float | None = None,
+    force_all: bool = False,
 ) -> list[TeamCandidate]:
     """Cheaply re-evaluate only time-varying teams at exact shift duration (e.g. T_A or T_B)."""
-    if not any(t.has_time_varying for t in teams):
+    if not force_all and not any(t.has_time_varying for t in teams):
         return teams
     clean_ctx = _clean_base_context(config)
     updated: list[TeamCandidate] = []
     for t in teams:
-        if t.has_time_varying:
-            updated.append(_evaluate_team_candidate(facility, t.operators, clean_ctx, config, duration_hours))
+        if force_all or t.has_time_varying:
+            updated.append(
+                _evaluate_team_candidate(
+                    facility, t.operators, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+                )
+            )
         else:
             updated.append(t)
     return updated
@@ -981,15 +999,28 @@ def optimize_two_shifts(
     dorm_rec = float(effective_config["morale"]["dorm_recovery_per_hour"])
     t_b = max_morale / dorm_rec
 
-    # Generate teams ONCE per unique room template at 24h, then cheaply re-evaluate time-varying teams
+    # Generate teams ONCE per unique room template at 24h (cap window 12h), then cheaply re-evaluate
     teams_base = {
         tpl.key: generate_room_teams(
-            owned_ops, tpl.representative, effective_config, duration_hours=24.0, syn_flags=syn_flags
+            owned_ops,
+            tpl.representative,
+            effective_config,
+            duration_hours=24.0,
+            syn_flags=syn_flags,
+            cap_window_hours=12.0,
         )
         for tpl in templates
     }
+    cap_b = min(t_b, 12.0)
     teams_b_all = {
-        tpl.key: reevaluate_teams_for_duration(teams_base[tpl.key], tpl.representative, effective_config, t_b)
+        tpl.key: reevaluate_teams_for_duration(
+            teams_base[tpl.key],
+            tpl.representative,
+            effective_config,
+            t_b,
+            cap_window_hours=cap_b,
+            force_all=(abs(cap_b - 12.0) > 1e-6),
+        )
         for tpl in templates
     }
 
@@ -1064,8 +1095,16 @@ def optimize_two_shifts(
         for tpl in templates:
             k = tpl.key
             opts_a = [t for t in teams_base[k] if t.max_drain <= d_cap + 1e-6]
-            if abs(t_a - 24.0) > 0.5:
-                opts_a = reevaluate_teams_for_duration(opts_a, tpl.representative, effective_config, t_a)
+            cap_a = min(t_a, 12.0)
+            if abs(t_a - 24.0) > 0.5 or abs(cap_a - 12.0) > 1e-6:
+                opts_a = reevaluate_teams_for_duration(
+                    opts_a,
+                    tpl.representative,
+                    effective_config,
+                    t_a,
+                    cap_window_hours=cap_a,
+                    force_all=(abs(cap_a - 12.0) > 1e-6),
+                )
             opts_b = [t for t in teams_b_all[k] if t.max_drain <= max_b_drain + 1e-6]
             if len(opts_a) < tpl.required_count or len(opts_b) < tpl.required_count:
                 feasible_cap = False

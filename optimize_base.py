@@ -85,12 +85,13 @@ def _format_op_list(
 
 def _format_room_output(r: Any, drone_rate_per_hour: float = 0.0, num_power_plants: int = 1) -> tuple[str, str]:
     """Return (efficiency_str, output_str) for any RoomEvaluation."""
+    cap_tag = f" [CAP {r.hours_to_cap:.1f}h]" if getattr(r, "capped_by_storage", False) else ""
     if r.room_type == "TRADING":
-        return f"{r.efficiency_pct:+6.1f}%", f"{r.lmd_per_hour:,.1f} LMD/hr ({r.gold_consumed_per_hour:.2f} Gold/hr)"
+        return f"{r.efficiency_pct:+6.1f}%", f"{r.lmd_per_hour:,.1f} LMD/hr ({r.gold_consumed_per_hour:.2f} Gold/hr){cap_tag}"
     if r.room_type == "MANUFACTURE":
         if r.product == "F_GOLD":
-            return f"{r.efficiency_pct:+6.1f}%", f"{r.gold_produced_per_hour:.2f} Gold/hr ({r.gold_lmd_equiv_per_hour:,.1f} LMD-eq/hr)"
-        return f"{r.efficiency_pct:+6.1f}%", f"{r.exp_per_hour:,.1f} EXP/hr"
+            return f"{r.efficiency_pct:+6.1f}%", f"{r.gold_produced_per_hour:.2f} Gold/hr ({r.gold_lmd_equiv_per_hour:,.1f} LMD-eq/hr){cap_tag}"
+        return f"{r.efficiency_pct:+6.1f}%", f"{r.exp_per_hour:,.1f} EXP/hr{cap_tag}"
     if r.room_type == "POWER":
         room_drone = 10.0 * (1.0 + r.efficiency_pct / 100.0)
         return f"{r.efficiency_pct:+6.1f}%", f"{room_drone:.1f} drones/hr"
@@ -153,7 +154,7 @@ def _serialize_room_map(
         if fid not in rooms:
             continue
         r = rooms[fid]
-        rooms_out[fid] = {
+        entry: dict[str, Any] = {
             "name": fac["name"],
             "room_type": r.room_type,
             "level": r.level,
@@ -173,6 +174,12 @@ def _serialize_room_map(
                 for op, d in zip(r.operators, r.drains_per_hour)
             ],
         }
+        if r.room_type in ("TRADING", "MANUFACTURE"):
+            entry["capped_by_storage"] = bool(getattr(r, "capped_by_storage", False))
+            htc = getattr(r, "hours_to_cap", 0.0)
+            if isinstance(htc, (int, float)) and htc > 0.0 and htc != float("inf"):
+                entry["hours_to_cap"] = round(htc, 2)
+        rooms_out[fid] = entry
     return rooms_out
 
 

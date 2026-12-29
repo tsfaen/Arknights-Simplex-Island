@@ -42,6 +42,11 @@ from src.skills import (
 )
 
 
+FACTORY_GOLD_ITEM_WEIGHT: int = 2
+FACTORY_EXP_ITEM_WEIGHT: dict[int, int] = {1: 2, 2: 3, 3: 5}
+FACTORY_EXP_ITEM_VALUE: dict[int, float] = {1: 200.0, 2: 400.0, 3: 1000.0}
+
+
 @dataclass(frozen=True)
 class RoomEvaluation:
     """Simulated output and morale stats for a single facility during a shift."""
@@ -62,6 +67,8 @@ class RoomEvaluation:
     effective_order_limit: int = 0
     effective_capacity: int = 0
     dorm_single_target_bonus: float = 0.0
+    hours_to_cap: float = 0.0
+    capped_by_storage: bool = False
 
 
 @dataclass(frozen=True)
@@ -985,6 +992,7 @@ def evaluate_trading_post(
     config: dict[str, Any],
     duration_hours: float = 24.0,
     op_prior_room_hours: dict[str, float] | None = None,
+    cap_window_hours: float | None = None,
 ) -> RoomEvaluation:
     """Evaluate expected LMD/hr, Gold/hr, and morale drain for one Trading Post."""
     level = int(facility["level"])
@@ -1329,6 +1337,14 @@ def evaluate_trading_post(
         lmd_per_hour = orders_per_hour * exp_lmd
         gold_consumed_per_hour = orders_per_hour * exp_gold
 
+    hours_to_cap = (float(effective_order_limit) / orders_per_hour) if orders_per_hour > 1e-12 else float("inf")
+    capped_by_storage = False
+    if cap_window_hours is not None and cap_window_hours > 0.0 and hours_to_cap < cap_window_hours - 1e-9:
+        cap_scale = hours_to_cap / cap_window_hours
+        lmd_per_hour *= cap_scale
+        gold_consumed_per_hour *= cap_scale
+        capped_by_storage = True
+
     return RoomEvaluation(
         facility_id=facility["id"],
         room_type="TRADING",
@@ -1341,6 +1357,8 @@ def evaluate_trading_post(
         lmd_per_hour=lmd_per_hour,
         gold_consumed_per_hour=gold_consumed_per_hour,
         effective_order_limit=effective_order_limit,
+        hours_to_cap=hours_to_cap,
+        capped_by_storage=capped_by_storage,
     )
 
 
@@ -1352,6 +1370,7 @@ def evaluate_factory(
     duration_hours: float = 24.0,
     op_start_morale: dict[str, float] | None = None,
     op_prior_room_hours: dict[str, float] | None = None,
+    cap_window_hours: float | None = None,
 ) -> RoomEvaluation:
     """Evaluate productivity, output/hr, and morale drain for one Factory."""
     level = int(facility["level"])
@@ -1671,6 +1690,14 @@ def evaluate_factory(
     if product == "F_GOLD":
         gold_per_hr = float(econ["gold_factory_base_bars_per_hour"]) * mult
         gold_lmd_equiv = gold_per_hr * float(econ["lmd_per_gold_bar"])
+        max_items = max(1, effective_capacity // FACTORY_GOLD_ITEM_WEIGHT)
+        hours_to_cap = (float(max_items) / gold_per_hr) if gold_per_hr > 1e-12 else float("inf")
+        capped_by_storage = False
+        if cap_window_hours is not None and cap_window_hours > 0.0 and hours_to_cap < cap_window_hours - 1e-9:
+            cap_scale = hours_to_cap / cap_window_hours
+            gold_per_hr *= cap_scale
+            gold_lmd_equiv *= cap_scale
+            capped_by_storage = True
         return RoomEvaluation(
             facility_id=facility["id"],
             room_type="MANUFACTURE",
@@ -1683,10 +1710,22 @@ def evaluate_factory(
             gold_produced_per_hour=gold_per_hr,
             gold_lmd_equiv_per_hour=gold_lmd_equiv,
             effective_capacity=effective_capacity,
+            hours_to_cap=hours_to_cap,
+            capped_by_storage=capped_by_storage,
         )
     else:
         exp_base = float(econ["exp_factory_base_exp_per_hour"][str(level)])
         exp_per_hr = exp_base * mult
+        item_weight = FACTORY_EXP_ITEM_WEIGHT.get(level, 5)
+        item_exp = FACTORY_EXP_ITEM_VALUE.get(level, 1000.0)
+        max_items = max(1, effective_capacity // item_weight)
+        items_per_hr = exp_per_hr / item_exp
+        hours_to_cap = (float(max_items) / items_per_hr) if items_per_hr > 1e-12 else float("inf")
+        capped_by_storage = False
+        if cap_window_hours is not None and cap_window_hours > 0.0 and hours_to_cap < cap_window_hours - 1e-9:
+            cap_scale = hours_to_cap / cap_window_hours
+            exp_per_hr *= cap_scale
+            capped_by_storage = True
         return RoomEvaluation(
             facility_id=facility["id"],
             room_type="MANUFACTURE",
@@ -1698,6 +1737,8 @@ def evaluate_factory(
             max_drain_per_hour=max_drain,
             exp_per_hour=exp_per_hr,
             effective_capacity=effective_capacity,
+            hours_to_cap=hours_to_cap,
+            capped_by_storage=capped_by_storage,
         )
 
 
@@ -1705,6 +1746,7 @@ def evaluate_shift(
     assignments: dict[str, tuple[OwnedOperator, ...]],
     config: dict[str, Any],
     duration_hours: float = 24.0,
+    cap_window_hours: float | None = None,
 ) -> ShiftEvaluation:
     """Evaluate all 7 modeled facilities for one shift."""
     base_ctx = build_base_context(assignments, config)
@@ -1713,11 +1755,15 @@ def evaluate_shift(
 
     for tp in config["facilities"]["trading_posts"]:
         ops = assignments.get(tp["id"], ())
-        rooms[tp["id"]] = evaluate_trading_post(tp, ops, base_ctx, config, duration_hours=duration_hours)
+        rooms[tp["id"]] = evaluate_trading_post(
+            tp, ops, base_ctx, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+        )
 
     for fac in config["facilities"]["factories"]:
         ops = assignments.get(fac["id"], ())
-        rooms[fac["id"]] = evaluate_factory(fac, ops, base_ctx, config, duration_hours=duration_hours)
+        rooms[fac["id"]] = evaluate_factory(
+            fac, ops, base_ctx, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+        )
 
     max_drain = max((r.max_drain_per_hour for r in rooms.values()), default=0.0)
     tp_lmd = sum(r.lmd_per_hour for r in rooms.values())
@@ -2041,6 +2087,7 @@ def evaluate_full_shift(
     duration_hours: float = 24.0,
     op_start_morale: dict[str, float] | None = None,
     op_prior_room_hours: dict[str, float] | None = None,
+    cap_window_hours: float | None = None,
 ) -> FullShiftEvaluation:
     """Evaluate every modeled facility in a full base shift with unified BaseTokens."""
     base_ctx = build_full_base_context(
@@ -2062,6 +2109,7 @@ def evaluate_full_shift(
             config,
             duration_hours=duration_hours,
             op_prior_room_hours=op_prior_room_hours,
+            cap_window_hours=cap_window_hours,
         )
     for fac in facs["factories"]:
         rooms[fac["id"]] = evaluate_factory(
@@ -2072,6 +2120,7 @@ def evaluate_full_shift(
             duration_hours=duration_hours,
             op_start_morale=op_start_morale,
             op_prior_room_hours=op_prior_room_hours,
+            cap_window_hours=cap_window_hours,
         )
 
     cc_def = facs.get("control_center")
@@ -2174,8 +2223,8 @@ def evaluate_full_two_shift_schedule(
     t_b = max_morale / dorm_rec
 
     # Pass 2: re-evaluate time-dependent skills at exact T_A and T_B
-    eval_a = evaluate_full_shift(shift_a, config, duration_hours=t_a)
-    eval_b = evaluate_full_shift(shift_b, config, duration_hours=t_b)
+    eval_a = evaluate_full_shift(shift_a, config, duration_hours=t_a, cap_window_hours=min(t_a, 12.0))
+    eval_b = evaluate_full_shift(shift_b, config, duration_hours=t_b, cap_window_hours=min(t_b, 12.0))
 
     bottlenecks: list[str] = []
     for fid in active_ids:
@@ -2368,7 +2417,7 @@ def evaluate_full_cyclic_schedule(
     dorm_capacity = sum(int(d["max_operators"]) for d in dorm_defs)
 
     evals: list[FullShiftEvaluation] = [
-        evaluate_full_shift(s, config, duration_hours=shift_hours) for s in shifts
+        evaluate_full_shift(s, config, duration_hours=shift_hours, cap_window_hours=shift_hours) for s in shifts
     ]
 
     struct_ok = True
@@ -2486,6 +2535,7 @@ def evaluate_full_cyclic_schedule(
             duration_hours=shift_hours,
             op_start_morale=steady_start_morale[t],
             op_prior_room_hours=prior_room_hours[t],
+            cap_window_hours=shift_hours,
         )
         for t, s in enumerate(shifts)
     ]
@@ -2559,8 +2609,8 @@ def evaluate_two_shift_schedule(
     t_b = max_morale / dorm_rec
 
     # Pass 2: re-evaluate time-dependent skills with exact T_A and T_B
-    eval_a = evaluate_shift(shift_a, config, duration_hours=t_a)
-    eval_b = evaluate_shift(shift_b, config, duration_hours=t_b)
+    eval_a = evaluate_shift(shift_a, config, duration_hours=t_a, cap_window_hours=min(t_a, 12.0))
+    eval_b = evaluate_shift(shift_b, config, duration_hours=t_b, cap_window_hours=min(t_b, 12.0))
 
     bottlenecks: list[str] = []
     for room in eval_a.rooms.values():

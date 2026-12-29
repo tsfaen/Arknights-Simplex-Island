@@ -1381,6 +1381,83 @@ class FullBaseSkillsTests(unittest.TestCase):
         expected_lmd_hr = (1.93 / 4.424) * 2360.0
         self.assertAlmostEqual(ev_sat.rooms["tp_1"].lmd_per_hour, expected_lmd_hr, places=3)
 
+    def test_storage_and_order_limit_cap_modeling(self) -> None:
+        from optimize_base import _format_room_output
+        from src.evaluator import build_base_context, evaluate_factory, evaluate_trading_post
+
+        ctx = build_base_context({}, self.cfg_252)
+        tp3 = self.cfg_252["facilities"]["trading_posts"][0]
+        # 1) Jaye E1+ with high-efficiency non-limit teammates (Exusiai + Lemuen: +80% -> penalty 8 -> limit 2) stalls early
+        jaye = _make_op(self.db, "Jaye", elite=1)
+        exu = _make_op(self.db, "Exusiai", elite=2)
+        lemuen = _make_op(self.db, "Lemuen", elite=2)
+        sa = _make_op(self.db, "SilverAsh", elite=2)
+        swire2 = _make_op(self.db, "Swire the Elegant Wit", elite=2)
+
+        ev_jaye_starved = evaluate_trading_post(
+            tp3, (jaye, exu, lemuen), ctx, self.cfg_252, duration_hours=12.0, cap_window_hours=12.0
+        )
+        ev_jaye_raw = evaluate_trading_post(tp3, (jaye, exu, lemuen), ctx, self.cfg_252, duration_hours=12.0)
+        self.assertEqual(ev_jaye_starved.effective_order_limit, 2)
+        self.assertTrue(ev_jaye_starved.capped_by_storage)
+        self.assertLess(ev_jaye_starved.hours_to_cap, 4.0)
+        self.assertLess(ev_jaye_starved.lmd_per_hour, ev_jaye_raw.lmd_per_hour * 0.35)
+
+        # Jaye + SilverAsh + Swire2 keeps order limit high -> uncapped over 12h
+        ev_jaye_ok = evaluate_trading_post(
+            tp3, (jaye, sa, swire2), ctx, self.cfg_252, duration_hours=12.0, cap_window_hours=12.0
+        )
+        self.assertFalse(ev_jaye_ok.capped_by_storage)
+        self.assertGreater(ev_jaye_ok.hours_to_cap, 12.0)
+        self.assertGreater(ev_jaye_ok.lmd_per_hour, ev_jaye_starved.lmd_per_hour * 3.0)
+
+        # Formatting appends [CAP X.Xh] only when capped_by_storage is True
+        _, out_cap = _format_room_output(ev_jaye_starved)
+        _, out_ok = _format_room_output(ev_jaye_ok)
+        self.assertIn("[CAP ", out_cap)
+        self.assertNotIn("[CAP ", out_ok)
+
+        # 2) Lv.1 Gold Factory (cap=24, weight=2 -> 12 bars): Haze E0 (+30% Gold, +0 cap) caps at 12/12 = 1.00 Gold/hr,
+        #    while Cuora E1 (+10% prod, +10 cap -> 17 bars) stays uncapped (> 12h)
+        fac_g1 = next(f for f in self.cfg_252["facilities"]["factories"] if f["level"] == 1 and f["product"] == "F_GOLD")
+        haze = _make_op(self.db, "Haze", elite=0)
+        cuora = _make_op(self.db, "Cuora", elite=1)
+        ev_haze = evaluate_factory(fac_g1, (haze,), ctx, self.cfg_252, duration_hours=12.0, cap_window_hours=12.0)
+        ev_cuora = evaluate_factory(fac_g1, (cuora,), ctx, self.cfg_252, duration_hours=12.0, cap_window_hours=12.0)
+        self.assertTrue(ev_haze.capped_by_storage)
+        self.assertLess(ev_haze.hours_to_cap, 12.0)
+        self.assertAlmostEqual(ev_haze.gold_produced_per_hour, 1.0, places=4)
+        self.assertFalse(ev_cuora.capped_by_storage)
+        self.assertGreater(ev_cuora.hours_to_cap, 12.0)
+
+        # 2b) Lv.2 Gold Factory (cap=36, weight=2 -> 18 bars): Aroma E2 + Gravel E1 caps at 18/12 = 1.50 Gold/hr
+        fac_g2 = next(f for f in self.cfg_252["facilities"]["factories"] if f["level"] == 2 and f["product"] == "F_GOLD")
+        aroma = _make_op(self.db, "Aroma", elite=2)
+        gravel = _make_op(self.db, "Gravel", elite=1)
+        ev_g2_cap = evaluate_factory(
+            fac_g2,
+            (aroma, gravel),
+            ctx,
+            self.cfg_252,
+            duration_hours=12.0,
+            op_prior_room_hours={aroma.char_id: 12.0},
+            cap_window_hours=12.0,
+        )
+        self.assertTrue(ev_g2_cap.capped_by_storage)
+        self.assertLess(ev_g2_cap.hours_to_cap, 12.0)
+        self.assertAlmostEqual(ev_g2_cap.gold_produced_per_hour, 1.5, places=4)
+
+        # 3) Lv.2 EXP Factory (cap=36, weight=3 -> 12 items): Popukar E0 (-12 cap -> 8 items) caps < 12h with EXP partner
+        cfg_exp2 = build_full_base_config(
+            self.base_config, tp_levels=[3], gold_levels=[2], exp_levels=[2], power_levels=[3], dorm_levels=[1, 1, 1, 1]
+        )
+        fac_e2 = next(f for f in cfg_exp2["facilities"]["factories"] if f["product"] == "F_EXP")
+        popukar = _make_op(self.db, "Popukar", elite=0)
+        castle = _make_op(self.db, "Castle-3", elite=0, level=30)
+        ev_pop = evaluate_factory(fac_e2, (popukar, castle), ctx, cfg_exp2, duration_hours=12.0, cap_window_hours=12.0)
+        self.assertTrue(ev_pop.capped_by_storage)
+        self.assertLess(ev_pop.hours_to_cap, 12.0)
+
 
 if __name__ == "__main__":
     unittest.main()

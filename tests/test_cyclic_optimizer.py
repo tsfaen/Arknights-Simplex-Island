@@ -472,8 +472,8 @@ class CyclicOptimizerTests(unittest.TestCase):
         cfg_small = build_full_base_config(
             self.base_config,
             tp_levels=[2],
-            gold_levels=[2],
-            exp_levels=[2],
+            gold_levels=[3],
+            exp_levels=[3],
             power_levels=[3],
             dorm_levels=[1, 1, 1, 1],
         )
@@ -728,6 +728,43 @@ class CyclicOptimizerTests(unittest.TestCase):
         # If Dusk also works Shift 1 consecutively (starting at 24 - 12*1.2 = 9.6 < 12), Shift 1 gets PI=0, WP=15
         if any(o.char_id == dusk.char_id for o in tr_12[1].cc_ops):
             self.assertEqual((tr_12[1].tokens.perception_info, tr_12[1].tokens.worldly_plight), (0, 15))
+
+    def test_cyclic_optimizer_avoids_order_limit_starved_jaye_team(self) -> None:
+        cfg_1tp = build_full_base_config(
+            self.base_config,
+            tp_levels=[3],
+            gold_levels=[2],
+            exp_levels=[2],
+            power_levels=[3],
+            dorm_levels=[5, 5, 5, 5],
+        )
+        # Small roster with Jaye + high-eff non-limit TP ops (where Jaye drops order_limit to 1)
+        # and solid alternative TP ops (no SilverAsh/Swire2 to bail Jaye out)
+        named = [
+            _make_op(self.db, nm, elite=2)
+            for nm in (
+                "Jaye",
+                "Exusiai",
+                "Lappland",
+                "Lemuen",
+                "Proviso",
+                "Quartz",
+                "Vina Victoria",
+                "Mousse",
+                "Gummy",
+            )
+        ]
+        used = {o.char_id for o in named}
+        fillers = [op for op in self.all_ops if op.char_id not in used and op.name not in {"SilverAsh", "Swire the Elegant Wit", "Texas"}][:18]
+        roster = named + fillers
+
+        ev = optimize_cyclic_three_shifts(roster, cfg_1tp, shift_hours=12.0, gold_mode="uncapped", focus="parity")
+        self.assertTrue(ev.steady_state_feasible)
+        for s in ev.shifts:
+            tp = s.rooms["tp_1"]
+            if any(op.name == "Jaye" for op in tp.operators):
+                self.assertGreater(tp.effective_order_limit, 1)
+                self.assertGreater(tp.hours_to_cap, 3.0)
 
 
 if __name__ == "__main__":

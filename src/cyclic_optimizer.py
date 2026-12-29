@@ -1712,6 +1712,7 @@ def _solve_cyclic_milp_model(
                     gold_mode=gold_mode,
                     n_free_power_slots=n_fp,
                     w_drone=w_drone,
+                    cap_window_hours=shift_hours,
                 )
                 lmd_terms.extend(sf_lmd)
                 gold_prod_terms.extend(sf_gp)
@@ -1937,6 +1938,7 @@ def optimize_cyclic_three_shifts(
                 max_teams=100,
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
+                cap_window_hours=shift_hours,
             )
             for tpl in templates
         }
@@ -1949,6 +1951,7 @@ def optimize_cyclic_three_shifts(
                 duration_hours=shift_hours,
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
+                cap_window_hours=shift_hours,
             )
             for tpl in templates
         }
@@ -1970,7 +1973,7 @@ def optimize_cyclic_three_shifts(
         used = set(reg.reserved_ids) | {op.char_id for ops in prod_a.values() for op in ops}
         prod_a = _fill_partial_rooms(prod_a, facilities_ordered, owned_ops, used)
         full_a = _pack_cyclic_period_assignment(reg, prod_a, set(), owned_ops, effective_config)
-        ev_fast = evaluate_full_shift(full_a, effective_config, duration_hours=shift_hours)
+        ev_fast = evaluate_full_shift(full_a, effective_config, duration_hours=shift_hours, cap_window_hours=shift_hours)
         sc = _single_shift_score(ev_fast, effective_config, gold_mode, drone_lmd_value)
         scored_regimes.append((sc, reg))
 
@@ -2029,6 +2032,7 @@ def optimize_cyclic_three_shifts(
                 max_teams=130,
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
+                cap_window_hours=shift_hours,
             )
             for tpl in templates
         }
@@ -2041,6 +2045,7 @@ def optimize_cyclic_three_shifts(
                 duration_hours=shift_hours,
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
+                cap_window_hours=shift_hours,
             )
             for tpl in templates
         }
@@ -2086,6 +2091,7 @@ def optimize_cyclic_three_shifts(
                 max_candidates=28,
                 regime_elite_facs=reg_t.regime_elite_facs,
                 regime_sui_facs=reg_t.regime_sui_facs,
+                cap_window_hours=shift_hours,
             )
             for tpl in templates
         }
@@ -2098,6 +2104,7 @@ def optimize_cyclic_three_shifts(
                 duration_hours=shift_hours,
                 regime_elite_facs=reg_t.regime_elite_facs,
                 regime_sui_facs=reg_t.regime_sui_facs,
+                cap_window_hours=shift_hours,
             )
             for tpl in templates
         }
@@ -2119,7 +2126,7 @@ def optimize_cyclic_three_shifts(
         used_fast = set(reg_t.reserved_ids) | {op.char_id for ops in prod_fast.values() for op in ops}
         prod_fast = _fill_partial_rooms(prod_fast, facilities_ordered, owned_ops, used_fast)
         full_fast = _pack_cyclic_period_assignment(reg_t, prod_fast, set(), owned_ops, effective_config)
-        ev_t = evaluate_full_shift(full_fast, effective_config, duration_hours=shift_hours)
+        ev_t = evaluate_full_shift(full_fast, effective_config, duration_hours=shift_hours, cap_window_hours=shift_hours)
         sc_t = _single_shift_score(ev_t, effective_config, gold_mode, drone_lmd_value)
         single_period_score_cache[ckey] = sc_t
         return sc_t
