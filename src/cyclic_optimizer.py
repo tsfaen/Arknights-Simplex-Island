@@ -77,8 +77,6 @@ from src.skills import (
     is_alter_operator,
     parse_control_skill,
     parse_office_skill,
-    parse_reception_skill,
-    reception_operator_innate_pct,
 )
 
 
@@ -157,63 +155,6 @@ def _compute_regime_support_drains(
         for op, d in zip(ev.operators, ev.drains_per_hour):
             drains[op.char_id] = d
     return drains
-
-
-def _pick_staggered_reception(
-    pool: list[OwnedOperator],
-    rec_slots: int,
-    prefer_names: tuple[str, ...],
-    exclude_ids: set[str],
-) -> tuple[tuple[OwnedOperator, ...], tuple[OwnedOperator, ...], tuple[OwnedOperator, ...]]:
-    """Build 3 Reception rosters, rotating 3 ops 2-on/1-off when rec_slots == 2."""
-    if rec_slots <= 0:
-        return ((), (), ())
-    avail = [op for op in pool if op.char_id not in exclude_ids and op.skills_for_room("MEETING")]
-    if not avail:
-        return ((), (), ())
-
-    def _rec_key(op: OwnedOperator) -> tuple[bool, bool, float, int, str]:
-        infos = [parse_reception_skill(sk) for sk in op.skills_for_room("MEETING")]
-        has_bad_drain = any(i.self_drain_mod > 0 for i in infos)
-        spd = reception_operator_innate_pct(op.rarity, op.elite) + sum(
-            27.5 if i.special_tag == "ines_ramp" else i.clue_speed_pct for i in infos
-        )
-        return (has_bad_drain, _has_tf_skill(op), -spd, -op.rarity, op.name)
-
-    chosen: list[OwnedOperator] = []
-    used: set[str] = set()
-    by_name = {op.name: op for op in avail}
-    need_total = 3 if rec_slots == 2 else min(len(avail), max(rec_slots * 2, rec_slots))
-    for nm in prefer_names:
-        if len(chosen) >= need_total:
-            break
-        op = by_name.get(nm)
-        if op is not None and op.char_id not in used and not _has_tf_skill(op):
-            chosen.append(op)
-            used.add(op.char_id)
-    for op in sorted(avail, key=_rec_key):
-        if len(chosen) >= need_total:
-            break
-        if op.char_id not in used and not _has_tf_skill(op):
-            chosen.append(op)
-            used.add(op.char_id)
-    if len(chosen) < need_total:
-        for op in sorted(avail, key=_rec_key):
-            if len(chosen) >= need_total:
-                break
-            if op.char_id not in used:
-                chosen.append(op)
-                used.add(op.char_id)
-
-    if rec_slots == 2 and len(chosen) >= 3:
-        r0, r1, r2 = chosen[0], chosen[1], chosen[2]
-        return ((r0, r1), (r1, r2), (r2, r0))
-    if len(chosen) >= 2 * rec_slots:
-        a = tuple(chosen[:rec_slots])
-        b = tuple(chosen[rec_slots : 2 * rec_slots])
-        return (a, a, b)
-    a = tuple(chosen[:rec_slots])
-    return (a, a, ())
 
 
 def _pick_staggered_power(

@@ -6,7 +6,7 @@ import json
 import unittest
 from pathlib import Path
 
-from src.full_base_optimizer import optimize_full_shift_stage2
+from src.full_base_optimizer import optimize_two_shifts_stage2
 from src.layout import build_full_base_config
 from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
 
@@ -130,7 +130,7 @@ class FullBaseCrossRoomTests(unittest.TestCase):
             power_levels=[3],
             dorm_levels=[5, 5, 5, 5],
         )
-        ev = optimize_full_shift_stage2(roster, cfg)
+        ev = optimize_two_shifts_stage2(roster, cfg, mode="greedy_shift_a").shift_a
         self.assertEqual(ev.rooms["office"].operators[0].name, "Whisperain")
         dorm_names = {op.name for d in cfg["facilities"]["dormitories"] for op in ev.rooms[d["id"]].operators}
         self.assertIn("Iris", dorm_names)
@@ -155,7 +155,7 @@ class FullBaseCrossRoomTests(unittest.TestCase):
             power_levels=[3],
             dorm_levels=[5, 5, 5, 5],
         )
-        ev = optimize_full_shift_stage2(roster, cfg)
+        ev = optimize_two_shifts_stage2(roster, cfg, mode="greedy_shift_a").shift_a
         self.assertEqual(ev.rooms["office"].operators[0].name, "Mulberry")
         self.assertIn("Mr. Nothing", {op.name for op in ev.rooms["tp_1"].operators})
         self.assertGreaterEqual(ev.tokens.worldly_plight, 55)
@@ -176,7 +176,7 @@ class FullBaseCrossRoomTests(unittest.TestCase):
             power_levels=[3],
             dorm_levels=[5, 5, 5, 5],
         )
-        ev = optimize_full_shift_stage2(roster, cfg)
+        ev = optimize_two_shifts_stage2(roster, cfg, mode="greedy_shift_a").shift_a
         self.assertEqual(ev.rooms["office"].operators[0].name, "Bassline")
         dorm_names = {op.name for d in cfg["facilities"]["dormitories"] for op in ev.rooms[d["id"]].operators}
         self.assertIn("Virtuosa", dorm_names)
@@ -203,7 +203,7 @@ class FullBaseCrossRoomTests(unittest.TestCase):
             reception_level=1,
         )
         cfg["facilities"]["reception"]["max_operators"] = 0
-        ev = optimize_full_shift_stage2(roster, cfg)
+        ev = optimize_two_shifts_stage2(roster, cfg, mode="greedy_shift_a").shift_a
         dorm_ids = [op.char_id for d in cfg["facilities"]["dormitories"] for op in ev.rooms[d["id"]].operators]
         work_ids = [
             op.char_id
