@@ -261,9 +261,57 @@ class BaseOptimizerTests(unittest.TestCase):
         roster = [_make_op(self.db, n, elite=2, level=30) for n in roster_names if any(o["name"] == n for o in self.db.values())]
         ev_bal = optimize_two_shifts(roster, self.config, mode="cycle_avg", focus="parity")
         self.assertTrue(ev_bal.steady_state_feasible)
-        surplus_hr = max(0.0, ev_bal.avg_gold_produced_per_hour - ev_bal.avg_gold_consumed_per_hour)
-        expected_obj = ev_bal.avg_trading_lmd_per_hour + 0.05 * 500.0 * surplus_hr + ev_bal.avg_exp_per_hour
+        w_a = ev_bal.shift_a_hours / ev_bal.cycle_hours
+        w_b = ev_bal.shift_b_hours / ev_bal.cycle_hours
+        raw_tp_lmd = (
+            w_a * ev_bal.shift_a.trading_lmd_per_hour
+            + w_b * ev_bal.shift_b.trading_lmd_per_hour
+        )
+        gp = ev_bal.avg_gold_produced_per_hour
+        gc = ev_bal.avg_gold_consumed_per_hour
+        eff_lmd = raw_tp_lmd if (gc <= gp + 1e-9 or gc <= 1e-9) else raw_tp_lmd * (gp / gc)
+        self.assertAlmostEqual(ev_bal.avg_trading_lmd_per_hour, eff_lmd, places=4)
+        excess_tp = max(0.0, raw_tp_lmd - eff_lmd)
+        surplus_hr = max(0.0, gp - gc)
+        expected_obj = eff_lmd + 0.001 * excess_tp + 0.05 * 500.0 * surplus_hr + ev_bal.avg_exp_per_hour
         self.assertAlmostEqual(ev_bal.objective_per_hour, expected_obj, places=4)
+
+    def test_gold_deficit_keeps_idle_tp_ops_and_moves_dual_role_ops_for_real_gain(self) -> None:
+        from src.layout import build_layout_config
+
+        cfg_def = build_layout_config(self.config, tp_levels=[3], gold_levels=[1], exp_levels=[3])
+        tp_ops = ["Exusiai", "Lemuen", "Texas", "Lappland", "Mousse", "Vina Victoria"]
+        fac_ops = [
+            "Purestream", "Gravel", "Vermeil", "Beanstalk", "Cuora",
+            "Perfumer", "Steward", "Vanilla", "Jessica", "Vigna", "Noir Corne",
+        ]
+        fillers = ["12F", "Yato", "Durin", "Rangers", "Lancet-2", "Castle-3"]
+        roster = [
+            _make_op(self.db, n, elite=2, level=30)
+            for n in tp_ops + fac_ops + fillers
+            if any(o["name"] == n for o in self.db.values())
+        ]
+        ev = optimize_two_shifts(roster, cfg_def, mode="cycle_avg", focus="parity")
+        self.assertTrue(ev.steady_state_feasible)
+        self.assertGreater(ev.avg_gold_consumed_per_hour, ev.avg_gold_produced_per_hour)
+
+        filler_set = set(fillers)
+        for sh in (ev.shift_a, ev.shift_b):
+            tp_room = sh.rooms["tp_1"]
+            self.assertGreater(tp_room.efficiency_pct, 50.0)
+            tp_names = {op.name for op in tp_room.operators}
+            self.assertTrue(tp_names.isdisjoint(filler_set), f"Fillers placed in deficit TP: {tp_names}")
+
+        all_fac_names = {
+            op.name
+            for sh in (ev.shift_a, ev.shift_b)
+            for fid, rm in sh.rooms.items()
+            if fid.startswith("fac_")
+            for op in rm.operators
+        }
+        self.assertIn("Purestream", all_fac_names)
+        self.assertIn("Perfumer", all_fac_names)
+        self.assertTrue({"Vermeil", "Beanstalk"}.issubset(all_fac_names))
 
     def test_custom_layouts_and_presets(self) -> None:
         roster_names = [

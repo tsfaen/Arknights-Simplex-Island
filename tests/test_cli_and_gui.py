@@ -235,35 +235,35 @@ class CliAndGuiHelperTests(unittest.TestCase):
         )
         self.assertIn("value_drones=on", rep_c3_dv)
 
+        out_default = self.tmp_path / "dv_default.json"
         out_off = self.tmp_path / "dv_off.json"
-        out_on = self.tmp_path / "dv_on.json"
+        rc_default = optimize_base.main([
+            "--roster", str(self.roster_csv),
+            "--scope", "full_base",
+            "--schedule", "3x12h",
+            "--tp-levels", "2", "--gold-levels", "2", "--exp-levels", "2",
+            "--power-levels", "3", "--dorm-levels", "1,1,1,1",
+            "--output", str(out_default),
+        ])
         rc_off = optimize_base.main([
             "--roster", str(self.roster_csv),
             "--scope", "full_base",
             "--schedule", "3x12h",
             "--tp-levels", "2", "--gold-levels", "2", "--exp-levels", "2",
             "--power-levels", "3", "--dorm-levels", "1,1,1,1",
+            "--no-value-drones",
             "--output", str(out_off),
         ])
-        rc_on = optimize_base.main([
-            "--roster", str(self.roster_csv),
-            "--scope", "full_base",
-            "--schedule", "3x12h",
-            "--tp-levels", "2", "--gold-levels", "2", "--exp-levels", "2",
-            "--power-levels", "3", "--dorm-levels", "1,1,1,1",
-            "--value-drones",
-            "--output", str(out_on),
-        ])
+        self.assertEqual(rc_default, 0)
         self.assertEqual(rc_off, 0)
-        self.assertEqual(rc_on, 0)
+        d_default = json.loads(out_default.read_text(encoding="utf-8"))
         d_off = json.loads(out_off.read_text(encoding="utf-8"))
-        d_on = json.loads(out_on.read_text(encoding="utf-8"))
+        self.assertTrue(d_default["value_drones"])
+        self.assertGreater(d_default["drone_lmd_value"], 0.0)
+        self.assertFalse(d_default["auto_factory_split"])
         self.assertFalse(d_off["value_drones"])
         self.assertEqual(d_off["drone_lmd_value"], 0.0)
         self.assertFalse(d_off["auto_factory_split"])
-        self.assertTrue(d_on["value_drones"])
-        self.assertGreater(d_on["drone_lmd_value"], 0.0)
-        self.assertFalse(d_on["auto_factory_split"])
 
         rep_c3_as = gui_app.build_cyclic_text_report(
             "test", len(self.owned_ops), ev_c3, cfg_fb, auto_factory_split=True

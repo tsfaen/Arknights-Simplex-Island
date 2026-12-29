@@ -7,6 +7,7 @@ from itertools import combinations
 from typing import Any
 
 from src.evaluator import (
+    EXCESS_TP_LMD_TIEBREAK,
     FullCyclicEvaluation,
     FullShiftEvaluation,
     FullTwoShiftEvaluation,
@@ -1814,10 +1815,11 @@ def _single_shift_score(
         eff_lmd = ev.trading_lmd_per_hour
         if ev.gold_consumed_per_hour > ev.gold_produced_per_hour and ev.gold_consumed_per_hour > 1e-9:
             eff_lmd *= ev.gold_produced_per_hour / ev.gold_consumed_per_hour
+        excess = max(0.0, ev.trading_lmd_per_hour - eff_lmd)
         surplus = max(0.0, ev.gold_produced_per_hour - ev.gold_consumed_per_hour)
         tie = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus
         return (
-            float(weights["factory_gold_lmd_equiv"]) * (eff_lmd + tie)
+            float(weights["factory_gold_lmd_equiv"]) * (eff_lmd + EXCESS_TP_LMD_TIEBREAK * excess + tie)
             + float(weights["factory_exp"]) * ev.exp_per_hour
             + drone_bonus
         )
@@ -3991,7 +3993,15 @@ def _solve_milp_model_stage2(
             solver.Add(surplus_gold <= big_m * has_surplus)
 
             solver.Maximize(
-                w_gold * (eff_lmd + 0.05 * lmd_per_gold * surplus_gold) + w_exp * exp_expr + drone_val_expr + sec_expr
+                w_gold
+                * (
+                    (1.0 - EXCESS_TP_LMD_TIEBREAK) * eff_lmd
+                    + EXCESS_TP_LMD_TIEBREAK * lmd_expr
+                    + 0.05 * lmd_per_gold * surplus_gold
+                )
+                + w_exp * exp_expr
+                + drone_val_expr
+                + sec_expr
             )
         else:
             solver.Maximize(w_tr * lmd_expr + w_gold * g_lmd_eq_expr + w_exp * exp_expr + drone_val_expr + sec_expr)
@@ -4051,8 +4061,13 @@ def _solve_milp_model_stage2(
 
     def _true_bal_score(lmd_v: float, gp_v: float, gc_v: float, exp_v: float, extra_v: float) -> float:
         eff = lmd_v if (gc_v <= gp_v + 1e-9 or gc_v <= 1e-9) else lmd_v * (gp_v / gc_v)
+        excess = max(0.0, lmd_v - eff)
         surp = max(0.0, gp_v - gc_v)
-        return w_gold_outer * (eff + 0.05 * lmd_per_gold_outer * surp) + w_exp_outer * exp_v + extra_v
+        return (
+            w_gold_outer * (eff + EXCESS_TP_LMD_TIEBREAK * excess + 0.05 * lmd_per_gold_outer * surp)
+            + w_exp_outer * exp_v
+            + extra_v
+        )
 
     res = _build_and_solve(ratio_override=None)
     if res is None:

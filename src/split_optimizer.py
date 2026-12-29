@@ -14,6 +14,7 @@ from typing import Any
 
 from src.cyclic_optimizer import optimize_cyclic_three_shifts
 from src.evaluator import (
+    EXCESS_TP_LMD_TIEBREAK,
     FullCyclicEvaluation,
     FullTwoShiftEvaluation,
     TwoShiftEvaluation,
@@ -84,9 +85,13 @@ def _score_production(
         eff_lmd = tp_lmd
         if gold_cons > gold_prod and gold_cons > 1e-9:
             eff_lmd = tp_lmd * (gold_prod / gold_cons)
+        excess = max(0.0, tp_lmd - eff_lmd)
         surplus = max(0.0, gold_prod - gold_cons)
         tie = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus
-        return float(weights["factory_gold_lmd_equiv"]) * (eff_lmd + tie) + float(weights["factory_exp"]) * exp_hr
+        return (
+            float(weights["factory_gold_lmd_equiv"]) * (eff_lmd + EXCESS_TP_LMD_TIEBREAK * excess + tie)
+            + float(weights["factory_exp"]) * exp_hr
+        )
     lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
     return (
         float(weights["trading_lmd"]) * tp_lmd
@@ -305,7 +310,7 @@ def optimize_with_auto_factory_split(
     schedule: str = "3x12h",
     mode: str = "cycle_avg",
     focus: str = "parity",
-    value_drones: bool = False,
+    value_drones: bool = True,
     max_full_solves: int | None = None,
     progress_cb: Callable[[str], None] | None = None,
 ) -> AutoSplitResult:

@@ -10,6 +10,7 @@ from typing import Any
 from ortools.linear_solver import pywraplp
 
 from src.evaluator import (
+    EXCESS_TP_LMD_TIEBREAK,
     FullCyclicEvaluation,
     build_full_base_context,
     compute_room_drains,
@@ -1694,7 +1695,15 @@ def _solve_cyclic_milp_model(
             solver.Add(surplus_gold <= big_m * has_surplus)
 
             solver.Maximize(
-                w_gold * (eff_lmd + 0.05 * lmd_per_gold * surplus_gold) + w_exp * exp_expr + drone_val_expr + sec_expr
+                w_gold
+                * (
+                    (1.0 - EXCESS_TP_LMD_TIEBREAK) * eff_lmd
+                    + EXCESS_TP_LMD_TIEBREAK * lmd_expr
+                    + 0.05 * lmd_per_gold * surplus_gold
+                )
+                + w_exp * exp_expr
+                + drone_val_expr
+                + sec_expr
             )
         else:
             solver.Maximize(w_tr * lmd_expr + w_gold * g_lmd_eq_expr + w_exp * exp_expr + drone_val_expr + sec_expr)
@@ -1749,8 +1758,13 @@ def _solve_cyclic_milp_model(
 
     def _true_bal_score(lmd_v: float, gp_v: float, gc_v: float, exp_v: float, extra_v: float) -> float:
         eff = lmd_v if (gc_v <= gp_v + 1e-9 or gc_v <= 1e-9) else lmd_v * (gp_v / gc_v)
+        excess = max(0.0, lmd_v - eff)
         surp = max(0.0, gp_v - gc_v)
-        return w_gold_outer * (eff + 0.05 * lmd_per_gold_outer * surp) + w_exp_outer * exp_v + extra_v
+        return (
+            w_gold_outer * (eff + EXCESS_TP_LMD_TIEBREAK * excess + 0.05 * lmd_per_gold_outer * surp)
+            + w_exp_outer * exp_v
+            + extra_v
+        )
 
     res = _build_and_solve(ratio_override=None)
     if res is None:

@@ -2204,6 +2204,9 @@ def evaluate_full_shift(
     )
 
 
+EXCESS_TP_LMD_TIEBREAK: float = 0.001
+
+
 def uses_balanced_gold(config: dict[str, Any]) -> bool:
     """Return True when the base has both Trading Posts and Factories (enforce Gold conservation)."""
     facs = config["facilities"]
@@ -2355,11 +2358,12 @@ def evaluate_full_two_shift_schedule(
     if uses_balanced_gold(config):
         if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
             effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
+        excess_tp_tiebreak = EXCESS_TP_LMD_TIEBREAK * max(0.0, avg_tp_lmd - effective_tp_lmd)
         surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
         surplus_tiebreak = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus_gold_hr
         gold_pipe_w = float(weights["factory_gold_lmd_equiv"])
         objective = (
-            gold_pipe_w * (effective_tp_lmd + surplus_tiebreak)
+            gold_pipe_w * (effective_tp_lmd + excess_tp_tiebreak + surplus_tiebreak)
             + float(weights["factory_exp"]) * avg_exp
             + drone_bonus
         )
@@ -2593,11 +2597,12 @@ def evaluate_full_cyclic_schedule(
     if uses_balanced_gold(config):
         if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
             effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
+        excess_tp_tiebreak = EXCESS_TP_LMD_TIEBREAK * max(0.0, avg_tp_lmd - effective_tp_lmd)
         surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
         surplus_tiebreak = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus_gold_hr
         gold_pipe_w = float(weights["factory_gold_lmd_equiv"])
         objective = (
-            gold_pipe_w * (effective_tp_lmd + surplus_tiebreak)
+            gold_pipe_w * (effective_tp_lmd + excess_tp_tiebreak + surplus_tiebreak)
             + float(weights["factory_exp"]) * avg_exp
             + drone_bonus
         )
@@ -2680,11 +2685,12 @@ def evaluate_two_shift_schedule(
     if uses_balanced_gold(config):
         if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
             effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
+        excess_tp_tiebreak = EXCESS_TP_LMD_TIEBREAK * max(0.0, avg_tp_lmd - effective_tp_lmd)
         surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
         surplus_tiebreak = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus_gold_hr
         gold_pipe_w = float(weights["factory_gold_lmd_equiv"])
         objective = (
-            gold_pipe_w * (effective_tp_lmd + surplus_tiebreak)
+            gold_pipe_w * (effective_tp_lmd + excess_tp_tiebreak + surplus_tiebreak)
             + float(weights["factory_exp"]) * avg_exp
         )
     else:
@@ -2771,8 +2777,12 @@ def evaluate_optimal_drone_allocation(
     # Balanced Gold mode: exact piecewise allocation across Gold deficit, Gold surplus, and self-funded Gold+TP
     def _bal_obj(tp_lmd: float, g_prod: float, g_cons: float, exp_hr: float) -> float:
         eff_lmd = (tp_lmd * (g_prod / g_cons)) if (g_cons > g_prod and g_cons > 1e-9) else tp_lmd
+        excess_tp = max(0.0, tp_lmd - eff_lmd)
         surplus = max(0.0, g_prod - g_cons)
-        return w_gold * (eff_lmd + 0.05 * lmd_per_gold * surplus) + w_exp * exp_hr
+        return (
+            w_gold * (eff_lmd + EXCESS_TP_LMD_TIEBREAK * excess_tp + 0.05 * lmd_per_gold * surplus)
+            + w_exp * exp_hr
+        )
 
     base_tp_lmd = sum(wt * sh.trading_lmd_per_hour for sh, wt in zip(shifts, shift_weights))
     base_g_prod = sum(wt * sh.gold_produced_per_hour for sh, wt in zip(shifts, shift_weights))
@@ -2808,7 +2818,7 @@ def evaluate_optimal_drone_allocation(
 
     # Phase 1: cover existing Gold deficit using drones from shifts with lowest TP drone yield first
     if cur_gp < cur_gc - 1e-9 and has_gold_fac and cur_gc > 1e-9:
-        gold_marginal = w_gold * (cur_lmd / cur_gc) * gold_pd
+        gold_marginal = w_gold * (1.0 - EXCESS_TP_LMD_TIEBREAK) * (cur_lmd / cur_gc) * gold_pd
         if gold_marginal >= exp_marginal - 1e-9:
             needed = (cur_gc - cur_gp) / gold_pd
             for t in sorted(range(len(shifts)), key=lambda i: best_tp_by_t[i][0]):

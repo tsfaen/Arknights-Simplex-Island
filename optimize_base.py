@@ -418,9 +418,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--value-drones",
-        action="store_true",
-        default=False,
-        help="Price Power Plant drones into the optimization objective (3 min = 0.05 hr of base production per drone; off by default).",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Price Power Plant drones into the optimization objective (3 min = 0.05 hr of base production per drone; on by default for full_base, disable with --no-value-drones).",
     )
     parser.add_argument(
         "--auto-factory-split",

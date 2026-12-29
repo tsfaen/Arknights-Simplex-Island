@@ -1060,7 +1060,7 @@ class OptimizerApp(tk.Tk):
             width=21,
         ).pack(side="left", padx=(0, 14))
 
-        self.value_drones_var = tk.BooleanVar(value=False)
+        self.value_drones_var = tk.BooleanVar(value=True)
         self.value_drones_cb = ttk.Checkbutton(
             opt_row,
             text="Value Drones",
