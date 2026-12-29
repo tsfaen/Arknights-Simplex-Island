@@ -12,10 +12,11 @@ from src.cyclic_optimizer import (
     _pack_cyclic_period_assignment,
     optimize_cyclic_three_shifts,
 )
-from src.evaluator import evaluate_full_cyclic_schedule, evaluate_full_shift
+from src.evaluator import build_full_base_context, evaluate_full_cyclic_schedule, evaluate_full_shift
 from src.full_base_optimizer import (
     _collect_stage1_syn_flags,
     _compute_stage2_team_extras,
+    _evaluate_stage2_regime,
     _fill_partial_rooms,
     _group_room_templates,
     _owned_token_demand,
@@ -686,6 +687,47 @@ class CyclicOptimizerTests(unittest.TestCase):
         sc_babel = _fast_sc(babel_tr[1]) + _fast_sc(babel_tr[2])
         sc_delph = _fast_sc(delph_tr[1]) + _fast_sc(delph_tr[2])
         self.assertGreater(sc_delph, sc_babel + 50.0)
+
+    def test_cyclic_regime_uses_exact_shift_duration_for_solo_dusk(self) -> None:
+        dusk = _make_op(self.db, "Dusk", elite=2)
+        cc_fillers = tuple(_make_op(self.db, n, elite=0) for n in ("12F", "Yato", "Noir Corne", "Durin"))
+        cc_ops = (dusk, *cc_fillers)
+
+        # Solo Dusk with 4 fillers (no Ling): drain = 0.75 + 0.50 - 0.05 = 1.20/hr
+        # At 12h: crosses 12 morale at 10.0h -> frac_high = 10/12 -> PI=round(8.33)=8, WP=round(2.5)=2 (banker's rounding)
+        # At 8h: stays above 12 morale entire shift -> frac_high = 1.0 -> PI=10, WP=0
+        # At 24h: crosses 12 at 10.0h -> frac_high = 10/24 -> PI=4, WP=9
+        reg_12 = _evaluate_stage2_regime(
+            "dusk_12", cc_ops, {}, (), (), [], 0, self.cfg_252, duration_hours=12.0
+        )
+        reg_8 = _evaluate_stage2_regime(
+            "dusk_8", cc_ops, {}, (), (), [], 0, self.cfg_252, duration_hours=8.0
+        )
+        ctx_12 = build_full_base_context({"control": cc_ops}, self.cfg_252, duration_hours=12.0)
+        ctx_8 = build_full_base_context({"control": cc_ops}, self.cfg_252, duration_hours=8.0)
+
+        self.assertEqual((reg_12.tokens.perception_info, reg_12.tokens.worldly_plight), (8, 2))
+        self.assertEqual((reg_8.tokens.perception_info, reg_8.tokens.worldly_plight), (10, 0))
+        self.assertEqual(
+            (reg_12.tokens.perception_info, reg_12.tokens.worldly_plight),
+            (ctx_12.tokens.perception_info, ctx_12.tokens.worldly_plight),
+        )
+        self.assertEqual(
+            (reg_8.tokens.perception_info, reg_8.tokens.worldly_plight),
+            (ctx_8.tokens.perception_info, ctx_8.tokens.worldly_plight),
+        )
+
+        # Also check _build_cyclic_support_triples passes shift_hours and carry-over op_start_morale
+        roster = list(cc_ops) + [op for op in self.all_ops if op.char_id not in {o.char_id for o in cc_ops} and op.name != "Ling"][:12]
+        triples_12 = _build_cyclic_support_triples(
+            reg_12, roster, self.cfg_252, shift_hours=12.0, max_dorm_holders=0, max_alt_variants=1
+        )
+        tr_12 = triples_12[0]
+        # Shift 0 has Dusk fresh at 24.0 -> PI=8, WP=2
+        self.assertEqual((tr_12[0].tokens.perception_info, tr_12[0].tokens.worldly_plight), (8, 2))
+        # If Dusk also works Shift 1 consecutively (starting at 24 - 12*1.2 = 9.6 < 12), Shift 1 gets PI=0, WP=15
+        if any(o.char_id == dusk.char_id for o in tr_12[1].cc_ops):
+            self.assertEqual((tr_12[1].tokens.perception_info, tr_12[1].tokens.worldly_plight), (0, 15))
 
 
 if __name__ == "__main__":

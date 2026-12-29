@@ -1266,6 +1266,7 @@ def _build_cyclic_support_triples(
                     active_dorm,
                     assumed_dorm_count,
                     config,
+                    duration_hours=shift_hours,
                 )
             )
 
@@ -1305,6 +1306,7 @@ def _build_cyclic_support_triples(
                 active_dorm,
                 assumed_dorm_count,
                 config,
+                duration_hours=shift_hours,
             )
             s_drains[t] = _compute_regime_support_drains(regs[t], config, shift_hours)
 
@@ -1360,6 +1362,7 @@ def _build_cyclic_support_triples(
                         active_dorm,
                         assumed_dorm_count,
                         config,
+                        duration_hours=shift_hours,
                     )
                     sd_try = _compute_regime_support_drains(trial_reg, config, shift_hours)
                     cand_d = sd_try.get(cand.char_id, 0.0)
@@ -1380,6 +1383,30 @@ def _build_cyclic_support_triples(
                     regs[t] = trial_reg
                     s_drains[t] = sd_try
                     forbidden_pad.add(cand.char_id)
+
+        # Pass-2 carry-over morale for consecutive support shifts (e.g., Dusk/Ling 12-morale threshold)
+        for t in range(3):
+            prev_t = (t - 1) % 3
+            start_m_t: dict[str, float] = {}
+            for cid in s_drains[t]:
+                if cid in s_drains[prev_t]:
+                    d_prev = s_drains[prev_t][cid]
+                    if d_prev > 1e-9:
+                        start_m_t[cid] = max(0.0, max_morale - shift_hours * d_prev)
+            if start_m_t:
+                rt = regs[t]
+                regs[t] = _evaluate_stage2_regime(
+                    rt.name,
+                    rt.cc_ops,
+                    rt.power_assignments,
+                    rt.office_ops,
+                    rt.reception_ops,
+                    active_dorm,
+                    assumed_dorm_count,
+                    config,
+                    duration_hours=shift_hours,
+                    op_start_morale=start_m_t,
+                )
 
         triples_out.append((regs[0], regs[1], regs[2]))
 

@@ -1204,23 +1204,17 @@ def evaluate_trading_post(
     if not has_pepe and not has_closure and not has_jaye_naive:
         target: dict[int, float] | None = None
         ramp_h = 0.0
-        if level == 3 and (tailoring_high_count > 0 or tailoring_slight_count > 0):
-            if tailoring_high_count >= 1:
-                target = {2: 0.05, 3: 0.10, 4: 0.85}
-                ramp_h = 5.0
-            elif tailoring_slight_count >= 2:
-                target = {2: 0.13, 3: 0.22, 4: 0.65}
-                ramp_h = 3.0
-            else:
-                target = {2: 0.15, 3: 0.30, 4: 0.55}
-                ramp_h = 3.0
-        elif level == 2 and (tailoring_high_count > 0 or tailoring_slight_count > 0):
-            # Tailoring/Handicrafts can generate 4-gold orders even in a Lv.2 TP
-            if 4 not in base_hours:
-                base_hours[4] = float(config["economics"]["trading_post_base"]["3"]["base_hours"]["4"])
-            if 4 not in order_probs:
-                order_probs[4] = 0.0
-            if tailoring_high_count >= 1:
+        if level in (2, 3) and (tailoring_high_count > 0 or tailoring_slight_count > 0):
+            if level == 2:
+                # Tailoring/Handicrafts can generate 4-gold orders even in a Lv.2 TP
+                if 4 not in base_hours:
+                    base_hours[4] = float(config["economics"]["trading_post_base"]["3"]["base_hours"]["4"])
+                if 4 not in order_probs:
+                    order_probs[4] = 0.0
+            if (tailoring_high_count >= 1 and tailoring_slight_count >= 1) or tailoring_high_count >= 2:
+                target = {2: 0.04, 3: 0.08, 4: 0.88}
+                ramp_h = 4.0
+            elif tailoring_high_count >= 1:
                 target = {2: 0.05, 3: 0.10, 4: 0.85}
                 ramp_h = 5.0
             elif tailoring_slight_count >= 2:
@@ -1230,7 +1224,12 @@ def evaluate_trading_post(
                 target = {2: 0.15, 3: 0.30, 4: 0.55}
                 ramp_h = 3.0
         if target is not None:
-            active_tailor_bids = TRADING_TAILORING_HIGH if tailoring_high_count >= 1 else TRADING_TAILORING_SLIGHT
+            if tailoring_high_count >= 1 and tailoring_slight_count >= 1:
+                active_tailor_bids = TRADING_TAILORING_HIGH | TRADING_TAILORING_SLIGHT
+            elif tailoring_high_count >= 1:
+                active_tailor_bids = TRADING_TAILORING_HIGH
+            else:
+                active_tailor_bids = TRADING_TAILORING_SLIGHT
             prior_tailor_h = 0.0
             if op_prior_room_hours:
                 matching_priors = [

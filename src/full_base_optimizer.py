@@ -2425,6 +2425,8 @@ def _evaluate_stage2_regime(
     dorm_dedicated: list[OwnedOperator],
     assumed_dorm_count: int,
     config: dict[str, Any],
+    duration_hours: float = 24.0,
+    op_start_morale: dict[str, float] | None = None,
 ) -> CCPowerRegime:
     facs = config["facilities"]
     cc_def = facs.get("control_center")
@@ -2453,7 +2455,12 @@ def _evaluate_stage2_regime(
         assignments[reception_def["id"]] = reception_ops
     assignments.update(temp_dorms)
 
-    base_ctx = build_full_base_context(assignments, config, duration_hours=24.0)
+    base_ctx = build_full_base_context(
+        assignments,
+        config,
+        duration_hours=duration_hours,
+        op_start_morale=op_start_morale,
+    )
     cc_max_drain = evaluate_control_center(cc_def, cc_ops, base_ctx, config).max_drain_per_hour if (cc_def and cc_ops) else 0.0
     power_max_drain = 0.0
     for p_def in facs.get("power_plants", []):
@@ -2461,7 +2468,7 @@ def _evaluate_stage2_regime(
         if p_ops:
             power_max_drain = max(
                 power_max_drain,
-                evaluate_power_plant(p_def, p_ops, base_ctx, config, duration_hours=24.0).max_drain_per_hour,
+                evaluate_power_plant(p_def, p_ops, base_ctx, config, duration_hours=duration_hours).max_drain_per_hour,
             )
     support_max_drain = 0.0
     if office_def and office_ops:
@@ -2472,7 +2479,7 @@ def _evaluate_stage2_regime(
     if reception_def and reception_ops:
         support_max_drain = max(
             support_max_drain,
-            evaluate_reception(reception_def, reception_ops, base_ctx, config, duration_hours=24.0).max_drain_per_hour,
+            evaluate_reception(reception_def, reception_ops, base_ctx, config, duration_hours=duration_hours).max_drain_per_hour,
         )
 
     num_pp = len(facs.get("power_plants", []))

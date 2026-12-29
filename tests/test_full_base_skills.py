@@ -724,17 +724,27 @@ class FullBaseSkillsTests(unittest.TestCase):
             exp_hr = probs[2] * 2.4 + probs[3] * 3.5 + probs[4] * 4.6
             return ((1.0 + eff_pct / 100.0) / exp_hr) * exp_lmd
 
-        # 1) E2 Shamare + E2 Tequila + E2 Bibeak (Increase, 5h ramp -> 5/10/85)
+        # 1) E2 Shamare + E2 Tequila + E2 Bibeak (stacked High + Slight, 4h ramp -> 4/8/88)
         for dur in (12.0, 24.0):
-            alpha = 1.0 - 0.5 * (5.0 / dur)
+            alpha = 1.0 - 0.5 * (4.0 / dur)
             probs = {
-                2: (1.0 - alpha) * 0.30 + alpha * 0.05,
-                3: (1.0 - alpha) * 0.50 + alpha * 0.10,
-                4: (1.0 - alpha) * 0.20 + alpha * 0.85,
+                2: (1.0 - alpha) * 0.30 + alpha * 0.04,
+                3: (1.0 - alpha) * 0.50 + alpha * 0.08,
+                4: (1.0 - alpha) * 0.20 + alpha * 0.88,
             }
             ev = evaluate_trading_post(tp3, (shamare, tequila, bibeak), ctx, self.cfg_252, duration_hours=dur)
             self.assertAlmostEqual(ev.efficiency_pct, 93.0)
             self.assertAlmostEqual(ev.lmd_per_hour, _expected_lmd(probs, 93.0), places=3)
+
+        # 1b) E2 Bibeak + E2 Tequila + neutral (single High, 5h ramp -> 5/10/85)
+        alpha_h = 1.0 - 0.5 * (5.0 / 12.0)
+        probs_h = {
+            2: (1.0 - alpha_h) * 0.30 + alpha_h * 0.05,
+            3: (1.0 - alpha_h) * 0.50 + alpha_h * 0.10,
+            4: (1.0 - alpha_h) * 0.20 + alpha_h * 0.85,
+        }
+        ev_h = evaluate_trading_post(tp3, (bibeak, tequila, filler), ctx, self.cfg_252, duration_hours=12.0)
+        self.assertAlmostEqual(ev_h.lmd_per_hour, _expected_lmd(probs_h, 3.0), places=3)
 
         # 2) E2 Shamare + E2 Tequila + E0 Bibeak (Slight x2, 3h ramp -> 13/22/65)
         alpha2 = 1.0 - 0.5 * (3.0 / 12.0)
@@ -1326,6 +1336,50 @@ class FullBaseSkillsTests(unittest.TestCase):
             op_prior_room_hours={bibeak.char_id: 5.0},
         )
         self.assertGreater(ev_t5.rooms["tp_1"].lmd_per_hour, ev_t0.rooms["tp_1"].lmd_per_hour)
+
+    def test_tailoring_stacking_lv3_and_lv2(self) -> None:
+        shamare = _make_op(self.db, "Shamare", elite=2)  # slight + Whispers (+90% w/ 2 others)
+        bibeak = _make_op(self.db, "Bibeak", elite=2)    # high
+        kafka = _make_op(self.db, "Kafka", elite=2)      # high
+        tequila = _make_op(self.db, "Tequila", elite=2)
+        filler = _make_op(self.db, "12F", elite=0)
+
+        cfg_lv2 = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[2],
+            exp_levels=[2],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+
+        # At identical efficiency (+90% from Shamare Whispers + 3% innate),
+        # high+slight (Shamare+Bibeak+Tequila) > slight-only (Shamare+12F+Tequila)
+        # AND high+high (Bibeak+Kafka+Tequila) > high-only (Bibeak+12F+Tequila)
+        for cfg, fid in ((self.cfg_252, "tp_1"), (cfg_lv2, "tp_1")):
+            ev_slight = evaluate_full_shift({fid: (shamare, filler, tequila)}, cfg, duration_hours=12.0)
+            ev_high_slight = evaluate_full_shift({fid: (shamare, bibeak, tequila)}, cfg, duration_hours=12.0)
+            self.assertAlmostEqual(ev_slight.rooms[fid].efficiency_pct, ev_high_slight.rooms[fid].efficiency_pct)
+            self.assertGreater(ev_high_slight.rooms[fid].lmd_per_hour, ev_slight.rooms[fid].lmd_per_hour)
+
+            ev_high = evaluate_full_shift({fid: (bibeak, filler, tequila)}, cfg, duration_hours=12.0)
+            ev_high_high = evaluate_full_shift({fid: (bibeak, kafka, tequila)}, cfg, duration_hours=12.0)
+            self.assertAlmostEqual(ev_high.rooms[fid].efficiency_pct, ev_high_high.rooms[fid].efficiency_pct)
+            self.assertGreater(ev_high_high.rooms[fid].lmd_per_hour, ev_high.rooms[fid].lmd_per_hour)
+
+        # Verify stacked high+slight reaches exact {2: 0.04, 3: 0.08, 4: 0.88} ceiling with prior_hours >= 4
+        ev_sat = evaluate_full_shift(
+            {"tp_1": (shamare, bibeak, tequila)},
+            self.cfg_252,
+            duration_hours=12.0,
+            op_prior_room_hours={shamare.char_id: 4.0, bibeak.char_id: 4.0},
+        )
+        # expected gold/order = 0.04*2 + 0.08*3 + 0.88*4 = 3.84
+        # expected LMD/order = 3.84*500 + 0.88*500 = 2360
+        # expected base hours = 0.04*2.4 + 0.08*3.5 + 0.88*4.6 = 4.424
+        # efficiency = 90 + 3 = 93% -> speed_mult = 1.93
+        expected_lmd_hr = (1.93 / 4.424) * 2360.0
+        self.assertAlmostEqual(ev_sat.rooms["tp_1"].lmd_per_hour, expected_lmd_hr, places=3)
 
 
 if __name__ == "__main__":
