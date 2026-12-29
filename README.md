@@ -17,10 +17,12 @@ Instead of relying on greedy slot-by-slot picks or local swap heuristics (which 
 2. **2-Shift Rotation vs. Cyclic 3-Shift (`3×12h` & `3×8h`):**
    - **2-Shift Rotation:** Shift A runs until the first fatigued operator reaches `0` morale ($T_A = \min_i \frac{24.0}{d_i}$), and Shift B runs until Shift A recovers full morale ($T_B = \frac{24.0}{R_{\text{dorm}}}$). Conditioning on discrete Shift A drain caps linearizes the cycle-averaged objective with exact duration integration for time-varying ramp/decay skills, and full-base mode jointly optimizes unlocked Power Plants, HR Office, and Reception Room slots inside the MILP alongside Trading Posts and Factories. While `TP + Factory Only` scope (17–18 ops) fits inside 20 Dormitory slots, a full base (27–29 active ops/shift) overflows 20 beds in a single rest wave and is flagged as **Dorm Overflow** (making 2-Shift an idealized upper bound for full-base setups).
    - **Cyclic 3-Shift (`3×12h` / `3×8h`):** Default for Full Base because the 2-on/1-off rotation keeps every resting operator and demand-gated base-wide buff holder strictly within the 20-slot Dormitory cap. Solves all 3 periods jointly across Trading Posts, Factories, and unlocked Power Plants, HR Office, and Reception Room slots with per-operator morale balance constraints (including the Control Center's base-wide morale drain reduction and consecutive-shift morale/ramp continuity), operator reuse across shifts and rooms, staggered Control Center rotations, and an exact **20-slot Dormitory capacity cap** per period. Every candidate schedule is verified by a **10-cycle forward morale simulator** catching both intra-cycle depletion and long-run secular drift.
-3. **Balanced Pure Gold Mode, Production Focus & Drone Valuation:**
+3. **Balanced Pure Gold Mode, Storage Caps, Drone Valuation & Auto Factory Split:**
    - Under `--gold-mode balanced`, piecewise-linear constraints directly maximize `Actual_LMD_Sold + EXP` (plus a `0.05` tiebreaker on surplus Gold bars) so Pure Gold is never double-counted when Trading Posts consume more Gold than Factories produce.
    - Focus presets (`parity`, `gold`, `exp`) adjust the relative weighting between Pure Gold / LMD and Battle Records (EXP).
-   - Opt-in drone valuation (`--value-drones` in CLI or **Value Drones** in the GUI, off by default) includes drone-accelerated production value directly in optimization and reporting.
+   - **Shift-Length Storage & Order-Limit Caps:** Factory output capacities and Trading Post order limits are evaluated over the active shift window, capping rooms whose storage fills before the shift ends.
+   - **Room-Aware Drone Valuation:** Opt-in drone valuation (`--value-drones` in CLI or **Value Drones** in the GUI, off by default) prices drones using actual staffed Trading Post vs. Factory yields and routes Gold deficit/surplus drones accurately under `balanced` mode.
+   - **Auto Gold/EXP Factory Split:** Opt-in split search (`--auto-factory-split` in CLI or **Auto Gold/EXP Split** in the GUI, off by default) evaluates unique Gold/EXP assignments of your configured Factory levels to maximize the active objective.
 
 ### Why MILP Beats Common Alternatives Here
 
@@ -53,7 +55,7 @@ This tool integrates directly with **[Krooster](https://krooster.com)**, a commu
 
 1. **Windows:** Download **`SimplexIsland.exe`** from the **[Latest Release](https://github.com/tsfaen/Arknights-Simplex-Island/releases/latest)** and double-click to launch (Windows-only standalone executable — no Python install needed). **macOS / Linux / from source:** Clone the repo, install dependencies (`pip install -r requirements.txt`), and run `python gui_app.py`.
 2. Paste your public **Krooster profile link** (e.g. `https://krooster.com/u/<username>`, or just your Krooster username) — or browse to a local `.csv`/`.json` roster file. Once fetched or imported, it is automatically saved in the **Saved Profile** dropdown (`profiles/`, git-ignored) so future runs work offline without re-fetching Krooster; click **Sync from Krooster** to refresh your saved profile after promoting operators.
-3. Choose **Scope**, **Schedule** (`3×12h Cyclic (36h)`, `3×8h Cyclic (24h)`, or `2-Shift Rotation`), **Mode** (2-shift only), **Gold Balance**, **Focus**, **Value Drones** (optional), **Dorm Recovery**, and **Base Layout**, then click **Optimize** to view KPI cards, per-shift station tabs in in-game order (`Control Center, Reception Room, Factories, Trading Posts, Power Plants, HR Office, and Dormitories`), and a copyable report.
+3. Choose **Scope**, **Schedule** (`3×12h Cyclic (36h)`, `3×8h Cyclic (24h)`, or `2-Shift Rotation`), **Mode** (2-shift only), **Gold Balance**, **Focus**, **Value Drones** (optional), **Auto Gold/EXP Split** (optional), **Dorm Recovery**, and **Base Layout**, then click **Optimize** to view KPI cards, per-shift station tabs in in-game order (`Control Center, Reception Room, Factories, Trading Posts, Power Plants, HR Office, and Dormitories`), and a copyable report.
 4. **Dormitory Highlights:** When active, operators stationed in Dormitories for base-wide buffs are highlighted in **orange** (`Pinned Token Holder`) so you know to keep them stationed in the Dorms. All other Dormitory rows (`Resting (Auto-assign OK)`) can be handled with the in-game auto-rest button.
 
 To rebuild the Windows executable (`SimplexIsland.exe`) from source (Windows PowerShell):
@@ -88,6 +90,9 @@ python optimize_base.py --roster config/my_roster.csv --focus exp
 
 # Include drone-accelerated production value in optimization (off by default)
 python optimize_base.py --roster config/my_roster.csv --value-drones
+
+# Automatically search Gold/EXP Factory splits for your configured Factory levels (off by default)
+python optimize_base.py --roster config/my_roster.csv --auto-factory-split
 
 # Export JSON schedule
 python optimize_base.py --roster config/my_roster.csv --schedule 3x12h --output schedule_3x12h.json
