@@ -1386,6 +1386,8 @@ def _solve_cyclic_milp_model(
     free_rec_by_t: list[list[SupportReceptionCand]] | None = None,
     drone_lmd_value: float = 0.0,
     regimes_by_t: list[CCPowerRegime] | None = None,
+    initial_ratio: float | None = None,
+    realized_ratio_out: list[float] | None = None,
 ) -> tuple[
     list[dict[str, tuple[OwnedOperator, ...]]],
     list[set[str]],
@@ -1406,6 +1408,8 @@ def _solve_cyclic_milp_model(
         list[dict[str, tuple[OwnedOperator, ...]]],
         list[set[str]],
         list[dict[str, tuple[OwnedOperator, ...]]],
+        float,
+        float,
         float,
         float,
         float,
@@ -1766,22 +1770,36 @@ def _solve_cyclic_milp_model(
             + extra_v
         )
 
-    res = _build_and_solve(ratio_override=None)
+    seed_ratio = (
+        initial_ratio
+        if (initial_ratio is not None and initial_ratio > 1e-6)
+        else lmd_per_gold_outer
+    )
+    res = _build_and_solve(ratio_override=seed_ratio)
     if res is None:
         return None
     out_assigns, rest_by_t, sup_assigns, lmd_val, gp_val, gc_val, exp_val, extra_val = res
 
-    if (
+    realized_ratio = (lmd_val / gc_val) if gc_val > 1e-6 else lmd_per_gold_outer
+    final_ratio = realized_ratio
+    need_pass2 = (
         uses_balanced_gold(config)
         and gc_val > 1e-6
-        and abs((lmd_val / gc_val) - lmd_per_gold_outer) > 1e-3
-    ):
-        res2 = _build_and_solve(ratio_override=lmd_val / gc_val)
+        and abs(realized_ratio - seed_ratio) > 0.25
+        and not (gp_val >= gc_val - 1e-6 and seed_ratio >= realized_ratio - 1e-3)
+    )
+    if need_pass2:
+        res2 = _build_and_solve(ratio_override=realized_ratio)
         if res2 is not None:
             sc1 = _true_bal_score(lmd_val, gp_val, gc_val, exp_val, extra_val)
             sc2 = _true_bal_score(res2[3], res2[4], res2[5], res2[6], res2[7])
             if sc2 >= sc1 - 1e-6:
                 out_assigns, rest_by_t, sup_assigns = res2[0], res2[1], res2[2]
+                if res2[5] > 1e-6:
+                    final_ratio = res2[3] / res2[5]
+
+    if realized_ratio_out is not None:
+        realized_ratio_out.append(final_ratio)
 
     return out_assigns, rest_by_t, sup_assigns
 
@@ -1902,6 +1920,8 @@ def optimize_cyclic_three_shifts(
 
     # Phase 1: score all distinct full-base CC+Power archetypes at shift_hours and shortlist top 6 (+ immortal R6)
     eval_cache: dict[tuple[Any, ...], TeamCandidate] = {}
+    lmd_per_gold_cfg = float(effective_config["economics"]["lmd_per_gold_bar"])
+    phase1_ratio_by_reg_id: dict[int, float] = {}
     regimes_a = generate_stage2_regimes(owned_ops, effective_config, max_regimes=max_regimes)
     scored_regimes: list[tuple[float, CCPowerRegime]] = []
     for reg in regimes_a:
@@ -1953,6 +1973,13 @@ def optimize_cyclic_three_shifts(
         prod_a = _fill_partial_rooms(prod_a, facilities_ordered, owned_ops, used)
         full_a = _pack_cyclic_period_assignment(reg, prod_a, set(), owned_ops, effective_config)
         ev_fast = evaluate_full_shift(full_a, effective_config, duration_hours=shift_hours, cap_window_hours=shift_hours)
+        if ev_fast.gold_consumed_per_hour > 1e-6:
+            r1 = ev_fast.trading_lmd_per_hour / ev_fast.gold_consumed_per_hour
+            phase1_ratio_by_reg_id[id(reg)] = (
+                lmd_per_gold_cfg + (2.0 / 3.0) * (r1 - lmd_per_gold_cfg)
+                if r1 > lmd_per_gold_cfg + 1e-3
+                else lmd_per_gold_cfg
+            )
         sc = _single_shift_score(ev_fast, effective_config, drone_lmd_value)
         scored_regimes.append((sc, reg))
 
@@ -2113,6 +2140,7 @@ def optimize_cyclic_three_shifts(
         return sc_t
 
     seen_triple_sigs: set[tuple[Any, ...]] = set()
+    last_cyclic_ratio: float | None = None
 
     for reg_idx, reg_main in enumerate(shortlist):
         target_k = 2 if reg_idx < 2 else 1
@@ -2302,6 +2330,12 @@ def optimize_cyclic_three_shifts(
                     free_office_by_t.append(oc)
                     free_rec_by_t.append(rc)
 
+                seed_ratio = (
+                    last_cyclic_ratio
+                    if last_cyclic_ratio is not None
+                    else phase1_ratio_by_reg_id.get(id(reg_main))
+                )
+                ratio_box: list[float] = []
                 solved = _solve_cyclic_milp_model(
                     shift_hours=shift_hours,
                     templates=templates,
@@ -2318,9 +2352,13 @@ def optimize_cyclic_three_shifts(
                     free_rec_by_t=free_rec_by_t,
                     drone_lmd_value=drone_lmd_value,
                     regimes_by_t=list(triple),
+                    initial_ratio=seed_ratio,
+                    realized_ratio_out=ratio_box,
                 )
                 if solved is None:
                     continue
+                if ratio_box:
+                    last_cyclic_ratio = ratio_box[-1]
 
                 prod_assigns, rest_by_t, sup_assigns = solved
                 full_shifts: list[dict[str, tuple[OwnedOperator, ...]]] = []
