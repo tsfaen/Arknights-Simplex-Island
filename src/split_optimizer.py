@@ -186,6 +186,7 @@ def _screen_split_full_base(
         return 0.0
 
     best_score = -1e18
+    eval_cache: dict[tuple[Any, ...], Any] = {}
     for reg in screen_regimes:
         teams_by_tpl = {
             tpl.key: generate_room_teams_full(
@@ -199,6 +200,7 @@ def _screen_split_full_base(
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
                 cap_window_hours=shift_hours,
+                eval_cache=eval_cache,
             )
             for tpl in templates
         }

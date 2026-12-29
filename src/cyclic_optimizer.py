@@ -1876,6 +1876,7 @@ def optimize_cyclic_three_shifts(
     total_dorm_slots = sum(int(d["max_operators"]) for d in dorm_list)
 
     # Phase 1: score all distinct full-base CC+Power archetypes at shift_hours and shortlist top 6 (+ immortal R6)
+    eval_cache: dict[tuple[Any, ...], TeamCandidate] = {}
     regimes_a = generate_stage2_regimes(owned_ops, effective_config, max_regimes=max_regimes)
     scored_regimes: list[tuple[float, CCPowerRegime]] = []
     for reg in regimes_a:
@@ -1892,6 +1893,7 @@ def optimize_cyclic_three_shifts(
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
                 cap_window_hours=shift_hours,
+                eval_cache=eval_cache,
             )
             for tpl in templates
         }
@@ -1987,6 +1989,7 @@ def optimize_cyclic_three_shifts(
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
                 cap_window_hours=shift_hours,
+                eval_cache=eval_cache,
             )
             for tpl in templates
         }
@@ -2046,6 +2049,7 @@ def optimize_cyclic_three_shifts(
                 regime_elite_facs=reg_t.regime_elite_facs,
                 regime_sui_facs=reg_t.regime_sui_facs,
                 cap_window_hours=shift_hours,
+                eval_cache=eval_cache,
             )
             for tpl in templates
         }

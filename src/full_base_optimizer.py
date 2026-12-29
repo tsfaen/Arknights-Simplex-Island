@@ -1249,6 +1249,78 @@ def select_candidates_for_facility_full(
     return chosen
 
 
+def _fast_update_tokens(tok: BaseTokens, **updates: Any) -> BaseTokens:
+    """Create an updated BaseTokens copy without dataclasses.replace() reflection overhead."""
+    d = tok.__dict__.copy()
+    d.update(updates)
+    return BaseTokens(**d)
+
+
+def _room_token_cache_key(room_type: str, tok: BaseTokens) -> tuple[Any, ...]:
+    """Exact subset of BaseTokens fields read by room evaluators and _build_local_team_context."""
+    if room_type == "TRADING":
+        return (
+            tok.full_base_active,
+            tok.cc_global_tp_eff,
+            tok.cc_glasgow_tp_eff,
+            tok.cc_siracusa_tp_eff,
+            tok.cc_kjerag_tp_eff,
+            tok.cc_kjerag_tp_limit,
+            tok.cc_kjerag_3op_tp_eff,
+            tok.cc_hoederer_tp_limit,
+            tok.cc_innate_drain_mod,
+            tok.cc_other_room_drain_mod,
+            tok.cc_support_room_drain_mod,
+            tok.has_chongyue_solitary,
+            tok.perception_info,
+            tok.soundless_resonance,
+            tok.worldly_plight,
+            tok.felvine,
+            tok.monster_meal,
+            tok.blacksteel_in_base,
+            tok.rhine_in_base,
+            tok.durin_in_base,
+            tok.sui_non_dorm,
+            tok.abyssal_in_facs,
+            tok.total_dorm_levels,
+            tok.dorm_operators_count,
+            tok.reception_level,
+            tok.ebenholz_converts_pi,
+        )
+    return (
+        tok.full_base_active,
+        tok.cc_global_fac_eff,
+        tok.cc_global_gold_eff,
+        tok.cc_blacksteel_fac_eff,
+        tok.cc_pinus_exp_eff,
+        tok.cc_pinus_gold_eff,
+        tok.cc_knight_fac_eff,
+        tok.cc_innate_drain_mod,
+        tok.cc_other_room_drain_mod,
+        tok.cc_support_room_drain_mod,
+        tok.has_chongyue_solitary,
+        tok.wild_mane_fac_eff,
+        tok.gladiia_cc_rate,
+        tok.effective_power_plants,
+        tok.power_operation_platforms,
+        tok.perception_info,
+        tok.worldly_plight,
+        tok.felvine,
+        tok.ursus_beverage,
+        tok.monster_meal,
+        tok.blacksteel_in_base,
+        tok.rhine_in_base,
+        tok.durin_in_base,
+        tok.sui_non_dorm,
+        tok.abyssal_in_facs,
+        tok.total_dorm_levels,
+        tok.dorm_operators_count,
+        tok.training_level,
+        tok.total_building_levels,
+        tok.ebenholz_converts_pi,
+    )
+
+
 def _clean_full_base_context(
     config: dict[str, Any],
     tokens: BaseTokens,
@@ -1333,7 +1405,7 @@ def _build_local_team_context(
             chongyue_val = -(0.05 + 0.05 * (local_wp // 20))
             local_other_drain = min(local_other_drain, chongyue_val)
             local_support_drain = min(local_support_drain, chongyue_val)
-        local_tok = replace(
+        local_tok = _fast_update_tokens(
             tok,
             blacksteel_in_base=tok.blacksteel_in_base + combo_bs,
             rhine_in_base=tok.rhine_in_base + combo_rhine,
@@ -1552,6 +1624,7 @@ def generate_room_teams_full(
     regime_sui_facs: int = 0,
     max_candidates: int | None = None,
     cap_window_hours: float | None = None,
+    eval_cache: dict[tuple[Any, ...], TeamCandidate] | None = None,
 ) -> list[TeamCandidate]:
     """Generate candidate teams for one room template under fixed CC/Power BaseTokens."""
     cand_kwargs: dict[str, Any] = {
@@ -1590,12 +1663,43 @@ def generate_room_teams_full(
     clean_ctx = _clean_full_base_context(
         config, tokens, regime_elite_facs=regime_elite_facs, regime_sui_facs=regime_sui_facs
     )
-    scored: list[TeamCandidate] = [
-        _evaluate_team_candidate_full(
-            facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+    if eval_cache is not None:
+        room_type = facility["room_type"]
+        base_key = (
+            room_type,
+            int(facility["level"]),
+            facility.get("product", "LMD"),
+            int(facility["max_operators"]),
+            int(facility.get("order_limit", 0)),
+            int(facility.get("output_capacity", 0)),
+            clean_ctx.num_trading_posts,
+            clean_ctx.num_gold_factories,
+            clean_ctx.num_recipe_types,
+            clean_ctx.num_elite_facilities,
+            clean_ctx.num_sui_facilities,
+            clean_ctx.total_gold_production_lines,
+            clean_ctx.avg_orders_queued,
+            _room_token_cache_key(room_type, tokens),
+            duration_hours,
+            cap_window_hours,
         )
-        for combo in combinations(candidates, team_size)
-    ]
+        scored = []
+        for combo in combinations(candidates, team_size):
+            ckey = (base_key, tuple(sorted(op.char_id for op in combo)))
+            tc = eval_cache.get(ckey)
+            if tc is None:
+                tc = _evaluate_team_candidate_full(
+                    facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+                )
+                eval_cache[ckey] = tc
+            scored.append(tc)
+    else:
+        scored = [
+            _evaluate_team_candidate_full(
+                facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+            )
+            for combo in combinations(candidates, team_size)
+        ]
     other_room = "MANUFACTURE" if facility["room_type"] == "TRADING" else "TRADING"
     scored.sort(
         key=lambda t: (
@@ -4300,6 +4404,7 @@ def optimize_two_shifts_stage2(
     t_b = max_morale / dorm_rec
 
     # Phase 1: score all distinct full-base CC+Power archetypes via 24h MILP and shortlist top 4 (+ immortal R6)
+    eval_cache: dict[tuple[Any, ...], TeamCandidate] = {}
     regimes_a = generate_stage2_regimes(owned_ops, effective_config, max_regimes=max_regimes)
     scored_regimes: list[tuple[float, CCPowerRegime]] = []
     for reg in regimes_a:
@@ -4316,6 +4421,7 @@ def optimize_two_shifts_stage2(
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
                 cap_window_hours=12.0,
+                eval_cache=eval_cache,
             )
             for tpl in templates
         }
@@ -4409,6 +4515,7 @@ def optimize_two_shifts_stage2(
                         regime_elite_facs=rb.regime_elite_facs,
                         regime_sui_facs=rb.regime_sui_facs,
                         cap_window_hours=min(t_b, 12.0),
+                        eval_cache=eval_cache,
                     )
                     for tpl in templates
                 }
@@ -4490,6 +4597,7 @@ def optimize_two_shifts_stage2(
                     regime_elite_facs=reg_a_work.regime_elite_facs,
                     regime_sui_facs=reg_a_work.regime_sui_facs,
                     cap_window_hours=12.0,
+                    eval_cache=eval_cache,
                 )
                 for tpl in templates
             }
@@ -4506,6 +4614,7 @@ def optimize_two_shifts_stage2(
                     regime_elite_facs=reg_b_work.regime_elite_facs,
                     regime_sui_facs=reg_b_work.regime_sui_facs,
                     cap_window_hours=min(t_b, 12.0),
+                    eval_cache=eval_cache,
                 )
                 for tpl in templates
             }

@@ -556,6 +556,52 @@ class FullBaseInvariantTests(unittest.TestCase):
                         self.assertNotIn(op.char_id, seen_t, f"3x{sh:.0f}h shift {t}: duplicate {op.name} in {fid}")
                         seen_t.add(op.char_id)
 
+    def test_team_eval_cache_is_exact(self) -> None:
+        syn = collect_roster_partner_requirements(self.all_ops)
+        regs = generate_stage2_regimes(self.all_ops, self.cfg_243, max_regimes=2)
+        eval_cache: dict[tuple, object] = {}
+        for fid in ("tp_1", "fac_1", "fac_3"):
+            fac = next(
+                f
+                for f in self.cfg_243["facilities"]["trading_posts"] + self.cfg_243["facilities"]["factories"]
+                if f["id"] == fid
+            )
+            for reg in regs:
+                uncached = generate_room_teams_full(
+                    self.all_ops,
+                    fac,
+                    reg.tokens,
+                    self.cfg_243,
+                    syn,
+                    excluded_ids=reg.reserved_ids,
+                    duration_hours=12.0,
+                    max_teams=80,
+                    regime_elite_facs=reg.regime_elite_facs,
+                    regime_sui_facs=reg.regime_sui_facs,
+                    cap_window_hours=12.0,
+                )
+                cached = generate_room_teams_full(
+                    self.all_ops,
+                    fac,
+                    reg.tokens,
+                    self.cfg_243,
+                    syn,
+                    excluded_ids=reg.reserved_ids,
+                    duration_hours=12.0,
+                    max_teams=80,
+                    regime_elite_facs=reg.regime_elite_facs,
+                    regime_sui_facs=reg.regime_sui_facs,
+                    cap_window_hours=12.0,
+                    eval_cache=eval_cache,  # type: ignore[arg-type]
+                )
+                self.assertEqual(len(uncached), len(cached))
+                for u, c in zip(uncached, cached):
+                    self.assertEqual(u.op_ids, c.op_ids)
+                    self.assertEqual(u.lmd_per_hour, c.lmd_per_hour)
+                    self.assertEqual(u.gold_prod_per_hour, c.gold_prod_per_hour)
+                    self.assertEqual(u.exp_per_hour, c.exp_per_hour)
+                    self.assertEqual(u.max_drain, c.max_drain)
+
 
 if __name__ == "__main__":
     unittest.main()
