@@ -162,7 +162,9 @@ class CliAndGuiHelperTests(unittest.TestCase):
         self.assertIn("max_dorm_used", data_c3["timing"])
 
     def test_gui_pure_helpers_and_reports(self) -> None:
-        self.assertEqual(gui_app.SCHEDULE_OPTIONS[0][1], "3x12h")
+        self.assertEqual(gui_app.SCHEDULE_CHOICES[0][1:], ("full_base", "3x12h"))
+        self.assertEqual(len(gui_app.SCHEDULE_CHOICES), 4)
+        self.assertEqual(gui_app.FOCUS_OPTIONS[0][1], "parity")
 
         url, needs_conv = gui_app.normalize_krooster_input("sample_user")
         self.assertEqual(url, "https://krooster.com/u/sample_user")
