@@ -6,9 +6,26 @@ import json
 import unittest
 from pathlib import Path
 
-from src.cyclic_optimizer import optimize_cyclic_three_shifts
-from src.evaluator import evaluate_full_cyclic_schedule
+from src.cyclic_optimizer import (
+    _build_cyclic_support_triples,
+    _cyclic_shortlist_signature,
+    _pack_cyclic_period_assignment,
+    optimize_cyclic_three_shifts,
+)
+from src.evaluator import evaluate_full_cyclic_schedule, evaluate_full_shift
+from src.full_base_optimizer import (
+    _collect_stage1_syn_flags,
+    _compute_stage2_team_extras,
+    _fill_partial_rooms,
+    _group_room_templates,
+    _owned_token_demand,
+    _single_shift_score,
+    _solve_milp_model_stage2,
+    generate_room_teams_full,
+    generate_stage2_regimes,
+)
 from src.layout import build_full_base_config
+from src.optimizer import _fac_priority_weight, apply_focus_weights
 from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -502,6 +519,173 @@ class CyclicOptimizerTests(unittest.TestCase):
         self.assertTrue(ev_exp.steady_state_feasible)
         self.assertGreater(ev_gold.avg_gold_produced_per_hour, ev_exp.avg_gold_produced_per_hour)
         self.assertGreater(ev_exp.avg_exp_per_hour, ev_gold.avg_exp_per_hour)
+
+    def test_pudding_robots_preserved_in_cyclic_triples(self) -> None:
+        excluded_names = {
+            "Hoshiguma the Breacher",
+            "Swire",
+            "Kal'tsit",
+            "Chongyue",
+            "Dusk",
+            "Ling",
+            "Eunectes",
+            "Greyy the Lightningbearer",
+            "Flametail",
+            "Viviana",
+        }
+        core_names = {"Pudding", "Lancet-2", "Castle-3", "THRM-EX", "'Justice Knight'"}
+        roster = [
+            op
+            for op in self.all_ops
+            if op.name not in excluded_names and (op.name in core_names or op.char_id not in set())
+        ]
+        regs = generate_stage2_regimes(roster, self.cfg_252, max_regimes=None)
+        pud_regs = [r for r in regs if r.name.startswith("automation_pudding")]
+        self.assertTrue(pud_regs, "Expected automation_pudding regime to be generated")
+
+        triples = _build_cyclic_support_triples(
+            pud_regs[0],
+            roster,
+            self.cfg_252,
+            shift_hours=12.0,
+            allow_immortal_cc_reuse=True,
+            max_dorm_holders=0,
+            max_alt_variants=1,
+        )
+        self.assertGreaterEqual(len(triples), 1)
+        tr = triples[0]
+        saw_pudding_shift = False
+        saw_non_pudding_shift = False
+        for reg_t in tr:
+            has_pudding = any(op.name == "Pudding" for op in reg_t.cc_ops)
+            if has_pudding:
+                saw_pudding_shift = True
+                self.assertGreaterEqual(reg_t.tokens.power_operation_platforms, 2)
+                self.assertGreaterEqual(reg_t.tokens.cc_global_fac_eff, 2.0)
+            else:
+                saw_non_pudding_shift = True
+                locked_bot_count = sum(
+                    1
+                    for ops in reg_t.power_assignments.values()
+                    for op in ops
+                    if op.name in {"Lancet-2", "Castle-3", "THRM-EX", "'Justice Knight'", "Friston-3", "PhonoR-0", "CONFESS-47"}
+                )
+                self.assertEqual(locked_bot_count, 0)
+        self.assertTrue(saw_pudding_shift)
+        self.assertTrue(saw_non_pudding_shift)
+
+    def test_cyclic_shortlist_signature_deduplicates_identical_eunectes_variants(self) -> None:
+        regs = generate_stage2_regimes(self.all_ops, self.cfg_252, max_regimes=None)
+        by_name = {r.name: r for r in regs}
+        demand = _owned_token_demand(self.all_ops)
+        num_pp = len(self.cfg_252["facilities"]["power_plants"])
+
+        eun_drone = by_name.get("automation_eunectes__eunectes_lancet_drone")
+        eun_robots = by_name.get("automation_eunectes__eunectes_lancet_robots")
+        self.assertIsNotNone(eun_drone)
+        self.assertIsNotNone(eun_robots)
+        assert eun_drone is not None and eun_robots is not None
+        self.assertEqual(
+            _cyclic_shortlist_signature(eun_drone, demand, num_pp),
+            _cyclic_shortlist_signature(eun_robots, demand, num_pp),
+        )
+
+        pud_drone = by_name.get("automation_eunectes_pudding__eunectes_lancet_drone")
+        pud_robots = by_name.get("automation_eunectes_pudding__eunectes_lancet_robots")
+        if pud_drone is not None and pud_robots is not None:
+            self.assertNotEqual(
+                _cyclic_shortlist_signature(pud_drone, demand, num_pp),
+                _cyclic_shortlist_signature(pud_robots, demand, num_pp),
+            )
+
+    def test_cyclic_s2_plus_s3_prescoring_ranks_delphine_above_babel_for_eunectes(self) -> None:
+        eff_cfg = apply_focus_weights(self.cfg_252, "parity")
+        weights = eff_cfg["economics"]["weights"]
+        facs = list(eff_cfg["facilities"]["trading_posts"]) + list(eff_cfg["facilities"]["factories"])
+        facs_ord = sorted(
+            facs,
+            key=lambda f: (-_fac_priority_weight(f, weights), -int(f["max_operators"]), -int(f["level"]), f["id"]),
+        )
+        templates = _group_room_templates(facs_ord)
+        syn_flags = _collect_stage1_syn_flags(self.all_ops)
+
+        regs = generate_stage2_regimes(self.all_ops, eff_cfg, max_regimes=None)
+        reg_eun = next(r for r in regs if r.name == "automation_eunectes__eunectes_lancet_drone")
+        triples = _build_cyclic_support_triples(
+            reg_eun,
+            self.all_ops,
+            eff_cfg,
+            shift_hours=12.0,
+            max_dorm_holders=4,
+            max_alt_variants=None,
+        )
+        babel_tr = next(
+            tr for tr in triples if {"Civilight Eterna", "Wiš'adel"} <= {o.name for o in tr[1].cc_ops}
+        )
+        delph_tr = next(
+            tr for tr in triples if {"SilverAsh the Reignfrost", "Delphine"} <= {o.name for o in tr[1].cc_ops}
+        )
+
+        cache: dict[tuple, float] = {}
+
+        def _fast_sc(reg_t) -> float:
+            ck = (reg_t.tokens, reg_t.reserved_ids, reg_t.regime_elite_facs, reg_t.regime_sui_facs)
+            if ck in cache:
+                return cache[ck]
+            tm = {
+                tpl.key: generate_room_teams_full(
+                    self.all_ops,
+                    tpl.representative,
+                    reg_t.tokens,
+                    eff_cfg,
+                    syn_flags,
+                    excluded_ids=reg_t.reserved_ids,
+                    duration_hours=12.0,
+                    max_teams=60,
+                    max_candidates=28,
+                    regime_elite_facs=reg_t.regime_elite_facs,
+                    regime_sui_facs=reg_t.regime_sui_facs,
+                )
+                for tpl in templates
+            }
+            ex = {
+                tpl.key: _compute_stage2_team_extras(
+                    tm[tpl.key],
+                    tpl.representative,
+                    reg_t.tokens,
+                    eff_cfg,
+                    duration_hours=12.0,
+                    regime_elite_facs=reg_t.regime_elite_facs,
+                    regime_sui_facs=reg_t.regime_sui_facs,
+                )
+                for tpl in templates
+            }
+            sol = _solve_milp_model_stage2(
+                templates,
+                tm,
+                tm,
+                ex,
+                ex,
+                w_a=1.0,
+                w_b=0.0,
+                config=eff_cfg,
+                gold_mode="uncapped",
+                solve_a=True,
+                solve_b=False,
+                time_limit_ms=2000,
+            )
+            pf = sol[0] if sol else {f["id"]: () for f in facs_ord}
+            uf = set(reg_t.reserved_ids) | {op.char_id for ops in pf.values() for op in ops}
+            pf = _fill_partial_rooms(pf, facs_ord, self.all_ops, uf)
+            ff = _pack_cyclic_period_assignment(reg_t, pf, set(), self.all_ops, eff_cfg)
+            ev = evaluate_full_shift(ff, eff_cfg, duration_hours=12.0)
+            sc = _single_shift_score(ev, eff_cfg, "uncapped", 0.0)
+            cache[ck] = sc
+            return sc
+
+        sc_babel = _fast_sc(babel_tr[1]) + _fast_sc(babel_tr[2])
+        sc_delph = _fast_sc(delph_tr[1]) + _fast_sc(delph_tr[2])
+        self.assertGreater(sc_delph, sc_babel + 50.0)
 
 
 if __name__ == "__main__":

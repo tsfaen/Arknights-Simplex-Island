@@ -1133,8 +1133,24 @@ def _build_cyclic_support_triples(
     max_morale = float(config["morale"]["max_morale"])
     dorm_rec = float(config["morale"]["dorm_recovery_per_hour"])
 
+    def _has_pudding_in_cc(cc_ops: tuple[OwnedOperator, ...]) -> bool:
+        return any(
+            parse_control_skill(sk).special_tag == "pudding_overclock"
+            for op in cc_ops
+            for sk in op.skills_for_room("CONTROL")
+        )
+
+    main_power_bots = [
+        op
+        for p_def in power_list
+        for op in reg_main.power_assignments.get(p_def["id"], ())
+        if op.name in OPERATION_PLATFORM_NAMES
+    ]
+
     def _keep_token_power_only(
         raw_pa: dict[str, tuple[OwnedOperator, ...]],
+        cc_t: tuple[OwnedOperator, ...],
+        off_t: tuple[OwnedOperator, ...],
     ) -> dict[str, tuple[OwnedOperator, ...]]:
         out: dict[str, tuple[OwnedOperator, ...]] = {}
         for p_def in power_list:
@@ -1148,6 +1164,52 @@ def _build_cyclic_support_triples(
                 elif is_eun_robot_reg and op.name in OPERATION_PLATFORM_NAMES and reg_main.name.startswith(("automation_eunectes", "wp_eunectes", "sr_bassline_eunectes")):
                     kept.append(op)
             out[pid] = tuple(kept)
+
+        if (
+            _has_pudding_in_cc(cc_t)
+            and reg_main.tokens.power_operation_platforms >= 2
+            and len(power_list) >= 2
+        ):
+            has_greyy_out = any(
+                op.name == "Greyy the Lightningbearer"
+                for ops in out.values()
+                for op in ops
+            )
+            if not has_greyy_out:
+                kept_bots = [
+                    op
+                    for ops in out.values()
+                    for op in ops
+                    if op.name in OPERATION_PLATFORM_NAMES
+                ]
+                if len(kept_bots) < 2:
+                    excl_ids = (
+                        {op.char_id for op in cc_t}
+                        | {op.char_id for op in off_t}
+                        | {op.char_id for ops in out.values() for op in ops}
+                    )
+                    cand_bots: list[OwnedOperator] = []
+                    seen_bot_ids: set[str] = set()
+                    for op in main_power_bots + [
+                        o
+                        for o in work_pool
+                        if o.name in OPERATION_PLATFORM_NAMES and o.skills_for_room("POWER")
+                    ]:
+                        if op.char_id in excl_ids or op.char_id in seen_bot_ids:
+                            continue
+                        cand_bots.append(op)
+                        seen_bot_ids.add(op.char_id)
+                    bot_idx = 0
+                    for p_def in power_list:
+                        if len(kept_bots) >= 2 or bot_idx >= len(cand_bots):
+                            break
+                        pid = p_def["id"]
+                        if out.get(pid):
+                            continue
+                        bot = cand_bots[bot_idx]
+                        bot_idx += 1
+                        out[pid] = (bot,)
+                        kept_bots.append(bot)
         return out
 
     triples_out: list[tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime]] = []
@@ -1185,9 +1247,9 @@ def _build_cyclic_support_triples(
         raw_pa_0, raw_pa_1, raw_pa_2 = _pick_staggered_power(
             work_pool, power_list, reg_main.power_assignments, p_excl_0, p_excl_1, p_excl_2, is_immortal
         )
-        pa_0 = _keep_token_power_only(raw_pa_0)
-        pa_1 = _keep_token_power_only(raw_pa_1)
-        pa_2 = _keep_token_power_only(raw_pa_2)
+        pa_0 = _keep_token_power_only(raw_pa_0, cc_0, off_0)
+        pa_1 = _keep_token_power_only(raw_pa_1, cc_1, off_1)
+        pa_2 = _keep_token_power_only(raw_pa_2, cc_2, off_2)
 
         tag_suffix = "" if v_idx == 0 else f"_v{v_idx}"
         regs: list[CCPowerRegime] = []
@@ -1765,6 +1827,43 @@ def _pack_cyclic_period_assignment(
     return out
 
 
+def _cyclic_shortlist_signature(
+    reg: CCPowerRegime,
+    demand: set[str],
+    num_power_plants: int,
+) -> tuple[Any, ...]:
+    cc_ids = frozenset(o.char_id for o in reg.cc_ops)
+    locked_off_ids = frozenset(
+        o.char_id
+        for o in reg.office_ops
+        if any(
+            parse_office_skill(sk).special_tag in _TOKEN_OFFICE_TAG_TO_DEMAND
+            and _TOKEN_OFFICE_TAG_TO_DEMAND[parse_office_skill(sk).special_tag] in demand
+            for sk in o.skills_for_room("HIRE")
+        )
+    )
+    has_lancet = any(
+        op.name == "Lancet-2"
+        for ops in reg.power_assignments.values()
+        for op in ops
+    )
+    has_greyy_alt = any(
+        op.name == "Greyy the Lightningbearer"
+        for ops in reg.power_assignments.values()
+        for op in ops
+    )
+    has_pudding_2bots = (
+        any(
+            parse_control_skill(sk).special_tag == "pudding_overclock"
+            for op in reg.cc_ops
+            for sk in op.skills_for_room("CONTROL")
+        )
+        and reg.tokens.power_operation_platforms >= 2
+    )
+    eff_pp_boosted = reg.tokens.effective_power_plants > num_power_plants
+    return (cc_ids, locked_off_ids, has_lancet, has_greyy_alt, has_pudding_2bots, eff_pp_boosted)
+
+
 def optimize_cyclic_three_shifts(
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
@@ -1848,14 +1947,23 @@ def optimize_cyclic_three_shifts(
         sc = _single_shift_score(ev_fast, effective_config, gold_mode, drone_lmd_value)
         scored_regimes.append((sc, reg))
 
+    demand = _owned_token_demand(owned_ops)
+    facs_cfg = effective_config["facilities"]
+    power_list_cfg = facs_cfg.get("power_plants", [])
+
     scored_regimes.sort(key=lambda x: -x[0])
     shortlist: list[CCPowerRegime] = []
     shortlist_names: set[str] = set()
+    shortlist_sigs: set[tuple[Any, ...]] = set()
     for _sc, r in scored_regimes:
         if len(shortlist) >= 6:
             break
+        rsig = _cyclic_shortlist_signature(r, demand, len(power_list_cfg))
+        if rsig in shortlist_sigs:
+            continue
         shortlist.append(r)
         shortlist_names.add(r.name)
+        shortlist_sigs.add(rsig)
     if allow_immortal_cc_reuse:
         for _sc, r in scored_regimes:
             if r.name.startswith("r6_immortal") and r.name not in shortlist_names:
@@ -1926,12 +2034,9 @@ def optimize_cyclic_three_shifts(
 
     prod_slots = sum(int(f["max_operators"]) for f in facilities_ordered)
     dorm_rec = float(effective_config["morale"]["dorm_recovery_per_hour"])
-    demand = _owned_token_demand(owned_ops)
     demanded_dorm_holders = _discover_dorm_token_ops(owned_ops, demand=demand)
     n_dh = len(demanded_dorm_holders)
     best_eval: FullCyclicEvaluation | None = None
-    facs_cfg = effective_config["facilities"]
-    power_list_cfg = facs_cfg.get("power_plants", [])
     office_def_cfg = facs_cfg.get("office")
     rec_def_cfg = facs_cfg.get("reception")
     single_period_score_cache: dict[tuple[BaseTokens, frozenset[str], int, int], float] = {}
@@ -2076,7 +2181,7 @@ def optimize_cyclic_three_shifts(
             if len(feasible_entries) > k_keep:
                 if winning_cc_pairs is None:
                     scored_entries = [
-                        (_score_single_period_fast(entry[0][2]), entry)
+                        (_score_single_period_fast(entry[0][1]) + _score_single_period_fast(entry[0][2]), entry)
                         for entry in feasible_entries
                     ]
                     scored_entries.sort(key=lambda x: -x[0])
@@ -2093,9 +2198,12 @@ def optimize_cyclic_three_shifts(
                     for _sc_e, entry in scored_entries:
                         if len(selected_entries) >= target_k:
                             break
-                        cc2_sig = _cc_only_token_signature(entry[0][2])
-                        if cc2_sig not in seen_alt_cc:
-                            seen_alt_cc.add(cc2_sig)
+                        cc_pair_sig = (
+                            _cc_only_token_signature(entry[0][1]),
+                            _cc_only_token_signature(entry[0][2]),
+                        )
+                        if cc_pair_sig not in seen_alt_cc:
+                            seen_alt_cc.add(cc_pair_sig)
                             selected_entries.append(entry)
                             chosen_ids.add(id(entry))
                     if len(selected_entries) < target_k:
