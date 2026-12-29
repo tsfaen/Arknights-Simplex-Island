@@ -19,8 +19,10 @@ from src.roster import OwnedOperator
 from src.skills import (
     BaseContext,
     ROOM_DRAIN_MODS,
+    RosterPartnerRequirements,
     SELF_DRAIN_MODS,
     TRADING_TIME_VARYING_BUFF_IDS,
+    collect_roster_partner_requirements,
     skill_applies_to_product,
 )
 
@@ -204,64 +206,14 @@ def _group_room_templates(
     return templates
 
 
-def _collect_roster_synergy_flags(owned_ops: list[OwnedOperator]) -> dict[str, bool]:
-    """Detect which synergy-triggering skills actually exist in the owned roster."""
-    all_buffs = {sk.buff_id for op in owned_ops for sk in op.active_skills}
-    return {
-        "need_exusiai": bool(all_buffs & {"trade_ord_limit&cost_P[010]", "trade_ord_spd&multiPar[100]"}),
-        "need_texas": bool(all_buffs & {"trade_ord_limit&cost_P[000]", "trade_ord_limit&cost_P[001]"}),
-        "need_lappland": "trade_ord_spd&cost_P[000]" in all_buffs,
-        "need_vigil": bool(all_buffs & {"trade_ord_limit&cost_P[020]", "trade_ord_spd_ext[020]", "trade_ord_spd_ext[021]"}),
-        "need_siege_or_glasgow": bool(all_buffs & {"trade_ord_spd_par[000]", "trade_ord_spd&par[001]"}),
-        "need_laterano": "trade_ord_spd_par[001]" in all_buffs,
-        "need_gummy": "manu_formula_spd_P[000]" in all_buffs,
-        "need_ines": bool(all_buffs & {"trade_ord_par&per[000]", "trade_ord_par&per[001]"}),
-        "need_w": "trade_ord_par&per[001]" in all_buffs,
-        "need_ulpianus": bool(all_buffs & {"trade_ord_spd_ext[000]", "trade_ord_spd_ext[001]"}),
-        "need_warmy": "manu_prod_spd_double[000]" in all_buffs,
-        "need_tragodia": "manu_prod_spd_double[100]" in all_buffs,
-        "need_student": "manu_formula_spd&bd[001]" in all_buffs,
-        "need_reserve1": "manu_prod_spd&fraction[000]" in all_buffs,
-    }
-
-
 def _is_special_operator(
     op: OwnedOperator,
     room_type: str,
     product: str,
-    syn_flags: dict[str, bool],
+    partner_reqs: RosterPartnerRequirements,
 ) -> bool:
-    if room_type == "TRADING":
-        if (
-            (op.name in ("Exusiai", "Exusiai the New Covenant") and syn_flags["need_exusiai"])
-            or (op.name == "Texas" and syn_flags["need_texas"])
-            or (op.name == "Lappland" and syn_flags["need_lappland"])
-            or (op.name == "Vigil" and syn_flags["need_vigil"])
-            or (op.name == "Siege" and syn_flags["need_siege_or_glasgow"])
-            or (op.name == "Gummy" and syn_flags["need_gummy"])
-            or (op.name == "Ines" and syn_flags["need_ines"])
-            or (op.name == "W" and syn_flags["need_w"])
-            or (op.name == "Ulpianus" and syn_flags["need_ulpianus"])
-        ):
-            return True
-        if op.group_id == "glasgow" and syn_flags["need_siege_or_glasgow"]:
-            return True
-        if op.nation_id == "laterano" and syn_flags["need_laterano"] and bool(op.trading_skills):
-            return True
-    else:
-        if (
-            (op.name == "Warmy" and syn_flags["need_warmy"])
-            or (op.name == "Tragodia" and syn_flags["need_tragodia"])
-            or (op.name == "Ines" and syn_flags["need_ines"])
-            or (op.name == "W" and syn_flags["need_w"])
-            or (op.name == "Ulpianus" and syn_flags["need_ulpianus"])
-            or (op.name == "Vigil" and syn_flags["need_vigil"])
-        ):
-            return True
-        if op.team_id == "student" and syn_flags["need_student"] and product == "F_EXP":
-            return True
-        if op.team_id == "reserve1" and syn_flags["need_reserve1"]:
-            return True
+    if partner_reqs.matches_operator(op, room_type, product):
+        return True
 
     for sk in op.skills_for_room(room_type):
         if room_type == "MANUFACTURE" and not skill_applies_to_product(sk.targets, product):
@@ -279,11 +231,11 @@ def _is_special_operator(
 def select_candidates_for_facility(
     owned_ops: list[OwnedOperator],
     facility: dict[str, Any],
-    syn_flags: dict[str, bool] | None = None,
+    partner_reqs: RosterPartnerRequirements | None = None,
 ) -> list[OwnedOperator]:
     """Select all active special/synergy operators plus top pure-scalar operators for a facility."""
-    if syn_flags is None:
-        syn_flags = _collect_roster_synergy_flags(owned_ops)
+    if partner_reqs is None:
+        partner_reqs = collect_roster_partner_requirements(owned_ops)
 
     room_type = facility["room_type"]
     product = facility.get("product", "LMD")
@@ -294,7 +246,7 @@ def select_candidates_for_facility(
     fillers: list[OwnedOperator] = []
 
     for op in owned_ops:
-        if _is_special_operator(op, room_type, product, syn_flags):
+        if _is_special_operator(op, room_type, product, partner_reqs):
             specials.append(op)
             continue
 
@@ -540,11 +492,11 @@ def generate_room_teams(
     config: dict[str, Any],
     duration_hours: float = 24.0,
     max_teams: int = 240,
-    syn_flags: dict[str, bool] | None = None,
+    partner_reqs: RosterPartnerRequirements | None = None,
     cap_window_hours: float | None = None,
 ) -> list[TeamCandidate]:
     """Generate starvation-free candidate teams for one room template."""
-    candidates = select_candidates_for_facility(owned_ops, facility, syn_flags=syn_flags)
+    candidates = select_candidates_for_facility(owned_ops, facility, partner_reqs=partner_reqs)
     slots = int(facility["max_operators"])
     team_size = min(slots, len(candidates))
     if team_size == 0:
@@ -995,7 +947,7 @@ def optimize_two_shifts(
         key=lambda f: (-_fac_priority_weight(f, weights), -int(f["max_operators"]), -int(f["level"]), f["id"]),
     )
     templates = _group_room_templates(facilities_ordered)
-    syn_flags = _collect_roster_synergy_flags(owned_ops)
+    partner_reqs = collect_roster_partner_requirements(owned_ops)
 
     max_morale = float(effective_config["morale"]["max_morale"])
     dorm_rec = float(effective_config["morale"]["dorm_recovery_per_hour"])
@@ -1008,7 +960,7 @@ def optimize_two_shifts(
             tpl.representative,
             effective_config,
             duration_hours=24.0,
-            syn_flags=syn_flags,
+            partner_reqs=partner_reqs,
             cap_window_hours=12.0,
         )
         for tpl in templates

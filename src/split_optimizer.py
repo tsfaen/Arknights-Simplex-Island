@@ -24,7 +24,6 @@ from src.evaluator import (
 )
 from src.full_base_optimizer import (
     CCPowerRegime,
-    _collect_stage1_syn_flags,
     _compute_stage2_team_extras,
     _merge_stage2_assignment,
     _solve_milp_model_stage2,
@@ -38,7 +37,6 @@ from src.layout import (
     rebuild_config_with_factory_split,
 )
 from src.optimizer import (
-    _collect_roster_synergy_flags,
     _fill_partial_rooms,
     _group_room_templates,
     _solve_milp_model,
@@ -47,6 +45,7 @@ from src.optimizer import (
     optimize_two_shifts,
 )
 from src.roster import OwnedOperator
+from src.skills import collect_roster_partner_requirements
 
 
 @dataclass(frozen=True)
@@ -131,7 +130,7 @@ def _screen_split_tp_factory(
     focus: str,
 ) -> float:
     effective_config = apply_focus_weights(cand_cfg, focus)
-    syn_flags = _collect_roster_synergy_flags(owned_ops)
+    partner_reqs = collect_roster_partner_requirements(owned_ops)
     facilities_ordered = list(effective_config["facilities"]["trading_posts"]) + list(
         effective_config["facilities"]["factories"]
     )
@@ -142,7 +141,7 @@ def _screen_split_tp_factory(
             tpl.representative,
             effective_config,
             duration_hours=24.0,
-            syn_flags=syn_flags,
+            partner_reqs=partner_reqs,
             cap_window_hours=12.0,
         )
         for tpl in templates
@@ -183,7 +182,7 @@ def _screen_split_full_base(
     drone_val: float,
 ) -> float:
     effective_config = apply_focus_weights(cand_cfg, focus)
-    syn_flags = _collect_stage1_syn_flags(owned_ops)
+    partner_reqs = collect_roster_partner_requirements(owned_ops)
     facilities_ordered = list(effective_config["facilities"]["trading_posts"]) + list(
         effective_config["facilities"]["factories"]
     )
@@ -199,7 +198,7 @@ def _screen_split_full_base(
                 tpl.representative,
                 reg.tokens,
                 effective_config,
-                syn_flags=syn_flags,
+                partner_reqs=partner_reqs,
                 excluded_ids=reg.reserved_ids,
                 duration_hours=shift_hours,
                 regime_elite_facs=reg.regime_elite_facs,

@@ -37,7 +37,6 @@ from src.full_base_optimizer import (
     _cc_only_token_signature,
     _clean_full_base_context,
     _collect_locked_stationed_names,
-    _collect_stage1_syn_flags,
     _compute_stage2_team_extras,
     _discover_cc_groups,
     _discover_dorm_token_ops,
@@ -74,6 +73,7 @@ from src.skills import (
     OPERATION_PLATFORM_NAMES,
     BaseContext,
     BaseTokens,
+    collect_roster_partner_requirements,
     is_alter_operator,
     parse_control_skill,
     parse_office_skill,
@@ -1932,7 +1932,7 @@ def optimize_cyclic_three_shifts(
         key=lambda f: (-_fac_priority_weight(f, weights), -int(f["max_operators"]), -int(f["level"]), f["id"]),
     )
     templates = _group_room_templates(facilities_ordered)
-    syn_flags = _collect_stage1_syn_flags(owned_ops)
+    syn_flags = collect_roster_partner_requirements(owned_ops)
     dorm_list = effective_config["facilities"].get("dormitories", [])
     total_dorm_slots = sum(int(d["max_operators"]) for d in dorm_list)
 

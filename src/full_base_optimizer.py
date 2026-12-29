@@ -27,7 +27,6 @@ from src.optimizer import (
     RoomTemplate,
     TeamCandidate,
     _add_shift_cross_room_terms,
-    _collect_roster_synergy_flags,
     _create_milp_solver,
     _fac_priority_weight,
     _fill_partial_rooms,
@@ -47,7 +46,10 @@ from src.skills import (
     TRADING_TIME_VARYING_BUFF_IDS,
     BaseContext,
     BaseTokens,
+    RosterPartnerRequirements,
+    collect_roster_partner_requirements,
     is_alter_operator,
+    operator_matches_active_cc_token,
     parse_control_skill,
     parse_dorm_skill,
     parse_office_skill,
@@ -916,48 +918,20 @@ def _is_stage1_special_operator(
     room_type: str,
     product: str,
     tokens: BaseTokens,
-    syn_flags: dict[str, bool],
+    partner_reqs: RosterPartnerRequirements,
 ) -> bool:
-    if _is_special_operator(op, room_type, product, syn_flags):
+    if _is_special_operator(op, room_type, product, partner_reqs):
+        return True
+    if operator_matches_active_cc_token(op, room_type, tokens):
         return True
     if room_type == "TRADING":
-        if any(sk.buff_id.startswith(FULL_BASE_SPECIAL_BUFF_PREFIXES) for sk in op.trading_skills):
+        return any(sk.buff_id.startswith(FULL_BASE_SPECIAL_BUFF_PREFIXES) for sk in op.trading_skills)
+    for sk in op.factory_skills:
+        if not skill_applies_to_product(sk.targets, product):
+            continue
+        if sk.buff_id.startswith(FULL_BASE_SPECIAL_BUFF_PREFIXES):
             return True
-        if tokens.cc_kjerag_tp_limit > 0 and op.nation_id == "kjerag":
-            return True
-        if tokens.cc_glasgow_tp_eff > 0 and op.group_id == "glasgow":
-            return True
-        if tokens.cc_siracusa_tp_eff > 0 and op.nation_id == "siracusa":
-            return True
-        if tokens.cc_hoederer_tp_limit > 0 and op.name == "Hoederer":
-            return True
-        if op.name in DURIN_OPERATOR_NAMES and syn_flags.get("need_pozemka"):
-            return True
-    else:
-        for sk in op.factory_skills:
-            if not skill_applies_to_product(sk.targets, product):
-                continue
-            if sk.buff_id.startswith(FULL_BASE_SPECIAL_BUFF_PREFIXES):
-                return True
-            if sk.buff_id.startswith("manu_prod_spd&power"):
-                return True
-        if tokens.cc_pinus_exp_eff != 0 and op.group_id == "pinus":
-            return True
-        if tokens.cc_knight_fac_eff > 0 and op.name in KNIGHT_OPERATOR_NAMES:
-            return True
-        if tokens.cc_blacksteel_fac_eff > 0 and op.group_id == "blacksteel" and not is_alter_operator(op.char_id):
-            return True
-        if tokens.wild_mane_fac_eff > 0 and op.name == "Wild Mane":
-            return True
-        if op.group_id == "rhine" and not is_alter_operator(op.char_id) and product == "F_GOLD" and syn_flags.get("need_nasti"):
-            return True
-        if (
-            tokens.gladiia_cc_rate > 0.0
-            and op.group_id == "abyssal"
-            and not is_alter_operator(op.char_id)
-        ):
-            return True
-        if op.name in DURIN_OPERATOR_NAMES and syn_flags.get("need_pozemka"):
+        if sk.buff_id.startswith("manu_prod_spd&power"):
             return True
     return False
 
@@ -968,10 +942,10 @@ def _skill_structure_synergy_bonus(
     product: str,
     slots: int,
     tokens: BaseTokens,
-    syn_flags: dict[str, bool],
+    partner_reqs: RosterPartnerRequirements,
 ) -> float:
-    """Data-driven synergy potential from parsed skill mechanics (zero hardcoded operator names)."""
-    bonus = 0.0
+    """Data-driven synergy potential from parsed skill mechanics and declarative partner rules."""
+    bonus = partner_reqs.partner_ranking_bonus(op, room_type, product)
     if room_type == "TRADING":
         for sk in op.trading_skills:
             bid = sk.buff_id
@@ -1000,18 +974,6 @@ def _skill_structure_synergy_bonus(
                 bonus += 3.0 * TRADING_ORDER_LIMIT_MODS[bid]
         if tokens.cc_kjerag_tp_limit > 0 and op.nation_id == "kjerag":
             bonus += 25.0
-        if (
-            (op.name in ("Exusiai", "Exusiai the New Covenant") and syn_flags.get("need_exusiai"))
-            or (op.name == "Texas" and syn_flags.get("need_texas"))
-            or (op.name == "Lappland" and syn_flags.get("need_lappland"))
-            or (op.name == "Vigil" and syn_flags.get("need_vigil"))
-            or (op.name == "Siege" and syn_flags.get("need_siege_or_glasgow"))
-            or (op.name == "Gummy" and syn_flags.get("need_gummy"))
-            or (op.name == "Ines" and syn_flags.get("need_ines"))
-            or (op.name == "W" and syn_flags.get("need_w"))
-            or (op.name == "Ulpianus" and syn_flags.get("need_ulpianus"))
-        ):
-            bonus += 30.0
     else:
         for sk in op.factory_skills:
             if not skill_applies_to_product(sk.targets, product):
@@ -1036,15 +998,6 @@ def _skill_structure_synergy_bonus(
                 bonus += 2.0 * FACTORY_CAPACITY_MODS[bid]
         if tokens.gladiia_cc_rate > 0.0 and op.group_id == "abyssal" and not is_alter_operator(op.char_id):
             bonus += 3.0 * tokens.gladiia_cc_rate
-        if (
-            (op.name == "Warmy" and syn_flags.get("need_warmy"))
-            or (op.name == "Tragodia" and syn_flags.get("need_tragodia"))
-            or (op.name == "Ines" and syn_flags.get("need_ines"))
-            or (op.name == "W" and syn_flags.get("need_w"))
-            or (op.name == "Ulpianus" and syn_flags.get("need_ulpianus"))
-            or (op.name == "Vigil" and syn_flags.get("need_vigil"))
-        ):
-            bonus += 30.0
     return bonus
 
 
@@ -1053,7 +1006,7 @@ def _estimate_op_candidate_potential(
     facility: dict[str, Any],
     clean_ctx: BaseContext | None,
     config: dict[str, Any] | None,
-    syn_flags: dict[str, bool],
+    partner_reqs: RosterPartnerRequirements,
     duration_hours: float = 24.0,
 ) -> float:
     """Rank special candidates by exact solo evaluator output + skill-structure synergy potential."""
@@ -1080,7 +1033,7 @@ def _estimate_op_candidate_potential(
     else:
         solo_pct = _solo_eff_estimate(op, room_type, product, tokens)
 
-    return solo_pct + _skill_structure_synergy_bonus(op, room_type, product, slots, tokens, syn_flags)
+    return solo_pct + _skill_structure_synergy_bonus(op, room_type, product, slots, tokens, partner_reqs)
 
 
 def _solo_eff_estimate(
@@ -1116,7 +1069,7 @@ def select_candidates_for_facility_full(
     owned_ops: list[OwnedOperator],
     facility: dict[str, Any],
     tokens: BaseTokens,
-    syn_flags: dict[str, bool],
+    partner_reqs: RosterPartnerRequirements,
     excluded_ids: frozenset[str] = frozenset(),
     max_candidates: int = 40,
     config: dict[str, Any] | None = None,
@@ -1146,7 +1099,7 @@ def select_candidates_for_facility_full(
     for op in owned_ops:
         if op.char_id in excluded_ids:
             continue
-        if _is_stage1_special_operator(op, room_type, product, tokens, syn_flags):
+        if _is_stage1_special_operator(op, room_type, product, tokens, partner_reqs):
             specials.append(op)
             continue
 
@@ -1174,7 +1127,7 @@ def select_candidates_for_facility_full(
     specials.sort(
         key=lambda op: (
             -_estimate_op_candidate_potential(
-                op, facility, clean_ctx, config, syn_flags, duration_hours=duration_hours
+                op, facility, clean_ctx, config, partner_reqs, duration_hours=duration_hours
             ),
             -op.rarity,
             op.name,
@@ -1509,7 +1462,7 @@ def generate_room_teams_full(
     facility: dict[str, Any],
     tokens: BaseTokens,
     config: dict[str, Any],
-    syn_flags: dict[str, bool],
+    partner_reqs: RosterPartnerRequirements,
     excluded_ids: frozenset[str] = frozenset(),
     duration_hours: float = 24.0,
     max_teams: int = 140,
@@ -1532,7 +1485,7 @@ def generate_room_teams_full(
         owned_ops,
         facility,
         tokens,
-        syn_flags,
+        partner_reqs,
         **cand_kwargs,
     )
     slots = int(facility["max_operators"])
@@ -1643,14 +1596,6 @@ def _reevaluate_teams_full(
         else t
         for t in teams
     ]
-
-
-def _collect_stage1_syn_flags(owned_ops: list[OwnedOperator]) -> dict[str, bool]:
-    flags = _collect_roster_synergy_flags(owned_ops)
-    all_buffs = {sk.buff_id for op in owned_ops for sk in op.active_skills}
-    flags["need_pozemka"] = "trade_ord_line_durin[010]" in all_buffs
-    flags["need_nasti"] = "manu_formula_spd&cost_bd[100]" in all_buffs
-    return flags
 
 
 def _merge_regime_and_prod(
@@ -1850,7 +1795,7 @@ def optimize_full_shift_stage1(
         key=lambda f: (-_fac_priority_weight(f, weights), -int(f["max_operators"]), -int(f["level"]), f["id"]),
     )
     templates = _group_room_templates(facilities_ordered)
-    syn_flags = _collect_stage1_syn_flags(owned_ops)
+    syn_flags = collect_roster_partner_requirements(owned_ops)
     regimes = generate_cc_power_regimes(owned_ops, effective_config, max_regimes=max_regimes)
 
     best_eval: FullShiftEvaluation | None = None
@@ -1963,7 +1908,7 @@ def optimize_two_shifts_stage1(
         key=lambda f: (-_fac_priority_weight(f, weights), -int(f["max_operators"]), -int(f["level"]), f["id"]),
     )
     templates = _group_room_templates(facilities_ordered)
-    syn_flags = _collect_stage1_syn_flags(owned_ops)
+    syn_flags = collect_roster_partner_requirements(owned_ops)
 
     max_morale = float(effective_config["morale"]["max_morale"])
     dorm_rec = float(effective_config["morale"]["dorm_recovery_per_hour"])
@@ -4485,7 +4430,7 @@ def optimize_full_shift_stage2(
         key=lambda f: (-_fac_priority_weight(f, weights), -int(f["max_operators"]), -int(f["level"]), f["id"]),
     )
     templates = _group_room_templates(facilities_ordered)
-    syn_flags = _collect_stage1_syn_flags(owned_ops)
+    syn_flags = collect_roster_partner_requirements(owned_ops)
     regimes = generate_stage2_regimes(owned_ops, effective_config, max_regimes=max_regimes)
 
     best_eval: FullShiftEvaluation | None = None
@@ -4840,7 +4785,7 @@ def optimize_two_shifts_stage2(
         key=lambda f: (-_fac_priority_weight(f, weights), -int(f["max_operators"]), -int(f["level"]), f["id"]),
     )
     templates = _group_room_templates(facilities_ordered)
-    syn_flags = _collect_stage1_syn_flags(owned_ops)
+    syn_flags = collect_roster_partner_requirements(owned_ops)
     demand = _owned_token_demand(owned_ops)
     facs_cfg = effective_config["facilities"]
     power_list_cfg = facs_cfg.get("power_plants", [])

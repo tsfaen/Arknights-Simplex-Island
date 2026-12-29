@@ -14,7 +14,6 @@ from src.cyclic_optimizer import (
 )
 from src.evaluator import build_full_base_context, evaluate_full_cyclic_schedule, evaluate_full_shift
 from src.full_base_optimizer import (
-    _collect_stage1_syn_flags,
     _compute_stage2_team_extras,
     _evaluate_stage2_regime,
     _fill_partial_rooms,
@@ -28,6 +27,7 @@ from src.full_base_optimizer import (
 from src.layout import build_full_base_config
 from src.optimizer import _fac_priority_weight, apply_focus_weights
 from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
+from src.skills import collect_roster_partner_requirements
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config" / "base_config.json"
@@ -608,7 +608,7 @@ class CyclicOptimizerTests(unittest.TestCase):
             key=lambda f: (-_fac_priority_weight(f, weights), -int(f["max_operators"]), -int(f["level"]), f["id"]),
         )
         templates = _group_room_templates(facs_ord)
-        syn_flags = _collect_stage1_syn_flags(self.all_ops)
+        syn_flags = collect_roster_partner_requirements(self.all_ops)
 
         regs = generate_stage2_regimes(self.all_ops, eff_cfg, max_regimes=None)
         reg_eun = next(r for r in regs if r.name == "automation_eunectes__eunectes_lancet_drone")

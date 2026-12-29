@@ -278,7 +278,8 @@ class FullBaseCrossRoomTests(unittest.TestCase):
             config=cfg,
         )
         templates = _group_room_templates(cfg["facilities"]["trading_posts"] + cfg["facilities"]["factories"])
-        syn = {"need_pozemka": True}
+        from src.skills import collect_roster_partner_requirements
+        syn = collect_roster_partner_requirements(roster)
         teams_a = {
             tpl.key: generate_room_teams_full(roster, tpl.representative, reg.tokens, cfg, syn, duration_hours=12.0, max_teams=60)
             for tpl in templates
@@ -340,7 +341,8 @@ class FullBaseCrossRoomTests(unittest.TestCase):
             config=cfg,
         )
         templates = _group_room_templates(cfg["facilities"]["trading_posts"] + cfg["facilities"]["factories"])
-        syn = {"need_nasti": True, "need_vigil": True}
+        from src.skills import collect_roster_partner_requirements
+        syn = collect_roster_partner_requirements(roster)
         teams_a = {
             tpl.key: generate_room_teams_full(roster, tpl.representative, reg.tokens, cfg, syn, duration_hours=12.0, max_teams=80)
             for tpl in templates
@@ -441,9 +443,12 @@ class FullBaseCrossRoomTests(unittest.TestCase):
             assumed_dorm_count=0,
             config=cfg_1pp,
         )
+        from src.skills import EMPTY_PARTNER_REQUIREMENTS
         tpls = _group_room_templates(cfg_1pp["facilities"]["factories"])
         teams_a = {
-            tpl.key: generate_room_teams_full(roster_al, tpl.representative, reg_empty.tokens, cfg_1pp, {}, duration_hours=12.0, max_teams=40)
+            tpl.key: generate_room_teams_full(
+                roster_al, tpl.representative, reg_empty.tokens, cfg_1pp, EMPTY_PARTNER_REQUIREMENTS, duration_hours=12.0, max_teams=40
+            )
             for tpl in tpls
         }
         fp, fo, fr = _build_free_support_candidates(

@@ -1535,6 +1535,37 @@ class FullBaseSkillsTests(unittest.TestCase):
         ev_surp = evaluate_full_cyclic_schedule([s_surp], 12.0, cfg_surp, gold_mode="balanced", drone_lmd_value=dval_b)
         self.assertIn("Trading Post 1", ev_surp.drone_target_summary)
 
+    def test_declarative_partner_requirements(self) -> None:
+        from src.skills import (
+            EMPTY_PARTNER_REQUIREMENTS,
+            collect_roster_partner_requirements,
+        )
+
+        self.assertEqual(collect_roster_partner_requirements([]), EMPTY_PARTNER_REQUIREMENTS)
+
+        lemuen = _make_op(self.db, "Lemuen", elite=2)
+        exu = _make_op(self.db, "Exusiai", elite=2)
+        exu_alt = _make_op(self.db, "Exusiai the New Covenant", elite=2)
+        pozemka = _make_op(self.db, "Pozëmka", elite=2)
+        myrtle = _make_op(self.db, "Myrtle", elite=2)
+        minimalist = _make_op(self.db, "Minimalist", elite=2)
+        nasti = _make_op(self.db, "Nasti", elite=2)
+        saria = _make_op(self.db, "Saria", elite=2)
+        silence_alt = _make_op(self.db, "Silence the Paradigmatic", elite=2)
+
+        reqs = collect_roster_partner_requirements([lemuen, pozemka, nasti])
+        self.assertTrue(reqs.matches_operator(exu, "TRADING", "LMD"))
+        self.assertTrue(reqs.matches_operator(exu_alt, "TRADING", "LMD"))
+        self.assertEqual(reqs.partner_ranking_bonus(exu, "TRADING", "LMD"), 30.0)
+        self.assertFalse(reqs.matches_operator(exu, "MANUFACTURE", "F_GOLD"))
+
+        self.assertTrue(reqs.matches_operator(myrtle, "TRADING", "LMD"))
+        self.assertTrue(reqs.matches_operator(minimalist, "MANUFACTURE", "F_EXP"))
+
+        self.assertTrue(reqs.matches_operator(saria, "MANUFACTURE", "F_GOLD"))
+        self.assertFalse(reqs.matches_operator(saria, "MANUFACTURE", "F_EXP"))
+        self.assertFalse(reqs.matches_operator(silence_alt, "MANUFACTURE", "F_GOLD"))
+
 
 if __name__ == "__main__":
     unittest.main()

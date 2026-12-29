@@ -15,7 +15,6 @@ from src.evaluator import (
 )
 from src.full_base_optimizer import (
     _clean_full_base_context,
-    _collect_stage1_syn_flags,
     _compute_stage2_team_extras,
     _evaluate_stage2_regime,
     _evaluate_team_candidate_full,
@@ -28,6 +27,7 @@ from src.full_base_optimizer import (
 )
 from src.layout import build_full_base_config
 from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
+from src.skills import collect_roster_partner_requirements
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config" / "base_config.json"
@@ -302,7 +302,7 @@ class FullBaseInvariantTests(unittest.TestCase):
                 )
 
     def test_milp_surrogate_matches_exact_simulator_in_isolation(self) -> None:
-        syn_flags = _collect_stage1_syn_flags(self.all_ops)
+        syn_flags = collect_roster_partner_requirements(self.all_ops)
         regs = generate_cc_power_regimes(self.all_ops, self.cfg_243, max_regimes=10)
         wanted = {"global_babel", "karlan_global", "automation_eunectes", "sui_wp", "minimal_clean"}
         selected_regs = [r for r in regs if any(r.name.startswith(w) for w in wanted)]
@@ -361,7 +361,7 @@ class FullBaseInvariantTests(unittest.TestCase):
                     )
 
     def test_stage2_surrogate_and_dorm_disjointness_invariants(self) -> None:
-        syn_flags = _collect_stage1_syn_flags(self.all_ops)
+        syn_flags = collect_roster_partner_requirements(self.all_ops)
         regs = generate_stage2_regimes(self.all_ops, self.cfg_243, max_regimes=6)
         fac_by_id = {
             f["id"]: f

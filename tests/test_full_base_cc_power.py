@@ -8,7 +8,6 @@ from pathlib import Path
 
 from src.evaluator import evaluate_factory, evaluate_full_shift
 from src.full_base_optimizer import (
-    _collect_stage1_syn_flags,
     generate_cc_power_regimes,
     generate_room_teams_full,
     optimize_full_shift_stage1,
@@ -16,7 +15,7 @@ from src.full_base_optimizer import (
 )
 from src.layout import build_full_base_config
 from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
-from src.skills import BaseContext, BaseTokens
+from src.skills import BaseContext, BaseTokens, EMPTY_PARTNER_REQUIREMENTS, collect_roster_partner_requirements
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config" / "base_config.json"
@@ -304,7 +303,7 @@ class FullBaseCCPowerTests(unittest.TestCase):
         taraxacum = _make_op(self.db, "Taraxacum")
         orchid_alt = _make_op(self.db, "Violet Mizutsune Orchid")
         tp = self.cfg_252["facilities"]["trading_posts"][0]
-        syn_flags = _collect_stage1_syn_flags([mantra, taraxacum, orchid_alt])
+        syn_flags = collect_roster_partner_requirements([mantra, taraxacum, orchid_alt])
         teams = generate_room_teams_full(
             [mantra, taraxacum, orchid_alt],
             tp,
@@ -425,7 +424,7 @@ class FullBaseCCPowerTests(unittest.TestCase):
             plain_fac_fillers + [syn_pi, syn_cap],
             fac,
             tok_pi,
-            {},
+            EMPTY_PARTNER_REQUIREMENTS,
             max_candidates=10,
             config=self.cfg_252,
         )
@@ -439,7 +438,7 @@ class FullBaseCCPowerTests(unittest.TestCase):
             plain_tp_fillers + [syn_var_tp],
             tp,
             BaseTokens(full_base_active=True),
-            {},
+            EMPTY_PARTNER_REQUIREMENTS,
             max_candidates=10,
             config=self.cfg_252,
         )
