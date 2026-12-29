@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -144,6 +145,58 @@ TRADING_TAILORING_HIGH: frozenset[str] = frozenset({
     "trade_ord_wt&cost[012]",
 })
 
+TRADING_TIME_VARYING_BUFF_IDS: frozenset[str] = (
+    TRADING_TAILORING_SLIGHT
+    | TRADING_TAILORING_HIGH
+    | frozenset({"trade_ord_limit_diff[000]", "trade_ord_limit_count[000]"})
+)
+
+_RE_ALTER_CHAR_ID = re.compile(r"^char_10\d\d_")
+
+
+def is_alter_operator(char_id: str) -> bool:
+    """Return True if char_id belongs to an Alternate (Alter) operator."""
+    return bool(_RE_ALTER_CHAR_ID.match(char_id))
+
+
+def is_cc_smiley_skill(buff_id: str) -> bool:
+    """Return True if buff_id is a Control Center '-0.05 MD in CC' skill propagated by Młynar E2."""
+    return buff_id.startswith("control_mp_cost[")
+
+
+def reception_operator_innate_pct(rarity: int, elite: int) -> float:
+    """Return an operator's innate Reception Room clue speed bonus (%): 5% + rarity + elite."""
+    if rarity >= 6:
+        rarity_bonus = 5.0
+    elif rarity == 5:
+        rarity_bonus = 4.0
+    elif rarity == 4:
+        rarity_bonus = 2.0
+    else:
+        rarity_bonus = 0.0
+    if elite >= 2:
+        elite_bonus = 16.0
+    elif elite == 1:
+        elite_bonus = 8.0
+    else:
+        elite_bonus = 0.0
+    return 5.0 + rarity_bonus + elite_bonus
+
+
+def reception_room_and_ambience_pct(reception_level: int, total_dorm_levels: int) -> float:
+    """Return Reception Room level bonus (+7/9/11%) plus base total ambience bonus (+0/5/10/15%)."""
+    level_bonus = {1: 7.0, 2: 9.0, 3: 11.0}.get(reception_level, 7.0)
+    total_ambience = 1000 * max(0, total_dorm_levels)
+    if total_ambience >= 4000:
+        ambience_bonus = 15.0
+    elif total_ambience >= 3000:
+        ambience_bonus = 10.0
+    elif total_ambience >= 2000:
+        ambience_bonus = 5.0
+    else:
+        ambience_bonus = 0.0
+    return level_bonus + ambience_bonus
+
 
 # Exact Arknights RIIC facility & operator group constants (verified from game data)
 OPERATION_PLATFORM_NAMES: frozenset[str] = frozenset({
@@ -234,12 +287,15 @@ class BaseTokens:
     cc_kjerag_tp_limit: int = 0
     cc_kjerag_3op_tp_eff: float = 0.0
     cc_hoederer_tp_limit: int = 0
+    cc_innate_drain_mod: float = 0.0
     cc_other_room_drain_mod: float = 0.0
+    cc_support_room_drain_mod: float = 0.0
     cc_dorm_all_rec: float = 0.0
     cc_dorm_elite_rec: float = 0.0
     cc_hire_speed_pct: float = 0.0
     cc_saileach_hire_active: bool = False
     cc_clue_speed_pct: float = 0.0
+    cc_ines_clue_speed_pct: float = 0.0
     office_clue_speed_pct: float = 0.0
     wild_mane_fac_eff: float = 0.0
 
@@ -263,6 +319,7 @@ class BaseTokens:
     sui_non_dorm: int = 0
     abyssal_in_base: int = 0
     abyssal_non_dorm: int = 0
+    abyssal_in_facs: int = 0
     total_dorm_levels: int = 0
     dorm_operators_count: int = 0
     reception_level: int = 0
@@ -274,6 +331,7 @@ class BaseTokens:
     # Active flags
     full_base_active: bool = False
     gladiia_cc_active: bool = False
+    gladiia_cc_rate: float = 0.0
     fiammetta_in_dorm: bool = False
     ebenholz_converts_pi: bool = False
     logos_in_training: bool = False
@@ -381,7 +439,7 @@ def parse_control_skill(sk: ActiveSkill) -> ControlSkillInfo:
         cc_all_drain_mod = -0.05
         special_tag = "dusk_wp"
     elif bid == "control_mp_cost&bd2[000]":
-        self_drain_mod = -0.5
+        self_drain_mod = 0.5
         special_tag = "dusk_pi"
     elif bid == "control_mp_cost&faction[990]":
         special_tag = "rainbow_cc_rec"
@@ -518,6 +576,8 @@ def parse_power_skill(sk: ActiveSkill) -> PowerSkillInfo:
     elif bid == "power_rec_spd&addition[001]":
         special_tag = "spuria_drone_ramp"
         drone_pct = 0.0
+    elif bid == "power_rec_rhine[000]":
+        special_tag = "muelsyse_rhine"
     else:
         m = _RE_MORALE_CONSUMED.search(desc)
         if m:
@@ -608,6 +668,7 @@ def parse_reception_skill(sk: ActiveSkill) -> ReceptionSkillInfo:
         special_tag = "chen_alter_wp"
     elif bid == "meet_spd_hast[000]":
         special_tag = "ines_ramp"
+        clue_pct = 0.0
     elif bid in ("meet_spd&sami[100]", "meet_spd&sami[110]"):
         special_tag = "surfer_blacksteel"
     elif bid == "meet_spd&sami[000]":
@@ -793,26 +854,32 @@ def time_avg_linear_ramp(
     step_eff: float,
     max_eff: float,
     duration_hours: float,
+    prior_hours: float = 0.0,
 ) -> float:
-    """Compute time-averaged efficiency over [0, duration_hours] for hourly step skills.
+    """Compute time-averaged efficiency over [prior_hours, prior_hours + duration_hours] for hourly step skills.
 
     During hour k (1-indexed, t in [k-1, k)), efficiency is min(max_eff, start_eff + (k-1)*step_eff).
     """
     if duration_hours <= 0:
-        return start_eff
-    elapsed = 0.0
+        hour_idx = int(math.floor(max(0.0, prior_hours)))
+        return min(max_eff, start_eff + hour_idx * step_eff)
+    t0 = max(0.0, prior_hours)
+    t1 = t0 + duration_hours
+    bps: list[float] = [t0]
+    first_int = int(math.floor(t0)) + 1
+    last_int = int(math.ceil(t1))
+    for h in range(first_int, last_int):
+        fh = float(h)
+        if t0 < fh < t1:
+            bps.append(fh)
+    bps.append(t1)
     weighted = 0.0
-    hour_idx = 0
-    while elapsed < duration_hours - 1e-9:
-        chunk = min(1.0, duration_hours - elapsed)
+    for a, b in zip(bps, bps[1:]):
+        if b - a <= 1e-12:
+            continue
+        hour_idx = int(math.floor(0.5 * (a + b)))
         eff = min(max_eff, start_eff + hour_idx * step_eff)
-        weighted += chunk * eff
-        elapsed += chunk
-        hour_idx += 1
-        if eff >= max_eff and elapsed < duration_hours - 1e-9:
-            rem = duration_hours - elapsed
-            weighted += rem * max_eff
-            break
+        weighted += (b - a) * eff
     return weighted / duration_hours
 
 
@@ -820,30 +887,65 @@ def time_avg_totter_efficiency(
     drain_per_hour: float,
     duration_hours: float,
     has_blizzard_outside: bool,
+    start_morale_lost: float = 0.0,
 ) -> float:
     """Compute time-averaged efficiency for Totter's Blurry Vision (+Blizzard Outside).
 
     Blurry Vision: +30% - 5% * floor(morale_lost / 4).
     Blizzard Outside (E2): +10% when morale_lost > 12.
     """
-    if duration_hours <= 0:
-        return 30.0
-    if drain_per_hour <= 1e-9:
-        return 30.0
+    s_lost = max(0.0, start_morale_lost)
+    if duration_hours <= 0 or drain_per_hour <= 1e-9:
+        eff = 30.0 - 5.0 * int(s_lost // 4.0)
+        if has_blizzard_outside and s_lost > 12.0:
+            eff += 10.0
+        return eff
 
     # Breakpoints occur whenever morale_lost crosses 4, 8, 12, 16, 20, 24.
     breakpoints = [0.0]
     for m in (4.0, 8.0, 12.0, 16.0, 20.0, 24.0):
-        t = m / drain_per_hour
+        t = (m - s_lost) / drain_per_hour
         if 0.0 < t < duration_hours:
             breakpoints.append(t)
     breakpoints.append(duration_hours)
 
     weighted = 0.0
     for a, b in zip(breakpoints, breakpoints[1:]):
-        mid_morale = 0.5 * (a + b) * drain_per_hour
+        mid_morale = s_lost + 0.5 * (a + b) * drain_per_hour
         eff = 30.0 - 5.0 * int(mid_morale // 4.0)
         if has_blizzard_outside and mid_morale > 12.0:
             eff += 10.0
         weighted += (b - a) * eff
+    return weighted / duration_hours
+
+
+def time_avg_jaye_e0_bonus(
+    base_eff_pct: float,
+    order_limit: int,
+    exp_base_hours: float,
+    duration_hours: float,
+) -> float:
+    """Compute time-averaged E0 Jaye efficiency bonus (+4% per vacant order slot) over [0, duration_hours].
+
+    Models order accumulation starting from an empty queue (k = 0 orders queued)
+    with no intermediate collection during the shift.
+    """
+    if order_limit <= 0:
+        return 0.0
+    if duration_hours <= 0 or exp_base_hours <= 0:
+        return 4.0 * float(order_limit)
+
+    elapsed = 0.0
+    weighted = 0.0
+    k = 0
+    while elapsed < duration_hours - 1e-9:
+        if k >= order_limit:
+            break
+        bonus_k = 4.0 * float(order_limit - k)
+        mult_k = max(0.1, 1.0 + (base_eff_pct + bonus_k) / 100.0)
+        dt_k = exp_base_hours / mult_k
+        chunk = min(dt_k, duration_hours - elapsed)
+        weighted += chunk * bonus_k
+        elapsed += chunk
+        k += 1
     return weighted / duration_hours

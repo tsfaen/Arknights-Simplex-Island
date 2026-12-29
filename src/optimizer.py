@@ -16,7 +16,13 @@ from src.evaluator import (
     evaluate_two_shift_schedule,
 )
 from src.roster import OwnedOperator
-from src.skills import BaseContext, ROOM_DRAIN_MODS, SELF_DRAIN_MODS, skill_applies_to_product
+from src.skills import (
+    BaseContext,
+    ROOM_DRAIN_MODS,
+    SELF_DRAIN_MODS,
+    TRADING_TIME_VARYING_BUFF_IDS,
+    skill_applies_to_product,
+)
 
 SPECIAL_BUFF_PREFIXES: tuple[str, ...] = (
     "trade_ord_law",
@@ -63,7 +69,7 @@ TIME_VARYING_BUFF_IDS: frozenset[str] = frozenset({
     "manu_prod_spd_addition[041]",
     "manu_prod_spd_addition[100]",
     "manu_prod_spd_reduce[000]",
-})
+}) | TRADING_TIME_VARYING_BUFF_IDS
 
 DEFAULT_FOCUS_PRESETS: dict[str, dict[str, float]] = {
     "parity": {
@@ -123,8 +129,8 @@ class TeamCandidate:
     gold_line_delta_gold_cons: float = 0.0
     ines_delta_lmd: float = 0.0
     ines_delta_gold_cons: float = 0.0
-    ines_or_w_delta_lmd: float = 0.0
-    ines_or_w_delta_gold_cons: float = 0.0
+    w_delta_lmd: float = 0.0
+    w_delta_gold_cons: float = 0.0
     ulpianus_delta_lmd: float = 0.0
     ulpianus_delta_gold_cons: float = 0.0
     vigil_delta_lmd: float = 0.0
@@ -142,7 +148,7 @@ class TeamCandidate:
             or self.zima_gummy_delta_exp > 0
             or self.gold_line_delta_lmd > 0
             or self.ines_delta_lmd > 0
-            or self.ines_or_w_delta_lmd > 0
+            or self.w_delta_lmd > 0
             or self.ulpianus_delta_lmd > 0
             or self.vigil_delta_lmd > 0
         )
@@ -225,7 +231,7 @@ def _is_special_operator(
 ) -> bool:
     if room_type == "TRADING":
         if (
-            (op.name == "Exusiai" and syn_flags["need_exusiai"])
+            (op.name in ("Exusiai", "Exusiai the New Covenant") and syn_flags["need_exusiai"])
             or (op.name == "Texas" and syn_flags["need_texas"])
             or (op.name == "Lappland" and syn_flags["need_lappland"])
             or (op.name == "Vigil" and syn_flags["need_vigil"])
@@ -369,9 +375,13 @@ def _evaluate_team_candidate(
     )
 
     if room_type == "TRADING":
-        ev: RoomEvaluation = evaluate_trading_post(facility, combo, local_ctx, config)
+        ev: RoomEvaluation = evaluate_trading_post(facility, combo, local_ctx, config, duration_hours=duration_hours)
         primary_val = float(weights["trading_lmd"]) * ev.lmd_per_hour
-        has_tv = False
+        has_tv = any(
+            sk.buff_id in TRADING_TIME_VARYING_BUFF_IDS
+            for op in combo
+            for sk in op.trading_skills
+        )
     else:
         ev = evaluate_factory(facility, combo, local_ctx, config, duration_hours=duration_hours)
         if ev.product == "F_GOLD":
@@ -390,8 +400,8 @@ def _evaluate_team_candidate(
     gold_line_delta_gold = 0.0
     ines_delta_lmd = 0.0
     ines_delta_gold = 0.0
-    ines_or_w_delta_lmd = 0.0
-    ines_or_w_delta_gold = 0.0
+    w_delta_lmd = 0.0
+    w_delta_gold = 0.0
     ulpianus_delta_lmd = 0.0
     ulpianus_delta_gold = 0.0
     vigil_delta_lmd = 0.0
@@ -414,7 +424,7 @@ def _evaluate_team_candidate(
                 total_gold_production_lines=base_ctx.total_gold_production_lines + 2,
                 avg_orders_queued=base_ctx.avg_orders_queued,
             )
-            ev_gl = evaluate_trading_post(facility, combo, ctx_gl, config)
+            ev_gl = evaluate_trading_post(facility, combo, ctx_gl, config, duration_hours=duration_hours)
             gold_line_delta_lmd = max(0.0, ev_gl.lmd_per_hour - ev.lmd_per_hour)
             gold_line_delta_gold = max(0.0, ev_gl.gold_consumed_per_hour - ev.gold_consumed_per_hour)
 
@@ -431,16 +441,16 @@ def _evaluate_team_candidate(
                 total_gold_production_lines=local_ctx.total_gold_production_lines,
                 avg_orders_queued=local_ctx.avg_orders_queued,
             )
-            ev_p = evaluate_trading_post(facility, combo, ctx_p, config)
+            ev_p = evaluate_trading_post(facility, combo, ctx_p, config, duration_hours=duration_hours)
             return (
                 max(0.0, ev_p.lmd_per_hour - ev.lmd_per_hour),
                 max(0.0, ev_p.gold_consumed_per_hour - ev.gold_consumed_per_hour),
             )
 
-        if "trade_ord_par&per[000]" in skill_ids and "Ines" not in combo_names:
+        if (skill_ids & {"trade_ord_par&per[000]", "trade_ord_par&per[001]"}) and "Ines" not in combo_names:
             ines_delta_lmd, ines_delta_gold = _partner_delta(frozenset({"Ines"}))
-        if "trade_ord_par&per[001]" in skill_ids and not (combo_names & {"Ines", "W"}):
-            ines_or_w_delta_lmd, ines_or_w_delta_gold = _partner_delta(frozenset({"Ines"}))
+        if "trade_ord_par&per[001]" in skill_ids and "W" not in combo_names:
+            w_delta_lmd, w_delta_gold = _partner_delta(frozenset({"W"}))
         if (skill_ids & {"trade_ord_spd_ext[000]", "trade_ord_spd_ext[001]"}) and "Ulpianus" not in combo_names:
             ulpianus_delta_lmd, ulpianus_delta_gold = _partner_delta(frozenset({"Ulpianus"}))
         if (skill_ids & {"trade_ord_spd_ext[020]", "trade_ord_spd_ext[021]"}) and "Vigil" not in combo_names:
@@ -485,8 +495,8 @@ def _evaluate_team_candidate(
         gold_line_delta_gold_cons=gold_line_delta_gold,
         ines_delta_lmd=ines_delta_lmd,
         ines_delta_gold_cons=ines_delta_gold,
-        ines_or_w_delta_lmd=ines_or_w_delta_lmd,
-        ines_or_w_delta_gold_cons=ines_or_w_delta_gold,
+        w_delta_lmd=w_delta_lmd,
+        w_delta_gold_cons=w_delta_gold,
         ulpianus_delta_lmd=ulpianus_delta_lmd,
         ulpianus_delta_gold_cons=ulpianus_delta_gold,
         vigil_delta_lmd=vigil_delta_lmd,
@@ -605,7 +615,7 @@ def reevaluate_teams_for_duration(
     duration_hours: float,
 ) -> list[TeamCandidate]:
     """Cheaply re-evaluate only time-varying teams at exact shift duration (e.g. T_A or T_B)."""
-    if facility["room_type"] == "TRADING" or not any(t.has_time_varying for t in teams):
+    if not any(t.has_time_varying for t in teams):
         return teams
     clean_ctx = _clean_base_context(config)
     updated: list[TeamCandidate] = []
@@ -623,6 +633,8 @@ def _add_shift_cross_room_terms(
     room_vars: dict[str, list[tuple[TeamCandidate, Any]]],
     tpl_by_key: dict[str, RoomTemplate],
     shift_weight: float,
+    extra_stationed_vars: dict[str, list[Any]] | None = None,
+    locked_stationed_names: frozenset[str] = frozenset(),
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Create exact linear indicator expressions for cross-room buffs in one shift."""
     lmd_terms: list[Any] = []
@@ -638,19 +650,25 @@ def _add_shift_cross_room_terms(
             solver.Add(v >= mv)
         return v
 
+    extra = extra_stationed_vars or {}
     tp_keys = {k for k, tpl in tpl_by_key.items() if tpl.representative["room_type"] == "TRADING"}
     gummy_tp_vars = [x for k in tp_keys if k in room_vars for t, x in room_vars[k] if t.has_gummy]
-    ines_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_ines]
-    w_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_w]
-    ulp_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_ulpianus]
-    vigil_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_vigil]
+    ines_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_ines] + list(extra.get("Ines", ()))
+    w_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_w] + list(extra.get("W", ()))
+    ulp_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_ulpianus] + list(extra.get("Ulpianus", ()))
+    vigil_vars = [x for pairs in room_vars.values() for t, x in pairs if t.has_vigil] + list(extra.get("Vigil", ()))
     extra_gl_vars = [x for k in tp_keys if k in room_vars for t, x in room_vars[k] if t.adds_two_gold_lines]
 
+    ines_locked = "Ines" in locked_stationed_names
+    w_locked = "W" in locked_stationed_names
+    ulp_locked = "Ulpianus" in locked_stationed_names
+    vigil_locked = "Vigil" in locked_stationed_names
+
     pres_gummy = _make_presence_var("gummy", gummy_tp_vars)
-    pres_ines = _make_presence_var("ines", ines_vars)
-    pres_ines_or_w = _make_presence_var("ines_or_w", ines_vars + w_vars)
-    pres_ulp = _make_presence_var("ulp", ulp_vars)
-    pres_vigil = _make_presence_var("vigil", vigil_vars)
+    pres_ines = None if ines_locked else _make_presence_var("ines", ines_vars)
+    pres_w = None if w_locked else _make_presence_var("w", w_vars)
+    pres_ulp = None if ulp_locked else _make_presence_var("ulp", ulp_vars)
+    pres_vigil = None if vigil_locked else _make_presence_var("vigil", vigil_vars)
     pres_extra_gl = _make_presence_var("extra_gl", extra_gl_vars)
 
     def _add_pair_bonus(
@@ -660,8 +678,17 @@ def _add_shift_cross_room_terms(
         lmd_delta: float = 0.0,
         gold_delta: float = 0.0,
         exp_delta: float = 0.0,
+        is_locked: bool = False,
     ) -> None:
-        if pres_var is None or (lmd_delta <= 0 and gold_delta <= 0 and exp_delta <= 0):
+        if (not is_locked and pres_var is None) or (lmd_delta <= 0 and gold_delta <= 0 and exp_delta <= 0):
+            return
+        if is_locked:
+            if lmd_delta > 0:
+                lmd_terms.append((shift_weight * lmd_delta) * team_var)
+            if gold_delta > 0:
+                gold_cons_terms.append((shift_weight * gold_delta) * team_var)
+            if exp_delta > 0:
+                exp_terms.append((shift_weight * exp_delta) * team_var)
             return
         bv = solver.BoolVar(f"{shift_tag}_x_{tag}")
         solver.Add(bv <= team_var)
@@ -694,14 +721,16 @@ def _add_shift_cross_room_terms(
                     pres_ines,
                     lmd_delta=t.ines_delta_lmd,
                     gold_delta=t.ines_delta_gold_cons,
+                    is_locked=ines_locked,
                 )
-            if t.ines_or_w_delta_lmd > 0 or t.ines_or_w_delta_gold_cons > 0:
+            if t.w_delta_lmd > 0 or t.w_delta_gold_cons > 0:
                 _add_pair_bonus(
-                    f"iw_{k}_{idx_counter}",
+                    f"w_{k}_{idx_counter}",
                     x,
-                    pres_ines_or_w,
-                    lmd_delta=t.ines_or_w_delta_lmd,
-                    gold_delta=t.ines_or_w_delta_gold_cons,
+                    pres_w,
+                    lmd_delta=t.w_delta_lmd,
+                    gold_delta=t.w_delta_gold_cons,
+                    is_locked=w_locked,
                 )
             if t.ulpianus_delta_lmd > 0 or t.ulpianus_delta_gold_cons > 0:
                 _add_pair_bonus(
@@ -710,6 +739,7 @@ def _add_shift_cross_room_terms(
                     pres_ulp,
                     lmd_delta=t.ulpianus_delta_lmd,
                     gold_delta=t.ulpianus_delta_gold_cons,
+                    is_locked=ulp_locked,
                 )
             if t.vigil_delta_lmd > 0 or t.vigil_delta_gold_cons > 0:
                 _add_pair_bonus(
@@ -718,6 +748,7 @@ def _add_shift_cross_room_terms(
                     pres_vigil,
                     lmd_delta=t.vigil_delta_lmd,
                     gold_delta=t.vigil_delta_gold_cons,
+                    is_locked=vigil_locked,
                 )
 
     return lmd_terms, gold_cons_terms, exp_terms

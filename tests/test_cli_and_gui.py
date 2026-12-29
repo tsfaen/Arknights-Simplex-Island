@@ -224,6 +224,42 @@ class CliAndGuiHelperTests(unittest.TestCase):
         self.assertIn("schedule=3x12h", rep_c3)
         self.assertIn("10-Cycle Check", rep_c3)
         self.assertIn("Shift 3", rep_c3)
+        self.assertNotIn("value_drones=on", rep_c3)
+
+        from src.evaluator import compute_drone_value
+        dval = compute_drone_value(cfg_fb, focus="parity", gold_mode="uncapped")
+        rep_c3_dv = gui_app.build_cyclic_text_report(
+            "test", len(self.owned_ops), ev_c3, cfg_fb, "uncapped", drone_lmd_value=dval
+        )
+        self.assertIn("value_drones=on", rep_c3_dv)
+
+        out_off = self.tmp_path / "dv_off.json"
+        out_on = self.tmp_path / "dv_on.json"
+        rc_off = optimize_base.main([
+            "--roster", str(self.roster_csv),
+            "--scope", "full_base",
+            "--schedule", "3x12h",
+            "--tp-levels", "2", "--gold-levels", "2", "--exp-levels", "2",
+            "--power-levels", "3", "--dorm-levels", "1,1,1,1",
+            "--output", str(out_off),
+        ])
+        rc_on = optimize_base.main([
+            "--roster", str(self.roster_csv),
+            "--scope", "full_base",
+            "--schedule", "3x12h",
+            "--tp-levels", "2", "--gold-levels", "2", "--exp-levels", "2",
+            "--power-levels", "3", "--dorm-levels", "1,1,1,1",
+            "--value-drones",
+            "--output", str(out_on),
+        ])
+        self.assertEqual(rc_off, 0)
+        self.assertEqual(rc_on, 0)
+        d_off = json.loads(out_off.read_text(encoding="utf-8"))
+        d_on = json.loads(out_on.read_text(encoding="utf-8"))
+        self.assertFalse(d_off["value_drones"])
+        self.assertEqual(d_off["drone_lmd_value"], 0.0)
+        self.assertTrue(d_on["value_drones"])
+        self.assertGreater(d_on["drone_lmd_value"], 0.0)
 
     def test_profile_store_save_lookup_sync_and_delete(self) -> None:
         self.assertEqual(derive_profile_name("https://krooster.com/u/Dokutah/"), "Dokutah")

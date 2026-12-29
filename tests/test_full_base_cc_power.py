@@ -231,8 +231,9 @@ class FullBaseCCPowerTests(unittest.TestCase):
         )
         ev = optimize_two_shifts_stage1(roster, cfg, mode="cycle_avg")
         self.assertTrue(ev.steady_state_feasible)
-        self.assertAlmostEqual(ev.shift_a.tokens.cc_other_room_drain_mod, -0.20)
-        self.assertGreater(ev.shift_a_hours, 26.7)
+        self.assertAlmostEqual(ev.shift_a.tokens.cc_innate_drain_mod, -0.25)
+        self.assertAlmostEqual(ev.shift_a.tokens.cc_other_room_drain_mod, -0.10)
+        self.assertGreater(ev.shift_a_hours, 36.0)
 
     def test_multiple_automation_operators_stack_order_independently(self) -> None:
         weedy = _make_op(self.db, "Weedy")
@@ -251,16 +252,16 @@ class FullBaseCCPowerTests(unittest.TestCase):
             total_gold_production_lines=2,
             tokens=BaseTokens(full_base_active=True, effective_power_plants=5),
         )
-        # Weedy (15%/PP) + Passenger (5%/PP) at eff_pp=5 -> 100% regardless of tuple order
-        self.assertAlmostEqual(evaluate_factory(fac, (weedy, passenger), ctx, self.cfg_243).efficiency_pct, 100.0)
-        self.assertAlmostEqual(evaluate_factory(fac, (passenger, weedy), ctx, self.cfg_243).efficiency_pct, 100.0)
-        # Adding Purestream (+20%/TP * 2 = +40%) -> 140% regardless of tuple order
+        # Weedy (15%/PP) + Passenger (5%/PP) at eff_pp=5 + 2% innate -> 102% regardless of tuple order
+        self.assertAlmostEqual(evaluate_factory(fac, (weedy, passenger), ctx, self.cfg_243).efficiency_pct, 102.0)
+        self.assertAlmostEqual(evaluate_factory(fac, (passenger, weedy), ctx, self.cfg_243).efficiency_pct, 102.0)
+        # Adding Purestream (+20%/TP * 2 = +40%) + 3% innate -> 143% regardless of tuple order
         for combo in (
             (weedy, passenger, purestream),
             (passenger, weedy, purestream),
             (purestream, passenger, weedy),
         ):
-            self.assertAlmostEqual(evaluate_factory(fac, combo, ctx, self.cfg_243).efficiency_pct, 140.0)
+            self.assertAlmostEqual(evaluate_factory(fac, combo, ctx, self.cfg_243).efficiency_pct, 143.0)
 
     def test_evaluate_power_plant_room_metrics_match_tokens(self) -> None:
         greyy_alt = _make_op(self.db, "Greyy the Lightningbearer")
@@ -269,20 +270,20 @@ class FullBaseCCPowerTests(unittest.TestCase):
         kaltsit = _make_op(self.db, "Kal'tsit")
 
         ev_252 = evaluate_full_shift({"power_1": (greyy_alt,), "power_2": (spuria,)}, self.cfg_252, duration_hours=24.0)
-        # 2-5-2 max drone cap = 200 -> Greyy alt +20%; Spuria 24h avg of 15->20 ramp = 19.375%
-        self.assertAlmostEqual(ev_252.rooms["power_1"].efficiency_pct, 20.0)
-        self.assertAlmostEqual(ev_252.rooms["power_2"].efficiency_pct, 19.375)
-        self.assertAlmostEqual(ev_252.tokens.drone_speed_bonus_pct, 39.375)
+        # EN max drone cap = 235 -> Greyy alt +23% +5% innate = 28%; Spuria 24h avg = 19.375% +5% innate = 24.375%
+        self.assertAlmostEqual(ev_252.rooms["power_1"].efficiency_pct, 28.0)
+        self.assertAlmostEqual(ev_252.rooms["power_2"].efficiency_pct, 24.375)
+        self.assertAlmostEqual(ev_252.tokens.drone_speed_bonus_pct, 52.375)
 
         ev_243 = evaluate_full_shift(
             {"control": (kaltsit,), "power_1": (greyy_alt,), "power_2": (friston,)},
             self.cfg_243,
             duration_hours=24.0,
         )
-        # 2-4-3 max drone cap = 250 -> Greyy alt +25%; Friston +10% +5% (Kal'tsit) = 15%
-        self.assertAlmostEqual(ev_243.rooms["power_1"].efficiency_pct, 25.0)
-        self.assertAlmostEqual(ev_243.rooms["power_2"].efficiency_pct, 15.0)
-        self.assertAlmostEqual(ev_243.tokens.drone_speed_bonus_pct, 40.0)
+        # EN max drone cap = 235 -> Greyy alt +23% +5% innate = 28%; Friston +10% +5% (Kal'tsit) +5% innate = 20%
+        self.assertAlmostEqual(ev_243.rooms["power_1"].efficiency_pct, 28.0)
+        self.assertAlmostEqual(ev_243.rooms["power_2"].efficiency_pct, 20.0)
+        self.assertAlmostEqual(ev_243.tokens.drone_speed_bonus_pct, 48.0)
 
     def test_global_cc_fallback_and_team_candidate_tag_counts(self) -> None:
         # Global CC fallback without Swire/Amiya/Kal'tsit (include 2 Power fillers so CC ops stay in CC)
@@ -314,7 +315,7 @@ class FullBaseCCPowerTests(unittest.TestCase):
             regime_sui_facs=1,
         )
         self.assertEqual(len(teams), 1)
-        # Mantra: 25% + 2%*(2+1 elite)=31%; Taraxacum (group=''): 20% + 4%*(1 sui)=24%; Orchid alt: 20%*1=20% -> 75%
+        # Mantra: 25% + 2%*(2+1 elite)=31%; Taraxacum: 20% + 4%*(1 sui)=24%; Orchid alt: 20%*1=20%; +3% innate -> 78%
         ev_direct = evaluate_full_shift(
             {
                 "control": (_make_op(self.db, "Rosmontis"), _make_op(self.db, "Ling")),
@@ -323,7 +324,7 @@ class FullBaseCCPowerTests(unittest.TestCase):
             },
             self.cfg_252,
         )
-        self.assertAlmostEqual(ev_direct.rooms["tp_1"].efficiency_pct, 75.0)
+        self.assertAlmostEqual(ev_direct.rooms["tp_1"].efficiency_pct, 78.0)
         self.assertAlmostEqual(teams[0].lmd_per_hour, ev_direct.rooms["tp_1"].lmd_per_hour, places=3)
 
     def test_data_driven_special_candidate_detection_no_name_list(self) -> None:

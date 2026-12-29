@@ -16,6 +16,7 @@ from src.evaluator import (
     FullTwoShiftEvaluation,
     ShiftEvaluation,
     TwoShiftEvaluation,
+    compute_drone_value,
 )
 from src.full_base_optimizer import optimize_two_shifts_stage2
 from src.layout import (
@@ -248,6 +249,7 @@ def _full_eval_to_dict(
     ev: FullTwoShiftEvaluation,
     config: dict[str, Any],
     focus: str = "parity",
+    drone_lmd_value: float = 0.0,
 ) -> dict[str, Any]:
     all_facs = _ordered_full_facilities(config)
     return {
@@ -256,6 +258,8 @@ def _full_eval_to_dict(
         "layout": format_layout_summary(config),
         "power": config.get("power"),
         "focus": focus,
+        "value_drones": drone_lmd_value > 0.0,
+        "drone_lmd_value": round(drone_lmd_value, 3),
         "timing": {
             "shift_a_hours": round(ev.shift_a_hours, 3),
             "shift_b_hours": round(ev.shift_b_hours, 3),
@@ -290,6 +294,7 @@ def _cyclic_eval_to_dict(
     ev: FullCyclicEvaluation,
     config: dict[str, Any],
     focus: str = "parity",
+    drone_lmd_value: float = 0.0,
 ) -> dict[str, Any]:
     all_facs = _ordered_full_facilities(config)
     return {
@@ -298,6 +303,8 @@ def _cyclic_eval_to_dict(
         "layout": format_layout_summary(config),
         "power": config.get("power"),
         "focus": focus,
+        "value_drones": drone_lmd_value > 0.0,
+        "drone_lmd_value": round(drone_lmd_value, 3),
         "timing": {
             "num_shifts": ev.num_shifts,
             "shift_hours": round(ev.shift_hours, 3),
@@ -327,11 +334,12 @@ def _serialize_any_eval(
     ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation,
     config: dict[str, Any],
     focus: str = "parity",
+    drone_lmd_value: float = 0.0,
 ) -> dict[str, Any]:
     if isinstance(ev, FullCyclicEvaluation):
-        return _cyclic_eval_to_dict(ev, config, focus=focus)
+        return _cyclic_eval_to_dict(ev, config, focus=focus, drone_lmd_value=drone_lmd_value)
     if isinstance(ev, FullTwoShiftEvaluation):
-        return _full_eval_to_dict(ev, config, focus=focus)
+        return _full_eval_to_dict(ev, config, focus=focus, drone_lmd_value=drone_lmd_value)
     return _eval_to_dict(ev, config, focus=focus)
 
 
@@ -390,6 +398,12 @@ def main(argv: list[str] | None = None) -> int:
         choices=("parity", "gold", "exp"),
         default="parity",
         help="Production Focus: 'parity' (default 1:1), 'gold' (prioritize Pure Gold), or 'exp' (prioritize EXP).",
+    )
+    parser.add_argument(
+        "--value-drones",
+        action="store_true",
+        default=False,
+        help="Price Power Plant drones into the optimization objective (3 min = 0.05 hr of base production per drone; off by default).",
     )
     parser.add_argument("--dorm-recovery", type=float, help="Override dorm recovery rate (morale/hr).")
     parser.add_argument("--output", type=Path, help="Optional JSON path to save full optimization output.")
@@ -482,6 +496,13 @@ def main(argv: list[str] | None = None) -> int:
             sk_str = " ; ".join(f"[{s.room_type}] {s.buff_name}: {s.description}" for s in tf)
             print(f"  {op.name} (E{op.elite} Lv{op.level}): {sk_str}")
 
+    drone_val = (
+        compute_drone_value(config, focus=args.focus, gold_mode=args.gold_mode)
+        if (args.scope == "full_base" and args.value_drones)
+        else 0.0
+    )
+    drone_tag = f", value_drones=on ({drone_val:.2f}/drone)" if drone_val > 0.0 else ""
+
     if args.scope == "tp_factory":
         ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation = optimize_two_shifts(
             owned_ops, config, mode=args.mode, gold_mode=args.gold_mode, focus=args.focus
@@ -510,12 +531,12 @@ def main(argv: list[str] | None = None) -> int:
         _print_shift_table(f"Shift B (Run for {ev.shift_b_hours:.2f} hr)", ev.shift_b, config)
     elif args.schedule == "2shift":
         ev = optimize_two_shifts_stage2(
-            owned_ops, config, mode=args.mode, gold_mode=args.gold_mode, focus=args.focus
+            owned_ops, config, mode=args.mode, gold_mode=args.gold_mode, focus=args.focus, drone_lmd_value=drone_val
         )
         pwr = config["power"]
         print(
             f"\n=== {format_layout_summary(config)} Full-Base Two-Shift Summary "
-            f"(Power {pwr['power_used']}/{pwr['power_supply']}, mode={args.mode}, gold_mode={args.gold_mode}, focus={args.focus}) ==="
+            f"(Power {pwr['power_used']}/{pwr['power_supply']}, mode={args.mode}, gold_mode={args.gold_mode}, focus={args.focus}{drone_tag}) ==="
         )
         print(
             f"  Shift A duration : {ev.shift_a_hours:.2f} hr ({100.0 * ev.shift_a_hours / ev.cycle_hours:.1f}% of cycle) "
@@ -546,12 +567,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         shift_hours = 12.0 if args.schedule == "3x12h" else 8.0
         ev = optimize_cyclic_three_shifts(
-            owned_ops, config, shift_hours=shift_hours, gold_mode=args.gold_mode, focus=args.focus
+            owned_ops, config, shift_hours=shift_hours, gold_mode=args.gold_mode, focus=args.focus, drone_lmd_value=drone_val
         )
         pwr = config["power"]
         print(
             f"\n=== {format_layout_summary(config)} Cyclic 3×{int(shift_hours)}h Summary "
-            f"(Power {pwr['power_used']}/{pwr['power_supply']}, gold_mode={args.gold_mode}, focus={args.focus}) ==="
+            f"(Power {pwr['power_used']}/{pwr['power_supply']}, gold_mode={args.gold_mode}, focus={args.focus}{drone_tag}) ==="
         )
         print(
             f"  Cycle Structure  : {ev.num_shifts}×{ev.shift_hours:.0f}h ({ev.cycle_hours:.0f}h cycle) "
@@ -578,7 +599,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("w", encoding="utf-8") as f:
-            json.dump(_serialize_any_eval(ev, config, focus=args.focus), f, indent=2)
+            json.dump(_serialize_any_eval(ev, config, focus=args.focus, drone_lmd_value=drone_val), f, indent=2)
         print(f"\nSaved full JSON schedule to: {args.output}")
 
     return 0
