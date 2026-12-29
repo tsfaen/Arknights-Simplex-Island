@@ -258,8 +258,28 @@ class CliAndGuiHelperTests(unittest.TestCase):
         d_on = json.loads(out_on.read_text(encoding="utf-8"))
         self.assertFalse(d_off["value_drones"])
         self.assertEqual(d_off["drone_lmd_value"], 0.0)
+        self.assertFalse(d_off["auto_factory_split"])
         self.assertTrue(d_on["value_drones"])
         self.assertGreater(d_on["drone_lmd_value"], 0.0)
+        self.assertFalse(d_on["auto_factory_split"])
+
+        rep_c3_as = gui_app.build_cyclic_text_report(
+            "test", len(self.owned_ops), ev_c3, cfg_fb, "uncapped", auto_factory_split=True
+        )
+        self.assertIn("auto_factory_split=on", rep_c3_as)
+
+        out_as = self.tmp_path / "as_on.json"
+        rc_as = optimize_base.main([
+            "--roster", str(self.roster_csv),
+            "--scope", "tp_factory",
+            "--tp-levels", "2", "--gold-levels", "2", "--exp-levels", "2",
+            "--focus", "exp",
+            "--auto-factory-split",
+            "--output", str(out_as),
+        ])
+        self.assertEqual(rc_as, 0)
+        d_as = json.loads(out_as.read_text(encoding="utf-8"))
+        self.assertTrue(d_as["auto_factory_split"])
 
     def test_profile_store_save_lookup_sync_and_delete(self) -> None:
         self.assertEqual(derive_profile_name("https://krooster.com/u/Dokutah/"), "Dokutah")

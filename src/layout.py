@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from itertools import product
 from typing import Any
 
 from src.skills import (
@@ -294,3 +296,74 @@ def build_full_base_config(
     cfg["facilities"] = facs
     cfg["power"] = validate_base_power(cfg)
     return cfg
+
+
+def enumerate_factory_splits(factory_levels: list[int]) -> list[tuple[list[int], list[int]]]:
+    """Return every unique sorted (gold_levels, exp_levels) partition of factory_levels."""
+    if not factory_levels:
+        return [([], [])]
+    counts_map = Counter(int(lv) for lv in factory_levels)
+    for lv in counts_map:
+        if lv not in (1, 2, 3):
+            raise ValueError(f"Invalid facility level {lv}. Levels must be 1, 2, or 3.")
+    distinct_levels = sorted(counts_map.keys(), reverse=True)
+    ranges = [range(counts_map[lv] + 1) for lv in distinct_levels]
+    splits: list[tuple[list[int], list[int]]] = []
+    for g_counts in product(*ranges):
+        gold_lvs: list[int] = []
+        exp_lvs: list[int] = []
+        for lv, g_cnt in zip(distinct_levels, g_counts):
+            e_cnt = counts_map[lv] - g_cnt
+            gold_lvs.extend([lv] * g_cnt)
+            exp_lvs.extend([lv] * e_cnt)
+        splits.append((gold_lvs, exp_lvs))
+    splits.sort(key=lambda pair: (-len(pair[0]), tuple(pair[0]), tuple(pair[1])))
+    return splits
+
+
+def rebuild_config_with_factory_split(
+    config: dict[str, Any],
+    gold_levels: list[int],
+    exp_levels: list[int],
+) -> dict[str, Any]:
+    """Rebuild config with a new (gold_levels, exp_levels) partition, preserving all other rooms and settings."""
+    facs = config["facilities"]
+    tp_levels = [int(tp["level"]) for tp in facs.get("trading_posts", [])]
+    layout_name = config.get("layout_name")
+    morale = dict(config.get("morale", {}))
+    ignore_ext = config.get("ignore_external_facility_buffs", False)
+
+    if facs.get("control_center"):
+        power_levels = [int(p["level"]) for p in facs.get("power_plants", [])]
+        dorm_levels = [int(d["level"]) for d in facs.get("dormitories", [])]
+        office_level = int(facs["office"]["level"]) if facs.get("office") else 3
+        reception_level = int(facs["reception"]["level"]) if facs.get("reception") else 3
+        workshop_level = int(facs["workshop"]["level"]) if facs.get("workshop") else 3
+        training_level = int(facs["training"]["level"]) if facs.get("training") else 3
+        control_level = int(facs["control_center"]["level"])
+        new_cfg = build_full_base_config(
+            config,
+            tp_levels,
+            list(gold_levels),
+            list(exp_levels),
+            power_levels=power_levels,
+            dorm_levels=dorm_levels,
+            office_level=office_level,
+            reception_level=reception_level,
+            workshop_level=workshop_level,
+            training_level=training_level,
+            control_level=control_level,
+            layout_name=layout_name,
+        )
+    else:
+        new_cfg = build_layout_config(
+            config,
+            tp_levels,
+            list(gold_levels),
+            list(exp_levels),
+            layout_name=layout_name,
+        )
+
+    new_cfg["morale"] = morale
+    new_cfg["ignore_external_facility_buffs"] = ignore_ext
+    return new_cfg

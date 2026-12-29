@@ -31,6 +31,7 @@ from src.layout import (
 from src.optimizer import optimize_two_shifts
 from src.roster import OwnedOperator, generate_roster_template, load_roster
 from src.skills import DORM_RECOVERY_BY_LEVEL
+from src.split_optimizer import optimize_with_auto_factory_split
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = PROJECT_ROOT / "config" / "base_config.json"
@@ -187,6 +188,7 @@ def _eval_to_dict(
     ev: TwoShiftEvaluation,
     config: dict[str, Any],
     focus: str = "parity",
+    auto_factory_split: bool = False,
 ) -> dict[str, Any]:
     all_facs = list(config["facilities"]["trading_posts"]) + list(config["facilities"]["factories"])
 
@@ -205,6 +207,7 @@ def _eval_to_dict(
         "schedule": "2shift",
         "layout": format_layout_summary(config),
         "focus": focus,
+        "auto_factory_split": bool(auto_factory_split),
         "timing": {
             "shift_a_hours": round(ev.shift_a_hours, 3),
             "shift_b_hours": round(ev.shift_b_hours, 3),
@@ -257,6 +260,7 @@ def _full_eval_to_dict(
     config: dict[str, Any],
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
+    auto_factory_split: bool = False,
 ) -> dict[str, Any]:
     all_facs = _ordered_full_facilities(config)
     return {
@@ -265,6 +269,7 @@ def _full_eval_to_dict(
         "layout": format_layout_summary(config),
         "power": config.get("power"),
         "focus": focus,
+        "auto_factory_split": bool(auto_factory_split),
         "value_drones": drone_lmd_value > 0.0,
         "drone_lmd_value": round(drone_lmd_value, 3),
         "timing": {
@@ -304,6 +309,7 @@ def _cyclic_eval_to_dict(
     config: dict[str, Any],
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
+    auto_factory_split: bool = False,
 ) -> dict[str, Any]:
     all_facs = _ordered_full_facilities(config)
     return {
@@ -312,6 +318,7 @@ def _cyclic_eval_to_dict(
         "layout": format_layout_summary(config),
         "power": config.get("power"),
         "focus": focus,
+        "auto_factory_split": bool(auto_factory_split),
         "value_drones": drone_lmd_value > 0.0,
         "drone_lmd_value": round(drone_lmd_value, 3),
         "timing": {
@@ -346,12 +353,17 @@ def _serialize_any_eval(
     config: dict[str, Any],
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
+    auto_factory_split: bool = False,
 ) -> dict[str, Any]:
     if isinstance(ev, FullCyclicEvaluation):
-        return _cyclic_eval_to_dict(ev, config, focus=focus, drone_lmd_value=drone_lmd_value)
+        return _cyclic_eval_to_dict(
+            ev, config, focus=focus, drone_lmd_value=drone_lmd_value, auto_factory_split=auto_factory_split
+        )
     if isinstance(ev, FullTwoShiftEvaluation):
-        return _full_eval_to_dict(ev, config, focus=focus, drone_lmd_value=drone_lmd_value)
-    return _eval_to_dict(ev, config, focus=focus)
+        return _full_eval_to_dict(
+            ev, config, focus=focus, drone_lmd_value=drone_lmd_value, auto_factory_split=auto_factory_split
+        )
+    return _eval_to_dict(ev, config, focus=focus, auto_factory_split=auto_factory_split)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -415,6 +427,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         default=False,
         help="Price Power Plant drones into the optimization objective (3 min = 0.05 hr of base production per drone; off by default).",
+    )
+    parser.add_argument(
+        "--auto-factory-split",
+        action="store_true",
+        default=False,
+        help="Search all unique Gold/EXP assignments of your configured Factory levels to maximize the active objective (off by default).",
     )
     parser.add_argument("--dorm-recovery", type=float, help="Override dorm recovery rate (morale/hr).")
     parser.add_argument("--output", type=Path, help="Optional JSON path to save full optimization output.")
@@ -507,20 +525,48 @@ def main(argv: list[str] | None = None) -> int:
             sk_str = " ; ".join(f"[{s.room_type}] {s.buff_name}: {s.description}" for s in tf)
             print(f"  {op.name} (E{op.elite} Lv{op.level}): {sk_str}")
 
-    drone_val = (
-        compute_drone_value(config, focus=args.focus, gold_mode=args.gold_mode)
-        if (args.scope == "full_base" and args.value_drones)
-        else 0.0
-    )
+    split_res = None
+    if args.auto_factory_split:
+        split_res = optimize_with_auto_factory_split(
+            owned_ops,
+            config,
+            scope=args.scope,
+            schedule=args.schedule,
+            mode=args.mode,
+            gold_mode=args.gold_mode,
+            focus=args.focus,
+            value_drones=args.value_drones,
+        )
+        ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation = split_res.evaluation
+        config = split_res.config
+        drone_val = split_res.drone_lmd_value
+    else:
+        drone_val = (
+            compute_drone_value(config, focus=args.focus, gold_mode=args.gold_mode)
+            if (args.scope == "full_base" and args.value_drones)
+            else 0.0
+        )
+
     drone_tag = f", value_drones=on ({drone_val:.2f}/drone)" if drone_val > 0.0 else ""
+    split_tag = ", auto_factory_split=on" if args.auto_factory_split else ""
+
+    def _split_line() -> str:
+        if split_res is None:
+            return ""
+        g_s = ",".join(str(x) for x in split_res.chosen_split[0]) if split_res.chosen_split[0] else "none"
+        e_s = ",".join(str(x) for x in split_res.chosen_split[1]) if split_res.chosen_split[1] else "none"
+        return f"  Auto Factory Split: Gold [{g_s}] | EXP [{e_s}] (best of {split_res.tested_splits} unique splits)\n"
 
     if args.scope == "tp_factory":
-        ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation = optimize_two_shifts(
-            owned_ops, config, mode=args.mode, gold_mode=args.gold_mode, focus=args.focus
-        )
+        if split_res is None:
+            ev = optimize_two_shifts(
+                owned_ops, config, mode=args.mode, gold_mode=args.gold_mode, focus=args.focus
+            )
         print(
-            f"\n=== {format_layout_summary(config)} Two-Shift Summary (scope=tp_factory, mode={args.mode}, gold_mode={args.gold_mode}, focus={args.focus}) ==="
+            f"\n=== {format_layout_summary(config)} Two-Shift Summary (scope=tp_factory, mode={args.mode}, gold_mode={args.gold_mode}, focus={args.focus}{split_tag}) ==="
         )
+        if split_res is not None:
+            print(_split_line(), end="")
         print(
             f"  Shift A duration : {ev.shift_a_hours:.2f} hr ({100.0 * ev.shift_a_hours / ev.cycle_hours:.1f}% of cycle) "
             f"| Bottleneck: {', '.join(ev.bottleneck_operators_a) or 'None'}"
@@ -541,14 +587,17 @@ def main(argv: list[str] | None = None) -> int:
         _print_shift_table(f"Shift A (Run for {ev.shift_a_hours:.2f} hr)", ev.shift_a, config)
         _print_shift_table(f"Shift B (Run for {ev.shift_b_hours:.2f} hr)", ev.shift_b, config)
     elif args.schedule == "2shift":
-        ev = optimize_two_shifts_stage2(
-            owned_ops, config, mode=args.mode, gold_mode=args.gold_mode, focus=args.focus, drone_lmd_value=drone_val
-        )
+        if split_res is None:
+            ev = optimize_two_shifts_stage2(
+                owned_ops, config, mode=args.mode, gold_mode=args.gold_mode, focus=args.focus, drone_lmd_value=drone_val
+            )
         pwr = config["power"]
         print(
             f"\n=== {format_layout_summary(config)} Full-Base Two-Shift Summary "
-            f"(Power {pwr['power_used']}/{pwr['power_supply']}, mode={args.mode}, gold_mode={args.gold_mode}, focus={args.focus}{drone_tag}) ==="
+            f"(Power {pwr['power_used']}/{pwr['power_supply']}, mode={args.mode}, gold_mode={args.gold_mode}, focus={args.focus}{drone_tag}{split_tag}) ==="
         )
+        if split_res is not None:
+            print(_split_line(), end="")
         print(
             f"  Shift A duration : {ev.shift_a_hours:.2f} hr ({100.0 * ev.shift_a_hours / ev.cycle_hours:.1f}% of cycle) "
             f"| Bottleneck: {', '.join(ev.bottleneck_operators_a) or 'None'}"
@@ -582,14 +631,17 @@ def main(argv: list[str] | None = None) -> int:
         _print_full_shift_table(f"Shift B (Run for {ev.shift_b_hours:.2f} hr)", ev.shift_b, config)
     else:
         shift_hours = 12.0 if args.schedule == "3x12h" else 8.0
-        ev = optimize_cyclic_three_shifts(
-            owned_ops, config, shift_hours=shift_hours, gold_mode=args.gold_mode, focus=args.focus, drone_lmd_value=drone_val
-        )
+        if split_res is None:
+            ev = optimize_cyclic_three_shifts(
+                owned_ops, config, shift_hours=shift_hours, gold_mode=args.gold_mode, focus=args.focus, drone_lmd_value=drone_val
+            )
         pwr = config["power"]
         print(
             f"\n=== {format_layout_summary(config)} Cyclic 3×{int(shift_hours)}h Summary "
-            f"(Power {pwr['power_used']}/{pwr['power_supply']}, gold_mode={args.gold_mode}, focus={args.focus}{drone_tag}) ==="
+            f"(Power {pwr['power_used']}/{pwr['power_supply']}, gold_mode={args.gold_mode}, focus={args.focus}{drone_tag}{split_tag}) ==="
         )
+        if split_res is not None:
+            print(_split_line(), end="")
         print(
             f"  Cycle Structure  : {ev.num_shifts}×{ev.shift_hours:.0f}h ({ev.cycle_hours:.0f}h cycle) "
             f"| 10-Cycle Steady-State OK: {ev.steady_state_feasible} "
@@ -620,7 +672,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("w", encoding="utf-8") as f:
-            json.dump(_serialize_any_eval(ev, config, focus=args.focus, drone_lmd_value=drone_val), f, indent=2)
+            json.dump(
+                _serialize_any_eval(
+                    ev,
+                    config,
+                    focus=args.focus,
+                    drone_lmd_value=drone_val,
+                    auto_factory_split=args.auto_factory_split,
+                ),
+                f,
+                indent=2,
+            )
         print(f"\nSaved full JSON schedule to: {args.output}")
 
     return 0
