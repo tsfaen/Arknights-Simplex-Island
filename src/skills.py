@@ -332,6 +332,7 @@ class BaseTokens:
     full_base_active: bool = False
     gladiia_cc_active: bool = False
     gladiia_cc_rate: float = 0.0
+    has_chongyue_solitary: bool = False
     fiammetta_in_dorm: bool = False
     ebenholz_converts_pi: bool = False
     logos_in_training: bool = False

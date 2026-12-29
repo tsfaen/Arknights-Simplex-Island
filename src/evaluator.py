@@ -801,6 +801,7 @@ def build_full_base_context(
     cc_innate_drain_mod = -0.05 * len(cc_ops)
     cc_other_room_drain_mod = 0.0
     cc_support_room_drain_mod = 0.0
+    has_chongyue_solitary = False
     cc_dorm_all_rec = 0.0
     cc_dorm_elite_rec = 0.0
     cc_hire_speed_pct = 0.0
@@ -857,6 +858,7 @@ def build_full_base_context(
                 cc_other_room_drain_mod = min(cc_other_room_drain_mod, -0.05 * cc_smiley_count)
                 cc_support_room_drain_mod = min(cc_support_room_drain_mod, -(0.10 + 0.05 * cc_smiley_count))
             elif tag == "chongyue_solitary":
+                has_chongyue_solitary = True
                 val = -(0.05 + 0.05 * (worldly_plight // 20))
                 cc_other_room_drain_mod = min(cc_other_room_drain_mod, val)
                 cc_support_room_drain_mod = min(cc_support_room_drain_mod, val)
@@ -968,6 +970,7 @@ def build_full_base_context(
         drone_speed_bonus_pct=drone_speed_bonus_pct,
         full_base_active=True,
         gladiia_cc_active=(gladiia_cc_rate > 0.0),
+        has_chongyue_solitary=has_chongyue_solitary,
         gladiia_cc_rate=gladiia_cc_rate,
         fiammetta_in_dorm=fiammetta_in_dorm,
         ebenholz_converts_pi=ebenholz_converts_pi,

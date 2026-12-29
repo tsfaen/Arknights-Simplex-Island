@@ -1566,6 +1566,74 @@ class FullBaseSkillsTests(unittest.TestCase):
         self.assertFalse(reqs.matches_operator(saria, "MANUFACTURE", "F_EXP"))
         self.assertFalse(reqs.matches_operator(silence_alt, "MANUFACTURE", "F_GOLD"))
 
+    def test_regime_property_predicates_ignore_regime_name(self) -> None:
+        from src.full_base_optimizer import _evaluate_stage2_regime, _strip_unlocked_support
+
+        cfg = build_full_base_config(
+            self.base_config,
+            tp_levels=[3, 3],
+            gold_levels=[3, 3],
+            exp_levels=[3],
+            power_levels=[3, 3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        eunectes = _make_op(self.db, "Eunectes", elite=2)
+        pudding = _make_op(self.db, "Pudding", elite=2)
+        lancet = _make_op(self.db, "Lancet-2", elite=0)
+        friston = _make_op(self.db, "Friston-3", elite=0)
+        gnosis = _make_op(self.db, "Gnosis", elite=2)
+        chongyue = _make_op(self.db, "Chongyue", elite=2)
+
+        reg_eun = _evaluate_stage2_regime(
+            "custom_arbitrary_name_1",
+            (eunectes,),
+            {"power_1": (lancet,), "power_2": (friston,)},
+            (),
+            (),
+            [],
+            0,
+            cfg,
+        )
+        self.assertTrue(reg_eun.is_eunectes_automation)
+        self.assertFalse(reg_eun.is_clean_baseline)
+        stripped_eun = _strip_unlocked_support(reg_eun, [eunectes, lancet, friston], cfg, set())
+        kept_ids = {op.char_id for ops in stripped_eun.power_assignments.values() for op in ops}
+        self.assertIn(lancet.char_id, kept_ids)
+        self.assertIn(friston.char_id, kept_ids)
+
+        reg_pud = _evaluate_stage2_regime(
+            "custom_arbitrary_name_2",
+            (pudding,),
+            {"power_1": (lancet,), "power_2": (friston,)},
+            (),
+            (),
+            [],
+            0,
+            cfg,
+        )
+        self.assertTrue(reg_pud.is_pudding_overclock)
+        stripped_pud = _strip_unlocked_support(reg_pud, [pudding, lancet, friston], cfg, set())
+        kept_pud = {op.char_id for ops in stripped_pud.power_assignments.values() for op in ops}
+        self.assertIn(lancet.char_id, kept_pud)
+        self.assertIn(friston.char_id, kept_pud)
+
+        reg_karlan = _evaluate_stage2_regime(
+            "custom_arbitrary_name_3", (gnosis,), {"power_1": (), "power_2": ()}, (), (), [], 0, cfg
+        )
+        self.assertTrue(reg_karlan.is_karlan)
+        self.assertFalse(reg_karlan.is_clean_baseline)
+
+        reg_sui = _evaluate_stage2_regime(
+            "custom_arbitrary_name_4", (chongyue,), {"power_1": (), "power_2": ()}, (), (), [], 0, cfg
+        )
+        self.assertTrue(reg_sui.is_sui_wp)
+        self.assertFalse(reg_sui.is_clean_baseline)
+
+        reg_clean = _evaluate_stage2_regime(
+            "custom_arbitrary_name_5", (), {"power_1": (), "power_2": ()}, (), (), [], 0, cfg
+        )
+        self.assertTrue(reg_clean.is_clean_baseline)
+
 
 if __name__ == "__main__":
     unittest.main()

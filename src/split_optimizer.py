@@ -96,15 +96,10 @@ def _balanced_or_uncapped_score(
 
 
 def _select_screen_regimes(regimes: list[CCPowerRegime]) -> list[CCPowerRegime]:
-    """Select baseline + at most 1 highest-token regime for fast unbiased screening."""
+    """Select the top-ranked regime plus at most 1 highest-token regime for fast unbiased screening."""
     if not regimes:
         return []
-    selected: list[CCPowerRegime] = []
-    baseline = next((r for r in regimes if r.name == "baseline"), None)
-    if baseline is not None:
-        selected.append(baseline)
-    else:
-        selected.append(regimes[0])
+    selected: list[CCPowerRegime] = [regimes[0]]
 
     def _token_sum(reg: CCPowerRegime) -> int:
         tok = reg.tokens
@@ -118,7 +113,7 @@ def _select_screen_regimes(regimes: list[CCPowerRegime]) -> list[CCPowerRegime]:
         )
 
     best_tok = max(regimes, key=_token_sum)
-    if _token_sum(best_tok) > 0 and best_tok.name != selected[0].name:
+    if _token_sum(best_tok) > 0 and id(best_tok) != id(selected[0]):
         selected.append(best_tok)
     return selected
 

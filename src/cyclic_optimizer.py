@@ -982,9 +982,7 @@ def _build_cyclic_support_triples(
         # Rank Shift B CC archetypes strictly by CC-only synergy value (Power is staggered separately)
         def _alt_cc_rank(r: CCPowerRegime) -> tuple[bool, bool, float, float, float]:
             t = r.tokens
-            is_unbacked_eun = (not has_lancet_in_main) and r.name.startswith(
-                ("automation_eunectes", "sr_bassline_eunectes", "wp_eunectes")
-            )
+            is_unbacked_eun = (not has_lancet_in_main) and r.is_eunectes_automation
             has_karlan = (t.cc_kjerag_tp_limit > 0) or (t.cc_kjerag_3op_tp_eff > 0)
             cc_val = (
                 (25.0 if t.cc_kjerag_tp_limit > 0 else 0.0)
@@ -1162,7 +1160,7 @@ def _build_cyclic_support_triples(
                     kept.append(op)
                 elif op.name == "'Justice Knight'" and has_wild_mane:
                     kept.append(op)
-                elif is_eun_robot_reg and op.name in OPERATION_PLATFORM_NAMES and reg_main.name.startswith(("automation_eunectes", "wp_eunectes", "sr_bassline_eunectes")):
+                elif is_eun_robot_reg and op.name in OPERATION_PLATFORM_NAMES and reg_main.is_eunectes_automation:
                     kept.append(op)
             out[pid] = tuple(kept)
 
@@ -2009,10 +2007,11 @@ def optimize_cyclic_three_shifts(
         shortlist_names.add(r.name)
         shortlist_sigs.add(rsig)
     if allow_immortal_cc_reuse:
+        shortlist_ids = {id(r) for r in shortlist}
         for _sc, r in scored_regimes:
-            if r.name.startswith("r6_immortal") and r.name not in shortlist_names:
+            if r.is_immortal_cc and id(r) not in shortlist_ids:
                 shortlist.append(r)
-                shortlist_names.add(r.name)
+                shortlist_ids.add(id(r))
                 break
 
     # Cache team generation, extras, and per-op drains per unique (tokens, reserved_ids, elite_facs, sui_facs)

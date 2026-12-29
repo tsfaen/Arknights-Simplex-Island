@@ -97,6 +97,16 @@ FULL_BASE_SPECIAL_BUFF_PREFIXES: tuple[str, ...] = (
 )
 
 
+_SUI_CC_TAGS: frozenset[str] = frozenset({
+    "chongyue_wp",
+    "chongyue_solitary",
+    "ling_morale_bd",
+    "ling_sui_reset",
+    "dusk_wp",
+    "dusk_pi",
+})
+
+
 @dataclass(frozen=True)
 class CCPowerRegime:
     """One fixed Control Center + Power Plant assignment with precomputed BaseTokens."""
@@ -120,6 +130,71 @@ class CCPowerRegime:
     @property
     def combined_max_drain(self) -> float:
         return max(self.cc_max_drain, self.power_max_drain, self.support_max_drain)
+
+    def has_cc_tag(self, tag: str) -> bool:
+        return any(
+            parse_control_skill(sk).special_tag == tag
+            for op in self.cc_ops
+            for sk in op.skills_for_room("CONTROL")
+        )
+
+    def has_office_tag(self, tag: str) -> bool:
+        return any(
+            parse_office_skill(sk).special_tag == tag
+            for op in self.office_ops
+            for sk in op.skills_for_room("HIRE")
+        )
+
+    @property
+    def is_immortal_cc(self) -> bool:
+        return self.cc_max_drain == 0.0 and len(self.cc_ops) > 0
+
+    @property
+    def is_eunectes_automation(self) -> bool:
+        return self.has_cc_tag("eunectes_power_bot")
+
+    @property
+    def is_pudding_overclock(self) -> bool:
+        return self.has_cc_tag("pudding_overclock")
+
+    @property
+    def is_karlan(self) -> bool:
+        return self.tokens.cc_kjerag_tp_limit > 0 or self.tokens.cc_kjerag_3op_tp_eff > 0
+
+    @property
+    def is_sui_wp(self) -> bool:
+        return self.tokens.worldly_plight > 0 or any(
+            parse_control_skill(sk).special_tag in _SUI_CC_TAGS
+            for op in self.cc_ops
+            for sk in op.skills_for_room("CONTROL")
+        )
+
+    @property
+    def is_babel_drain(self) -> bool:
+        return self.tokens.cc_other_room_drain_mod < 0.0
+
+    @property
+    def has_global_buff(self) -> bool:
+        return self.tokens.cc_global_tp_eff > 0.0 or self.tokens.cc_global_fac_eff > 0.0
+
+    @property
+    def is_soundless_resonance(self) -> bool:
+        return self.tokens.soundless_resonance > 0 or self.has_office_tag("bassline_sr")
+
+    @property
+    def is_clean_baseline(self) -> bool:
+        return not (
+            self.is_immortal_cc
+            or self.is_eunectes_automation
+            or self.is_pudding_overclock
+            or self.is_karlan
+            or self.is_sui_wp
+            or self.is_babel_drain
+            or self.has_global_buff
+            or self.tokens.felvine > 0
+            or self.tokens.gladiia_cc_rate > 0.0
+            or self.is_soundless_resonance
+        )
 
 
 def _has_tf_skill(op: OwnedOperator) -> bool:
@@ -587,14 +662,7 @@ def _discover_cc_groups(pool: list[OwnedOperator]) -> dict[str, list[OwnedOperat
             or any(b.startswith(("control_mp_bd2", "control_mp_cost&bd2[010]", "control_token_tra_spd", "control_token_prod_spd2")) for b in ctrl_bids)
         ):
             _add("soubo", op)
-        if ctrl_tags & {
-            "chongyue_wp",
-            "chongyue_solitary",
-            "ling_morale_bd",
-            "ling_sui_reset",
-            "dusk_wp",
-            "dusk_pi",
-        }:
+        if ctrl_tags & _SUI_CC_TAGS:
             _add("sui", op)
         if (
             op.team_id == "mujica"
@@ -896,19 +964,25 @@ def generate_cc_power_regimes(
 
     # Always preserve key archetype representatives within max_regimes
     chosen: list[CCPowerRegime] = []
-    chosen_names: set[str] = set()
-    for must_prefix in ("r6_immortal", "minimal_clean", "karlan_", "automation_eunectes", "global_babel"):
+    chosen_ids: set[int] = set()
+    for pred in (
+        lambda r: r.is_immortal_cc,
+        lambda r: r.is_clean_baseline,
+        lambda r: r.is_karlan,
+        lambda r: r.is_eunectes_automation,
+        lambda r: r.is_babel_drain,
+    ):
         for _kf, r in all_regs:
-            if r.name.startswith(must_prefix) and r.name not in chosen_names:
+            if pred(r) and id(r) not in chosen_ids:
                 chosen.append(r)
-                chosen_names.add(r.name)
+                chosen_ids.add(id(r))
                 break
     for _kf, r in all_regs:
         if len(chosen) >= max_regimes:
             break
-        if r.name not in chosen_names:
+        if id(r) not in chosen_ids:
             chosen.append(r)
-            chosen_names.add(r.name)
+            chosen_ids.add(id(r))
 
     return chosen[:max_regimes]
 
@@ -1253,6 +1327,12 @@ def _build_local_team_context(
         or local_wp != tok.worldly_plight
         or local_ebenholz != tok.ebenholz_converts_pi
     ):
+        local_other_drain = tok.cc_other_room_drain_mod
+        local_support_drain = tok.cc_support_room_drain_mod
+        if local_wp != tok.worldly_plight and tok.has_chongyue_solitary:
+            chongyue_val = -(0.05 + 0.05 * (local_wp // 20))
+            local_other_drain = min(local_other_drain, chongyue_val)
+            local_support_drain = min(local_support_drain, chongyue_val)
         local_tok = replace(
             tok,
             blacksteel_in_base=tok.blacksteel_in_base + combo_bs,
@@ -1263,6 +1343,8 @@ def _build_local_team_context(
             perception_info=local_pi,
             worldly_plight=local_wp,
             ebenholz_converts_pi=local_ebenholz,
+            cc_other_room_drain_mod=local_other_drain,
+            cc_support_room_drain_mod=local_support_drain,
         )
     else:
         local_tok = tok
@@ -1970,12 +2052,13 @@ def optimize_two_shifts_stage1(
             break
         shortlist.append(r)
         shortlist_names.add(r.name)
-    # Preserve r6_immortal when immortal CC reuse is enabled (max 5 total)
+    # Preserve immortal CC reuse archetype when enabled (max 5 total)
     if allow_immortal_cc_reuse:
+        shortlist_ids = {id(r) for r in shortlist}
         for _sc, r in scored_regimes:
-            if r.name.startswith("r6_immortal") and r.name not in shortlist_names:
+            if r.is_immortal_cc and id(r) not in shortlist_ids:
                 shortlist.append(r)
-                shortlist_names.add(r.name)
+                shortlist_ids.add(id(r))
                 break
 
     # Phase 2: solve exact two-shift cycle for each shortlisted (Shift A, Shift B) regime pair
@@ -2729,31 +2812,31 @@ def generate_stage2_regimes(
     has_sui_in_s1 = False
 
     for sr in s1_regs:
-        if sr.name.startswith("sui_wp"):
+        if sr.is_sui_wp:
             has_sui_in_s1 = True
             off_tag = "mulberry_wp" if "wp" in demand else ""
-        elif sr.name.startswith("minimal_clean"):
+        elif sr.is_clean_baseline:
             off_tag = ""
         else:
             off_tag = "whisperain_pi" if "pi" in demand else ""
         rec_prefs: tuple[str, ...] = ()
 
         inherited_specs.append((sr.name, sr.cc_ops, sr.power_assignments, off_tag, rec_prefs, bool(active_dorm_holders)))
-        if top_eun_sr is None and sr.name.startswith("automation_eunectes"):
+        if top_eun_sr is None and sr.is_eunectes_automation:
             top_eun_sr = sr
-        if top_karlan_sr is None and sr.name.startswith("karlan_"):
+        if top_karlan_sr is None and sr.is_karlan:
             top_karlan_sr = sr
 
     # Ensure WP (Mulberry + Sui) is always represented even if Stage 1 ranked sui_wp outside top 8
     if sui and not has_sui_in_s1 and "wp" in demand:
         base_global_cc = next(
-            (list(sr.cc_ops) for sr in s1_regs if sr.name.startswith(("global_babel", "global_no_babel"))),
+            (list(sr.cc_ops) for sr in s1_regs if sr.has_global_buff or sr.is_babel_drain),
             [],
         )
         specs.append(("wp_sui_mulberry", sui + base_global_cc, default_pwr, "mulberry_wp", (), bool(active_dorm_holders)))
     if sui and eunectes and "wp" in demand:
         base_global_cc = next(
-            (list(sr.cc_ops) for sr in s1_regs if sr.name.startswith(("global_babel", "global_no_babel"))),
+            (list(sr.cc_ops) for sr in s1_regs if sr.has_global_buff or sr.is_babel_drain),
             [],
         )
         specs.append(("wp_eunectes_mulberry", sui + eunectes + base_global_cc[:2], eun_pwr, "mulberry_wp", (), bool(active_dorm_holders)))
@@ -2771,7 +2854,7 @@ def generate_stage2_regimes(
         specs.append(("ave_mujica_passion", ave_mujica, default_pwr, pi_tag, (), bool(active_dorm_holders)))
 
     # Clean fallback
-    if not any(sr.name.startswith("minimal_clean") for sr in s1_regs):
+    if not any(sr.is_clean_baseline for sr in s1_regs):
         specs.append(("minimal_clean_support", [], default_pwr, "", (), len(active_dorm_holders) > 0))
 
     built: list[CCPowerRegime] = []
@@ -2866,26 +2949,26 @@ def generate_stage2_regimes(
     if max_regimes is None:
         return built
     chosen: list[CCPowerRegime] = []
-    chosen_names: set[str] = set()
-    for must_prefixes in (
-        ("r6_immortal",),
-        ("automation_eunectes",),
-        ("karlan_",),
-        ("wp_sui_mulberry", "sui_wp"),
-        ("sr_bassline",),
-        ("minimal_clean",),
+    chosen_ids: set[int] = set()
+    for pred in (
+        lambda r: r.is_immortal_cc,
+        lambda r: r.is_eunectes_automation,
+        lambda r: r.is_karlan,
+        lambda r: r.is_sui_wp,
+        lambda r: r.is_soundless_resonance,
+        lambda r: r.is_clean_baseline,
     ):
         for r in built:
-            if any(r.name.startswith(p) for p in must_prefixes) and r.name not in chosen_names:
+            if pred(r) and id(r) not in chosen_ids:
                 chosen.append(r)
-                chosen_names.add(r.name)
+                chosen_ids.add(id(r))
                 break
     for r in built:
         if len(chosen) >= max_regimes:
             break
-        if r.name not in chosen_names:
+        if id(r) not in chosen_ids:
             chosen.append(r)
-            chosen_names.add(r.name)
+            chosen_ids.add(id(r))
     return chosen[:max_regimes]
 
 
@@ -3940,11 +4023,8 @@ def _strip_unlocked_support(
     power_list = facs.get("power_plants", [])
     has_wild_mane = any(op.name == "Wild Mane" for op in owned_ops)
     is_eff_pp_boosted = reg.tokens.effective_power_plants > len(power_list)
-    has_pudding_in_cc = any(
-        parse_control_skill(sk).special_tag == "pudding_overclock"
-        for op in reg.cc_ops
-        for sk in op.skills_for_room("CONTROL")
-    )
+    has_pudding_in_cc = reg.is_pudding_overclock
+    is_robot_cc = reg.is_eunectes_automation or has_pudding_in_cc
 
     locked_off = tuple(
         op
@@ -3975,15 +4055,7 @@ def _strip_unlocked_support(
                 op.name in OPERATION_PLATFORM_NAMES
                 and (
                     (has_pudding_in_cc and reg.tokens.power_operation_platforms >= 2)
-                    or (
-                        is_eff_pp_boosted
-                        and reg.name.startswith((
-                            "automation_eunectes",
-                            "wp_eunectes",
-                            "sr_bassline_eunectes",
-                            "automation_pudding",
-                        ))
-                    )
+                    or (is_eff_pp_boosted and is_robot_cc)
                 )
             ):
                 kept.append(op)
@@ -4867,10 +4939,11 @@ def optimize_two_shifts_stage2(
         shortlist.append(r)
         shortlist_names.add(r.name)
     if allow_immortal_cc_reuse:
+        shortlist_ids = {id(r) for r in shortlist}
         for _sc, r in scored_regimes:
-            if r.name.startswith("r6_immortal") and r.name not in shortlist_names:
+            if r.is_immortal_cc and id(r) not in shortlist_ids:
                 shortlist.append(r)
-                shortlist_names.add(r.name)
+                shortlist_ids.add(id(r))
                 break
 
     # Phase 2: joint two-shift MILP across shortlisted regimes
