@@ -135,6 +135,8 @@ class TeamCandidate:
     ulpianus_delta_gold_cons: float = 0.0
     vigil_delta_lmd: float = 0.0
     vigil_delta_gold_cons: float = 0.0
+    drone_lmd_per_drone: float = 0.0
+    drone_gold_per_drone: float = 0.0
 
     @property
     def has_cross_room_feature(self) -> bool:

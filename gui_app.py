@@ -308,6 +308,8 @@ def build_full_text_report(
     )
     lines.append(f"  Battle Records : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)")
     lines.append(f"  Drones Made    : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)")
+    if drone_lmd_value > 0.0 and ev.drone_target_summary:
+        lines.append(f"  Drone Target   : +{ev.drone_bonus_per_hour:,.1f}/hr ({ev.drone_target_summary})")
     lines.append(f"  Combined Score : {ev.objective_per_hour:,.1f} value/hr")
 
     all_facs = _ordered_full_facilities(config)
@@ -379,6 +381,8 @@ def build_cyclic_text_report(
     )
     lines.append(f"  Battle Records : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)")
     lines.append(f"  Drones Made    : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)")
+    if drone_lmd_value > 0.0 and ev.drone_target_summary:
+        lines.append(f"  Drone Target   : +{ev.drone_bonus_per_hour:,.1f}/hr ({ev.drone_target_summary})")
     lines.append(f"  Combined Score : {ev.objective_per_hour:,.1f} value/hr")
 
     all_facs = _ordered_full_facilities(config)

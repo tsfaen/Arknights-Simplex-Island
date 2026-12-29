@@ -1458,6 +1458,83 @@ class FullBaseSkillsTests(unittest.TestCase):
         self.assertTrue(ev_pop.capped_by_storage)
         self.assertLess(ev_pop.hours_to_cap, 12.0)
 
+    def test_room_aware_drone_dumping_valuation(self) -> None:
+        from src.evaluator import (
+            build_base_context,
+            compute_drone_value,
+            evaluate_full_cyclic_schedule,
+            evaluate_trading_post,
+        )
+
+        proviso = _make_op(self.db, "Proviso", elite=2)
+        closure = _make_op(self.db, "Closure", elite=2)
+        pepe = _make_op(self.db, "Pepe", elite=2)
+        shamare = _make_op(self.db, "Shamare", elite=2)
+        bibeak = _make_op(self.db, "Bibeak", elite=2)
+        tequila = _make_op(self.db, "Tequila", elite=2)
+        filler = _make_op(self.db, "12F", elite=0)
+
+        cfg_lv2_tp = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[3],
+            exp_levels=[3],
+            power_levels=[3, 3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        tp3 = self.cfg_252["facilities"]["trading_posts"][0]
+        tp2 = cfg_lv2_tp["facilities"]["trading_posts"][0]
+        ctx = build_base_context({}, self.cfg_252)
+
+        ev_p2 = evaluate_trading_post(tp2, (proviso,), ctx, cfg_lv2_tp, duration_hours=12.0)
+        ev_p3 = evaluate_trading_post(tp3, (proviso,), ctx, self.cfg_252, duration_hours=12.0)
+        ev_cl = evaluate_trading_post(tp3, (closure,), ctx, self.cfg_252, duration_hours=12.0)
+        ev_pe = evaluate_trading_post(tp3, (pepe,), ctx, self.cfg_252, duration_hours=12.0)
+        ev_tail = evaluate_trading_post(
+            tp3,
+            (shamare, bibeak, tequila),
+            ctx,
+            self.cfg_252,
+            duration_hours=12.0,
+            op_prior_room_hours={shamare.char_id: 4.0, bibeak.char_id: 4.0},
+        )
+        self.assertAlmostEqual(ev_p2.drone_lmd_per_drone, 38.73, delta=0.05)
+        self.assertAlmostEqual(ev_p3.drone_lmd_per_drone, 33.19, delta=0.05)
+        self.assertAlmostEqual(ev_cl.drone_lmd_per_drone, 25.00, places=3)
+        self.assertAlmostEqual(ev_pe.drone_lmd_per_drone, 0.0, places=5)
+        self.assertAlmostEqual(ev_tail.drone_lmd_per_drone, 0.05 * 2360.0 / 4.424, places=3)
+
+        # Uncapped: Proviso Lv.2 TP beats vanilla (~21.39) by > 1.7x
+        dval = compute_drone_value(cfg_lv2_tp, focus="parity", gold_mode="uncapped")
+        s_prov = {"tp_1": (proviso,), "fac_1": (filler,), "power_1": (_make_op(self.db, "Greyy", elite=0),)}
+        ev_u = evaluate_full_cyclic_schedule([s_prov], 12.0, cfg_lv2_tp, gold_mode="uncapped", drone_lmd_value=dval)
+        self.assertGreater(ev_u.drone_bonus_per_hour / ev_u.avg_drone_rate_per_hour, 38.0)
+        self.assertIn("Trading Post 1", ev_u.drone_target_summary)
+
+        # Balanced with Gold deficit (Proviso Lv.2 TP burns > 1 Gold/hr, 1 idle Gold Fac makes 0.84/hr):
+        # Phase 1 sends drones to Gold Factory first (20.83/drone to clear deficit), then Phase 3 sends
+        # remaining drones to EXP Factory (16.67/drone > self-funded Gold+Proviso ~13.55/drone)
+        dval_b = compute_drone_value(cfg_lv2_tp, focus="parity", gold_mode="balanced")
+        ev_def = evaluate_full_cyclic_schedule([s_prov], 12.0, cfg_lv2_tp, gold_mode="balanced", drone_lmd_value=dval_b)
+        self.assertIn("Gold Factory", ev_def.drone_target_summary)
+        self.assertIn("EXP Factory", ev_def.drone_target_summary)
+        def_rate = ev_def.drone_bonus_per_hour / ev_def.avg_drone_rate_per_hour
+        self.assertGreater(def_rate, 16.67)
+        self.assertLessEqual(def_rate, 21.0)
+
+        # Balanced with Gold surplus (2 Gold Facs producing > 1.67/hr vs 1 vanilla TP burning ~0.85/hr):
+        cfg_surp = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[3, 3],
+            exp_levels=[3],
+            power_levels=[3, 3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        s_surp = {"tp_1": (proviso,), "fac_1": (_make_op(self.db, "Purestream", elite=2), _make_op(self.db, "Gravel", elite=1)), "fac_2": (_make_op(self.db, "Vanilla", elite=0), _make_op(self.db, "Jessica", elite=0))}
+        ev_surp = evaluate_full_cyclic_schedule([s_surp], 12.0, cfg_surp, gold_mode="balanced", drone_lmd_value=dval_b)
+        self.assertIn("Trading Post 1", ev_surp.drone_target_summary)
+
 
 if __name__ == "__main__":
     unittest.main()

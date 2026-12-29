@@ -766,6 +766,27 @@ class CyclicOptimizerTests(unittest.TestCase):
                 self.assertGreater(tp.effective_order_limit, 1)
                 self.assertGreater(tp.hours_to_cap, 3.0)
 
+    def test_cyclic_optimizer_reports_room_aware_drone_target_for_proviso(self) -> None:
+        from src.evaluator import compute_drone_value
+
+        cfg_p = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[3],
+            exp_levels=[3],
+            power_levels=[3],
+            dorm_levels=[5, 5, 5, 5],
+        )
+        named = [_make_op(self.db, nm, elite=2) for nm in ("Proviso", "Quartz", "Purestream", "Gravel", "Greyy", "Vermeil", "Beanstalk")]
+        used = {o.char_id for o in named}
+        roster = named + [op for op in self.all_ops if op.char_id not in used][:18]
+        dval = compute_drone_value(cfg_p, focus="parity", gold_mode="uncapped")
+        ev = optimize_cyclic_three_shifts(roster, cfg_p, shift_hours=12.0, gold_mode="uncapped", focus="parity", drone_lmd_value=dval)
+        self.assertTrue(ev.steady_state_feasible)
+        self.assertGreater(ev.drone_bonus_per_hour, 0.0)
+        self.assertTrue(ev.drone_target_summary)
+        self.assertIn("Trading Post 1", ev.drone_target_summary)
+
 
 if __name__ == "__main__":
     unittest.main()

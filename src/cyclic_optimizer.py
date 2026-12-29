@@ -29,6 +29,7 @@ from src.full_base_optimizer import (
     SupportPowerCand,
     SupportReceptionCand,
     _TOKEN_OFFICE_TAG_TO_DEMAND,
+    _add_milp_drone_valuation_terms,
     _add_stage2_cross_room_terms,
     _add_support_faction_terms,
     _build_free_support_candidates,
@@ -1632,6 +1633,7 @@ def _solve_cyclic_milp_model(
         gold_cons_terms: list[Any] = []
         exp_terms: list[Any] = []
         sec_terms: list[Any] = []
+        drone_val_terms: list[Any] = []
         sw = 1.0 / num_shifts
         w_drone = drone_lmd_value if drone_lmd_value > 0 else 0.05
         w_office = 0.005
@@ -1652,8 +1654,19 @@ def _solve_cyclic_milp_model(
                     if tc.exp_per_hour > 0:
                         exp_terms.append((sw * tc.exp_per_hour) * v)
 
-            for pc, vp in pwr_vars_by_t[t]:
-                sec_terms.append((sw * w_drone * pc.drone_delta) * vp)
+            reg_t_cur = regimes_by_t[t] if (regimes_by_t is not None and t < len(regimes_by_t)) else None
+            if drone_lmd_value > 0.0 and reg_t_cur is not None:
+                dl_t, dgp_t, dgc_t, de_t, dv_t = _add_milp_drone_valuation_terms(
+                    solver, f"c{t}", rvars, tpl_by_key, pwr_vars_by_t[t], reg_t_cur, config, sw, gold_mode, drone_lmd_value
+                )
+                lmd_terms.extend(dl_t)
+                gold_prod_terms.extend(dgp_t)
+                gold_cons_terms.extend(dgc_t)
+                exp_terms.extend(de_t)
+                drone_val_terms.extend(dv_t)
+            else:
+                for pc, vp in pwr_vars_by_t[t]:
+                    sec_terms.append((sw * w_drone * pc.drone_delta) * vp)
             for oc, vo in off_vars_by_t[t]:
                 sec_terms.append((sw * (w_office * oc.contact_speed_pct + w_rec * oc.office_clue_speed_pct + 0.0005)) * vo)
             for rc, vr in rec_vars_by_t[t]:
@@ -1734,6 +1747,7 @@ def _solve_cyclic_milp_model(
         exp_expr = solver.Sum(exp_terms) if exp_terms else 0.0
 
         sec_expr = solver.Sum(sec_terms) if sec_terms else 0.0
+        drone_val_expr = solver.Sum(drone_val_terms) if drone_val_terms else 0.0
         if gold_mode == "balanced":
             eff_lmd = solver.NumVar(0.0, 50_000.0, "eff_lmd")
             solver.Add(eff_lmd <= lmd_expr)
@@ -1747,10 +1761,10 @@ def _solve_cyclic_milp_model(
             solver.Add(surplus_gold <= big_m * has_surplus)
 
             solver.Maximize(
-                w_gold * (eff_lmd + 0.05 * lmd_per_gold * surplus_gold) + w_exp * exp_expr + sec_expr
+                w_gold * (eff_lmd + 0.05 * lmd_per_gold * surplus_gold) + w_exp * exp_expr + drone_val_expr + sec_expr
             )
         else:
-            solver.Maximize(w_tr * lmd_expr + w_gold * g_lmd_eq_expr + w_exp * exp_expr + sec_expr)
+            solver.Maximize(w_tr * lmd_expr + w_gold * g_lmd_eq_expr + w_exp * exp_expr + drone_val_expr + sec_expr)
 
         status = solver.Solve()
         if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):

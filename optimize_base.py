@@ -290,6 +290,8 @@ def _full_eval_to_dict(
             "exp_per_hour": round(ev.avg_exp_per_hour, 2),
             "exp_per_day": round(ev.avg_exp_per_hour * 24.0, 1),
             "drone_rate_per_hour": round(ev.avg_drone_rate_per_hour, 2),
+            "drone_bonus_per_hour": round(getattr(ev, "drone_bonus_per_hour", 0.0), 2),
+            "drone_target_summary": getattr(ev, "drone_target_summary", ""),
             "objective_per_hour": round(ev.objective_per_hour, 2),
         },
         "shift_a": _serialize_full_shift(ev.shift_a, all_facs),
@@ -331,6 +333,8 @@ def _cyclic_eval_to_dict(
             "exp_per_hour": round(ev.avg_exp_per_hour, 2),
             "exp_per_day": round(ev.avg_exp_per_hour * 24.0, 1),
             "drone_rate_per_hour": round(ev.avg_drone_rate_per_hour, 2),
+            "drone_bonus_per_hour": round(getattr(ev, "drone_bonus_per_hour", 0.0), 2),
+            "drone_target_summary": getattr(ev, "drone_target_summary", ""),
             "objective_per_hour": round(ev.objective_per_hour, 2),
         },
         "shifts": [_serialize_full_shift(sh, all_facs) for sh in ev.shifts],
@@ -567,7 +571,12 @@ def main(argv: list[str] | None = None) -> int:
             f"\n    Pure Gold Used   : {ev.avg_gold_consumed_per_hour * 24.0:.2f} bars/day (Net: {ev.avg_net_gold_per_hour * 24.0:+.2f} bars/day)"
             f"\n    Battle Records   : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)"
             f"\n    Drones Generated : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)"
-            f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
+            + (
+                f"\n    Drone Allocation : +{ev.drone_bonus_per_hour:,.1f} value/hr ({ev.drone_target_summary})"
+                if drone_val > 0.0 and ev.drone_target_summary
+                else ""
+            )
+            + f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
         )
         _print_full_shift_table(f"Shift A (Run for {ev.shift_a_hours:.2f} hr)", ev.shift_a, config)
         _print_full_shift_table(f"Shift B (Run for {ev.shift_b_hours:.2f} hr)", ev.shift_b, config)
@@ -596,7 +605,12 @@ def main(argv: list[str] | None = None) -> int:
             f"\n    Pure Gold Used   : {ev.avg_gold_consumed_per_hour * 24.0:.2f} bars/day (Net: {ev.avg_net_gold_per_hour * 24.0:+.2f} bars/day)"
             f"\n    Battle Records   : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)"
             f"\n    Drones Generated : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)"
-            f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
+            + (
+                f"\n    Drone Allocation : +{ev.drone_bonus_per_hour:,.1f} value/hr ({ev.drone_target_summary})"
+                if drone_val > 0.0 and ev.drone_target_summary
+                else ""
+            )
+            + f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
         )
         for idx, sh in enumerate(ev.shifts, start=1):
             _print_full_shift_table(
