@@ -164,8 +164,8 @@ class BaseOptimizerTests(unittest.TestCase):
             if o["has_trading_skill"] or o["has_factory_skill"]:
                 all_tf_ops.append(_make_op(self.db, o["name"], elite=2, level=30))
 
-        ev_cycle = optimize_two_shifts(all_tf_ops, self.config, mode="cycle_avg", gold_mode="uncapped")
-        ev_greedy = optimize_two_shifts(all_tf_ops, self.config, mode="greedy_shift_a", gold_mode="uncapped")
+        ev_cycle = optimize_two_shifts(all_tf_ops, self.config, mode="cycle_avg")
+        ev_greedy = optimize_two_shifts(all_tf_ops, self.config, mode="greedy_shift_a")
 
         # Verify disjointness and full 17+17 slot occupancy for 2-5-2 Max Right default
         expected_slots = self.config["summary"]["total_active_slots"]
@@ -206,9 +206,9 @@ class BaseOptimizerTests(unittest.TestCase):
         roster = [_make_op(self.db, n, elite=2, level=30) for n in roster_names if any(o["name"] == n for o in self.db.values())]
 
         orig_weights = dict(self.config["economics"]["weights"])
-        ev_parity = optimize_two_shifts(roster, self.config, mode="cycle_avg", gold_mode="uncapped", focus="parity")
-        ev_gold = optimize_two_shifts(roster, self.config, mode="cycle_avg", gold_mode="uncapped", focus="gold")
-        ev_exp = optimize_two_shifts(roster, self.config, mode="cycle_avg", gold_mode="uncapped", focus="exp")
+        ev_parity = optimize_two_shifts(roster, self.config, mode="cycle_avg", focus="parity")
+        ev_gold = optimize_two_shifts(roster, self.config, mode="cycle_avg", focus="gold")
+        ev_exp = optimize_two_shifts(roster, self.config, mode="cycle_avg", focus="exp")
         self.assertEqual(self.config["economics"]["weights"], orig_weights)
 
         expected_slots = self.config["summary"]["total_active_slots"]
@@ -222,8 +222,17 @@ class BaseOptimizerTests(unittest.TestCase):
             self.assertGreater(ev.avg_gold_produced_per_hour, 0.0)
             self.assertGreater(ev.avg_exp_per_hour, 0.0)
 
-        self.assertGreaterEqual(ev_gold.avg_gold_produced_per_hour, ev_parity.avg_gold_produced_per_hour - 1e-6)
-        self.assertGreater(ev_gold.avg_gold_produced_per_hour, ev_exp.avg_gold_produced_per_hour)
+        def _eff_lmd(ev) -> float:
+            gp = ev.avg_gold_produced_per_hour
+            gc = ev.avg_gold_consumed_per_hour
+            return (
+                ev.avg_trading_lmd_per_hour
+                if (gc <= gp + 1e-9 or gc <= 1e-9)
+                else ev.avg_trading_lmd_per_hour * (gp / gc)
+            )
+
+        self.assertGreaterEqual(_eff_lmd(ev_gold), _eff_lmd(ev_parity) - 1e-6)
+        self.assertGreater(_eff_lmd(ev_gold), _eff_lmd(ev_exp))
         self.assertGreater(ev_exp.avg_exp_per_hour, ev_gold.avg_exp_per_hour)
         self.assertGreaterEqual(ev_exp.avg_exp_per_hour, ev_parity.avg_exp_per_hour - 1e-6)
 
@@ -250,7 +259,7 @@ class BaseOptimizerTests(unittest.TestCase):
             "Catapult", "Gummy", "Midnight", "Quartz", "Vina Victoria", "Lemuen",
         ]
         roster = [_make_op(self.db, n, elite=2, level=30) for n in roster_names if any(o["name"] == n for o in self.db.values())]
-        ev_bal = optimize_two_shifts(roster, self.config, mode="cycle_avg", gold_mode="balanced", focus="parity")
+        ev_bal = optimize_two_shifts(roster, self.config, mode="cycle_avg", focus="parity")
         self.assertTrue(ev_bal.steady_state_feasible)
         surplus_hr = max(0.0, ev_bal.avg_gold_produced_per_hour - ev_bal.avg_gold_consumed_per_hour)
         expected_obj = ev_bal.avg_trading_lmd_per_hour + 0.05 * 500.0 * surplus_hr + ev_bal.avg_exp_per_hour
@@ -272,7 +281,7 @@ class BaseOptimizerTests(unittest.TestCase):
         cfg_default = apply_layout_preset(self.config, "252_max_right")
         self.assertEqual(extract_layout_levels(cfg_default), ([3, 3], [2, 2, 1], [3, 3]))
         self.assertEqual(cfg_default["summary"]["total_active_slots"], 17)
-        ev_default = optimize_two_shifts(roster, cfg_default, mode="cycle_avg", gold_mode="uncapped")
+        ev_default = optimize_two_shifts(roster, cfg_default, mode="cycle_avg")
         self.assertTrue(ev_default.steady_state_feasible)
         self.assertGreater(ev_default.avg_trading_lmd_per_hour, 0.0)
         self.assertGreater(ev_default.avg_gold_produced_per_hour, 0.0)
@@ -281,7 +290,7 @@ class BaseOptimizerTests(unittest.TestCase):
         # Custom 2-4-3 All Lv.3 (18 slots)
         cfg_243 = build_layout_config(self.config, [3, 3], [3, 3], [3, 3])
         self.assertEqual(cfg_243["summary"]["total_active_slots"], 18)
-        ev_243 = optimize_two_shifts(roster, cfg_243, mode="cycle_avg", gold_mode="uncapped")
+        ev_243 = optimize_two_shifts(roster, cfg_243, mode="cycle_avg")
         self.assertTrue(ev_243.steady_state_feasible)
         self.assertGreater(ev_243.avg_trading_lmd_per_hour, 0.0)
         self.assertGreater(ev_243.avg_gold_produced_per_hour, 0.0)
@@ -289,7 +298,7 @@ class BaseOptimizerTests(unittest.TestCase):
 
         # Custom 3-3-3 Gold-only (0 EXP factories)
         cfg_333_gold = build_layout_config(self.config, [3, 3, 3], [3, 3, 3], [])
-        ev_333g = optimize_two_shifts(roster, cfg_333_gold, mode="cycle_avg", gold_mode="uncapped")
+        ev_333g = optimize_two_shifts(roster, cfg_333_gold, mode="cycle_avg")
         self.assertTrue(ev_333g.steady_state_feasible)
         self.assertEqual(ev_333g.avg_exp_per_hour, 0.0)
         self.assertGreater(ev_333g.avg_gold_produced_per_hour, 0.0)
@@ -297,7 +306,7 @@ class BaseOptimizerTests(unittest.TestCase):
         # Mixed custom Lv.1 / Lv.2 / Lv.3 layout (3+1 TP = 4, 2+1 Gold = 3, 3+1 EXP = 4 => 11 slots/shift)
         cfg_custom = build_layout_config(self.config, [3, 1], [2, 1], [3, 1])
         self.assertEqual(cfg_custom["summary"]["total_active_slots"], 11)
-        ev_custom = optimize_two_shifts(roster, cfg_custom, mode="cycle_avg", gold_mode="uncapped")
+        ev_custom = optimize_two_shifts(roster, cfg_custom, mode="cycle_avg")
         ids_a = [op.char_id for r in ev_custom.shift_a.rooms.values() for op in r.operators]
         ids_b = [op.char_id for r in ev_custom.shift_b.rooms.values() for op in r.operators]
         self.assertEqual(len(ids_a), 11)

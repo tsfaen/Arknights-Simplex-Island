@@ -21,6 +21,7 @@ from src.evaluator import (
     evaluate_power_plant,
     evaluate_reception,
     evaluate_trading_post,
+    uses_balanced_gold,
 )
 from src.optimizer import (
     TIME_VARYING_BUFF_IDS,
@@ -1801,16 +1802,15 @@ def _merge_regime_and_prod(
 def _single_shift_score(
     ev: FullShiftEvaluation,
     config: dict[str, Any],
-    gold_mode: str,
     drone_lmd_value: float,
 ) -> float:
     weights = config["economics"]["weights"]
     drone_bonus = (
-        evaluate_optimal_drone_allocation([ev], [1.0], config, gold_mode)[0]
+        evaluate_optimal_drone_allocation([ev], [1.0], config)[0]
         if drone_lmd_value > 0.0
         else 0.0
     )
-    if gold_mode == "balanced":
+    if uses_balanced_gold(config):
         eff_lmd = ev.trading_lmd_per_hour
         if ev.gold_consumed_per_hour > ev.gold_produced_per_hour and ev.gold_consumed_per_hour > 1e-9:
             eff_lmd *= ev.gold_produced_per_hour / ev.gold_consumed_per_hour
@@ -1833,7 +1833,6 @@ def _add_milp_drone_valuation_terms(
     reg_t: CCPowerRegime | None,
     config: dict[str, Any],
     sw: float,
-    gold_mode: str,
     drone_lmd_value: float,
 ) -> tuple[list[Any], list[Any], list[Any], list[Any], list[Any]]:
     """Couple Power Plant drone output to actual staffed TP/Factory drone yields inside MILP."""
@@ -1869,7 +1868,7 @@ def _add_milp_drone_valuation_terms(
     )
     d_max = max(reg_t.drone_rate_per_hour + 50.0, 10.0 * len(power_list) * 1.6)
 
-    if gold_mode != "balanced":
+    if not uses_balanced_gold(config):
         base_cands: list[float] = []
         if has_gold_fac:
             base_cands.append(w_gold * gold_pd * lmd_per_gold)
@@ -3123,7 +3122,6 @@ def _add_support_faction_terms(
     config: dict[str, Any],
     shift_hours: float,
     sw: float,
-    gold_mode: str,
     n_free_power_slots: int,
     w_drone: float = 0.05,
     cap_window_hours: float | None = None,
@@ -3354,7 +3352,7 @@ def _add_support_faction_terms(
                             solver.Add(z <= float(rem) * x)
                             other_el = s_elite - (float(self_el) * x if self_el else 0.0)
                             solver.Add(z <= other_el)
-                            if gold_mode == "balanced" and dgc > 1e-6 and elite_upper <= rem:
+                            if uses_balanced_gold(config) and dgc > 1e-6 and elite_upper <= rem:
                                 solver.Add(z >= other_el - float(elite_upper) * (1.0 - x))
                             lmd_terms.append((sw * dlmd) * z)
                             if dgc > 1e-6:
@@ -3380,7 +3378,7 @@ def _add_support_faction_terms(
                             solver.Add(z <= float(rem) * x)
                             other_sui = s_sui - (float(self_sui) * x if self_sui else 0.0)
                             solver.Add(z <= other_sui)
-                            if gold_mode == "balanced" and dgc > 1e-6 and sui_upper <= rem:
+                            if uses_balanced_gold(config) and dgc > 1e-6 and sui_upper <= rem:
                                 solver.Add(z >= other_sui - float(sui_upper) * (1.0 - x))
                             lmd_terms.append((sw * dlmd) * z)
                             if dgc > 1e-6:
@@ -3703,7 +3701,6 @@ def _solve_milp_model_stage2(
     w_a: float,
     w_b: float,
     config: dict[str, Any],
-    gold_mode: str,
     forbidden_a: frozenset[str] = frozenset(),
     solve_a: bool = True,
     solve_b: bool = True,
@@ -3741,7 +3738,6 @@ def _solve_milp_model_stage2(
             w_a=w_a,
             w_b=w_b,
             config=config,
-            gold_mode=gold_mode,
             forbidden_a=forbidden_a,
             solve_a=solve_a,
             solve_b=solve_b,
@@ -3765,7 +3761,7 @@ def _solve_milp_model_stage2(
         float,
     ] | None:
         solver = _create_milp_solver()
-        pass_limit_ms = max(10000, time_limit_ms // 2) if (gold_mode == "balanced" and solve_a and solve_b) else time_limit_ms
+        pass_limit_ms = max(10000, time_limit_ms // 2) if (uses_balanced_gold(config) and solve_a and solve_b) else time_limit_ms
         solver.SetTimeLimit(pass_limit_ms)
 
         vars_a: dict[str, list[tuple[TeamCandidate, Any]]] = {}
@@ -3897,7 +3893,7 @@ def _solve_milp_model_stage2(
 
             if drone_lmd_value > 0.0 and reg_t is not None:
                 dl_t, dgp_t, dgc_t, de_t, dv_t = _add_milp_drone_valuation_terms(
-                    solver, shift_tag, rvars, tpl_by_key, pv, reg_t, config, sw, gold_mode, drone_lmd_value
+                    solver, shift_tag, rvars, tpl_by_key, pv, reg_t, config, sw, drone_lmd_value
                 )
                 lmd_terms.extend(dl_t)
                 gold_prod_terms.extend(dgp_t)
@@ -3957,7 +3953,6 @@ def _solve_milp_model_stage2(
                     config=config,
                     shift_hours=dur_t,
                     sw=sw,
-                    gold_mode=gold_mode,
                     n_free_power_slots=len(fp_slots) if fp_slots else 0,
                     w_drone=w_drone,
                     cap_window_hours=min(dur_t, 12.0),
@@ -3983,7 +3978,7 @@ def _solve_milp_model_stage2(
         sec_expr = solver.Sum(sec_terms) if sec_terms else 0.0
         drone_val_expr = solver.Sum(drone_val_terms) if drone_val_terms else 0.0
 
-        if gold_mode == "balanced" and solve_a and solve_b:
+        if uses_balanced_gold(config):
             eff_lmd = solver.NumVar(0.0, 50_000.0, "eff_lmd")
             solver.Add(eff_lmd <= lmd_expr)
             ratio = ratio_override if ratio_override is not None else lmd_per_gold
@@ -3991,7 +3986,7 @@ def _solve_milp_model_stage2(
 
             surplus_gold = solver.NumVar(0.0, 500.0, "surplus_gold")
             has_surplus = solver.BoolVar("has_surplus")
-            big_m = 200.0
+            big_m = 25.0
             solver.Add(surplus_gold <= g_prod_expr - g_cons_expr + big_m * (1.0 - has_surplus))
             solver.Add(surplus_gold <= big_m * has_surplus)
 
@@ -4044,17 +4039,37 @@ def _solve_milp_model_stage2(
         lmd_val = float(lmd_expr.solution_value()) if hasattr(lmd_expr, "solution_value") else float(lmd_expr)
         gp_val = float(g_prod_expr.solution_value()) if hasattr(g_prod_expr, "solution_value") else float(g_prod_expr)
         gc_val = float(g_cons_expr.solution_value()) if hasattr(g_cons_expr, "solution_value") else float(g_cons_expr)
-        return out_a, out_b, sup_a, sup_b, lmd_val, gp_val, gc_val
+        exp_val = float(exp_expr.solution_value()) if hasattr(exp_expr, "solution_value") else float(exp_expr)
+        dv_val = float(drone_val_expr.solution_value()) if hasattr(drone_val_expr, "solution_value") else float(drone_val_expr)
+        sec_val = float(sec_expr.solution_value()) if hasattr(sec_expr, "solution_value") else float(sec_expr)
+        return out_a, out_b, sup_a, sup_b, lmd_val, gp_val, gc_val, exp_val, dv_val + sec_val
+
+    weights_outer = config["economics"]["weights"]
+    w_gold_outer = float(weights_outer["factory_gold_lmd_equiv"])
+    w_exp_outer = float(weights_outer["factory_exp"])
+    lmd_per_gold_outer = float(config["economics"]["lmd_per_gold_bar"])
+
+    def _true_bal_score(lmd_v: float, gp_v: float, gc_v: float, exp_v: float, extra_v: float) -> float:
+        eff = lmd_v if (gc_v <= gp_v + 1e-9 or gc_v <= 1e-9) else lmd_v * (gp_v / gc_v)
+        surp = max(0.0, gp_v - gc_v)
+        return w_gold_outer * (eff + 0.05 * lmd_per_gold_outer * surp) + w_exp_outer * exp_v + extra_v
 
     res = _build_and_solve(ratio_override=None)
     if res is None:
         return None
-    out_a, out_b, sup_a, sup_b, lmd_val, gp_val, gc_val = res
+    out_a, out_b, sup_a, sup_b, lmd_val, gp_val, gc_val, exp_val, extra_val = res
 
-    if gold_mode == "balanced" and solve_a and solve_b and gc_val > gp_val + 1e-6 and gc_val > 1e-6:
+    if (
+        uses_balanced_gold(config)
+        and gc_val > 1e-6
+        and abs((lmd_val / gc_val) - lmd_per_gold_outer) > 1e-3
+    ):
         res2 = _build_and_solve(ratio_override=lmd_val / gc_val)
         if res2 is not None:
-            out_a, out_b, sup_a, sup_b = res2[0], res2[1], res2[2], res2[3]
+            sc1 = _true_bal_score(lmd_val, gp_val, gc_val, exp_val, extra_val)
+            sc2 = _true_bal_score(res2[4], res2[5], res2[6], res2[7], res2[8])
+            if sc2 >= sc1 - 1e-6:
+                out_a, out_b, sup_a, sup_b = res2[0], res2[1], res2[2], res2[3]
 
     if return_support:
         return out_a, out_b, sup_a, sup_b
@@ -4210,7 +4225,6 @@ def _refine_two_shift_support(
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     *,
-    gold_mode: str,
     drone_lmd_value: float,
     allow_immortal_cc_reuse: bool,
 ) -> FullTwoShiftEvaluation:
@@ -4229,7 +4243,6 @@ def _refine_two_shift_support(
         cur_a,
         cur_b,
         config,
-        gold_mode=gold_mode,
         drone_lmd_value=drone_lmd_value,
         allow_immortal_cc_reuse=allow_immortal_cc_reuse,
     )
@@ -4286,7 +4299,6 @@ def _refine_two_shift_support(
                         trial_map if is_a else cur_a,
                         cur_b if is_a else trial_map,
                         config,
-                        gold_mode=gold_mode,
                         drone_lmd_value=drone_lmd_value,
                         allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                     )
@@ -4312,7 +4324,6 @@ def _refine_two_shift_support(
                     trial_map if is_a else cur_a,
                     cur_b if is_a else trial_map,
                     config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 )
@@ -4355,7 +4366,6 @@ def _refine_two_shift_support(
                     trial_map if is_a else cur_a,
                     cur_b if is_a else trial_map,
                     config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 )
@@ -4370,7 +4380,6 @@ def optimize_two_shifts_stage2(
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     mode: str = "cycle_avg",
-    gold_mode: str = "uncapped",
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
     allow_immortal_cc_reuse: bool = True,
@@ -4379,8 +4388,6 @@ def optimize_two_shifts_stage2(
     """Jointly optimize two rotating shifts across CC, Power, Office, Reception, Dorms, TP, and Factories."""
     if mode not in ("cycle_avg", "greedy_shift_a"):
         raise ValueError(f"Unknown mode '{mode}'. Use 'cycle_avg' or 'greedy_shift_a'.")
-    if gold_mode not in ("uncapped", "balanced"):
-        raise ValueError(f"Unknown gold_mode '{gold_mode}'. Use 'uncapped' or 'balanced'.")
 
     effective_config = apply_focus_weights(config, focus)
     weights = effective_config["economics"]["weights"]
@@ -4447,7 +4454,6 @@ def optimize_two_shifts_stage2(
             w_a=1.0,
             w_b=0.0,
             config=effective_config,
-            gold_mode=gold_mode,
             solve_a=True,
             solve_b=False,
             time_limit_ms=8000,
@@ -4464,7 +4470,7 @@ def optimize_two_shifts_stage2(
         d_est = max(ev_fast.max_production_drain_per_hour, reg.combined_max_drain, 0.25)
         t_a_est = max_morale / d_est
         w_a_est = t_a_est / (t_a_est + t_b)
-        rank_sc = _single_shift_score(ev_fast, effective_config, gold_mode, drone_lmd_value) * (0.5 + 0.5 * w_a_est)
+        rank_sc = _single_shift_score(ev_fast, effective_config, drone_lmd_value) * (0.5 + 0.5 * w_a_est)
         scored_regimes.append((rank_sc, reg))
 
     scored_regimes.sort(key=lambda x: -x[0])
@@ -4541,7 +4547,6 @@ def optimize_two_shifts_stage2(
                     w_a=1.0,
                     w_b=0.0,
                     config=effective_config,
-                    gold_mode=gold_mode,
                     solve_a=True,
                     solve_b=False,
                     time_limit_ms=4000,
@@ -4555,7 +4560,7 @@ def optimize_two_shifts_stage2(
                     t_b,
                     cap_window_hours=min(t_b, 12.0),
                 )
-                sc_b = _single_shift_score(ev_b_fast, effective_config, gold_mode, drone_lmd_value)
+                sc_b = _single_shift_score(ev_b_fast, effective_config, drone_lmd_value)
                 scored_b.append((sc_b, rb))
 
             scored_b.sort(key=lambda x: -x[0])
@@ -4690,7 +4695,6 @@ def optimize_two_shifts_stage2(
                     w_a=1.0,
                     w_b=0.0,
                     config=effective_config,
-                    gold_mode=gold_mode,
                     solve_a=True,
                     solve_b=False,
                     time_limit_ms=2500,
@@ -4721,7 +4725,6 @@ def optimize_two_shifts_stage2(
                     shift_a_init,
                     empty_b_full,
                     effective_config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 )
@@ -4745,7 +4748,6 @@ def optimize_two_shifts_stage2(
                     w_a=0.0,
                     w_b=1.0,
                     config=effective_config,
-                    gold_mode=gold_mode,
                     forbidden_a=forbid_b,
                     solve_a=False,
                     solve_b=True,
@@ -4795,7 +4797,6 @@ def optimize_two_shifts_stage2(
                     shift_a_full,
                     shift_b_full,
                     effective_config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 )
@@ -4808,7 +4809,6 @@ def optimize_two_shifts_stage2(
                     reg_b_work,
                     owned_ops,
                     effective_config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 )
@@ -4882,7 +4882,6 @@ def optimize_two_shifts_stage2(
                     w_a=w_a,
                     w_b=w_b,
                     config=effective_config,
-                    gold_mode=gold_mode,
                     solve_a=True,
                     solve_b=True,
                     time_limit_ms=30000,
@@ -4940,7 +4939,6 @@ def optimize_two_shifts_stage2(
                     shift_a_full,
                     shift_b_full,
                     effective_config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 )
@@ -4953,7 +4951,6 @@ def optimize_two_shifts_stage2(
                     reg_b_work,
                     owned_ops,
                     effective_config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 )
@@ -4966,7 +4963,6 @@ def optimize_two_shifts_stage2(
             empty,
             empty,
             effective_config,
-            gold_mode=gold_mode,
             drone_lmd_value=drone_lmd_value,
             allow_immortal_cc_reuse=allow_immortal_cc_reuse,
         )

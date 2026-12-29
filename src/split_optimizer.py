@@ -21,6 +21,7 @@ from src.evaluator import (
     evaluate_full_shift,
     evaluate_optimal_drone_allocation,
     evaluate_shift,
+    uses_balanced_gold,
 )
 from src.full_base_optimizer import (
     CCPowerRegime,
@@ -71,16 +72,15 @@ def _format_split(split: tuple[tuple[int, ...], tuple[int, ...]]) -> str:
     return f"Gold [{g_s}] | EXP [{e_s}]"
 
 
-def _balanced_or_uncapped_score(
+def _score_production(
     tp_lmd: float,
     gold_prod: float,
     gold_cons: float,
     exp_hr: float,
     config: dict[str, Any],
-    gold_mode: str,
 ) -> float:
     weights = config["economics"]["weights"]
-    if gold_mode == "balanced":
+    if uses_balanced_gold(config):
         eff_lmd = tp_lmd
         if gold_cons > gold_prod and gold_cons > 1e-9:
             eff_lmd = tp_lmd * (gold_prod / gold_cons)
@@ -121,7 +121,6 @@ def _select_screen_regimes(regimes: list[CCPowerRegime]) -> list[CCPowerRegime]:
 def _screen_split_tp_factory(
     owned_ops: list[OwnedOperator],
     cand_cfg: dict[str, Any],
-    gold_mode: str,
     focus: str,
 ) -> float:
     effective_config = apply_focus_weights(cand_cfg, focus)
@@ -148,7 +147,6 @@ def _screen_split_tp_factory(
         w_a=1.0,
         w_b=0.0,
         config=effective_config,
-        gold_mode=gold_mode,
         solve_a=True,
         solve_b=False,
         time_limit_ms=1500,
@@ -157,13 +155,12 @@ def _screen_split_tp_factory(
     used = {op.char_id for ops in assign.values() for op in ops}
     assign = _fill_partial_rooms(assign, facilities_ordered, owned_ops, used)
     sh_ev = evaluate_shift(assign, effective_config, duration_hours=24.0, cap_window_hours=12.0)
-    return _balanced_or_uncapped_score(
+    return _score_production(
         sh_ev.trading_lmd_per_hour,
         sh_ev.gold_produced_per_hour,
         sh_ev.gold_consumed_per_hour,
         sh_ev.exp_per_hour,
         effective_config,
-        gold_mode,
     )
 
 
@@ -172,7 +169,6 @@ def _screen_split_full_base(
     cand_cfg: dict[str, Any],
     screen_regimes: list[CCPowerRegime],
     shift_hours: float,
-    gold_mode: str,
     focus: str,
     drone_val: float,
 ) -> float:
@@ -227,7 +223,6 @@ def _screen_split_full_base(
             w_a=0.5,
             w_b=0.5,
             config=effective_config,
-            gold_mode=gold_mode,
             solve_a=True,
             solve_b=True,
             time_limit_ms=2500,
@@ -255,10 +250,10 @@ def _screen_split_full_base(
             avg_gp = 0.5 * (ev_a.gold_produced_per_hour + ev_b.gold_produced_per_hour)
             avg_gc = 0.5 * (ev_a.gold_consumed_per_hour + ev_b.gold_consumed_per_hour)
             avg_exp = 0.5 * (ev_a.exp_per_hour + ev_b.exp_per_hour)
-            sc = _balanced_or_uncapped_score(avg_lmd, avg_gp, avg_gc, avg_exp, effective_config, gold_mode)
+            sc = _score_production(avg_lmd, avg_gp, avg_gc, avg_exp, effective_config)
             if drone_val > 0.0:
                 sc += evaluate_optimal_drone_allocation(
-                    [ev_a, ev_b], [0.5, 0.5], effective_config, gold_mode=gold_mode
+                    [ev_a, ev_b], [0.5, 0.5], effective_config
                 )[0]
         else:
             solved_1 = _solve_milp_model_stage2(
@@ -270,7 +265,6 @@ def _screen_split_full_base(
                 w_a=1.0,
                 w_b=0.0,
                 config=effective_config,
-                gold_mode=gold_mode,
                 solve_a=True,
                 solve_b=False,
                 time_limit_ms=2500,
@@ -287,17 +281,16 @@ def _screen_split_full_base(
             ev_a = evaluate_full_shift(
                 full_a, effective_config, duration_hours=shift_hours, cap_window_hours=shift_hours
             )
-            sc = _balanced_or_uncapped_score(
+            sc = _score_production(
                 ev_a.trading_lmd_per_hour,
                 ev_a.gold_produced_per_hour,
                 ev_a.gold_consumed_per_hour,
                 ev_a.exp_per_hour,
                 effective_config,
-                gold_mode,
             )
             if drone_val > 0.0:
                 sc += evaluate_optimal_drone_allocation(
-                    [ev_a], [1.0], effective_config, gold_mode=gold_mode
+                    [ev_a], [1.0], effective_config
                 )[0]
 
         if sc > best_score:
@@ -311,7 +304,6 @@ def optimize_with_auto_factory_split(
     scope: str = "full_base",
     schedule: str = "3x12h",
     mode: str = "cycle_avg",
-    gold_mode: str = "uncapped",
     focus: str = "parity",
     value_drones: bool = False,
     max_full_solves: int | None = None,
@@ -343,10 +335,10 @@ def optimize_with_auto_factory_split(
                 progress_cb(f"Screening split {idx}/{len(splits)}: {_format_split(ckey)}...")
             cand_cfg = rebuild_config_with_factory_split(config, g_lvs, e_lvs)
             if scope == "tp_factory":
-                sc = _screen_split_tp_factory(owned_ops, cand_cfg, gold_mode=gold_mode, focus=focus)
+                sc = _screen_split_tp_factory(owned_ops, cand_cfg, focus=focus)
             else:
                 d_val = (
-                    compute_drone_value(cand_cfg, focus=focus, gold_mode=gold_mode)
+                    compute_drone_value(cand_cfg, focus=focus)
                     if value_drones
                     else 0.0
                 )
@@ -355,7 +347,6 @@ def optimize_with_auto_factory_split(
                     cand_cfg,
                     screen_regimes,
                     shift_hours=screen_shift_hours,
-                    gold_mode=gold_mode,
                     focus=focus,
                     drone_val=d_val,
                 )
@@ -379,20 +370,19 @@ def optimize_with_auto_factory_split(
             progress_cb(f"Solving finalist {idx}/{len(finalists)}: {_format_split(ckey)}...")
         cand_cfg = rebuild_config_with_factory_split(config, g_lvs, e_lvs)
         drone_val = (
-            compute_drone_value(cand_cfg, focus=focus, gold_mode=gold_mode)
+            compute_drone_value(cand_cfg, focus=focus)
             if (scope == "full_base" and value_drones)
             else 0.0
         )
 
         ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation
         if scope == "tp_factory":
-            ev = optimize_two_shifts(owned_ops, cand_cfg, mode=mode, gold_mode=gold_mode, focus=focus)
+            ev = optimize_two_shifts(owned_ops, cand_cfg, mode=mode, focus=focus)
         elif schedule == "2shift":
             ev = optimize_two_shifts_stage2(
                 owned_ops,
                 cand_cfg,
                 mode=mode,
-                gold_mode=gold_mode,
                 focus=focus,
                 drone_lmd_value=drone_val,
             )
@@ -402,7 +392,6 @@ def optimize_with_auto_factory_split(
                 owned_ops,
                 cand_cfg,
                 shift_hours=shift_hours,
-                gold_mode=gold_mode,
                 focus=focus,
                 drone_lmd_value=drone_val,
             )

@@ -21,6 +21,7 @@ from src.evaluator import (
     evaluate_power_plant,
     evaluate_reception,
     evaluate_trading_post,
+    uses_balanced_gold,
 )
 from src.full_base_optimizer import (
     CCPowerRegime,
@@ -339,7 +340,6 @@ def _backfill_cyclic_free_support(
     config: dict[str, Any],
     *,
     shift_hours: float,
-    gold_mode: str,
     drone_lmd_value: float,
 ) -> list[dict[str, tuple[OwnedOperator, ...]]]:
     """Deterministically fill open Power, Office, and Reception slots when 10-cycle safe and strictly improving."""
@@ -356,7 +356,6 @@ def _backfill_cyclic_free_support(
         cur_shifts,
         shift_hours=shift_hours,
         config=config,
-        gold_mode=gold_mode,
         drone_lmd_value=drone_lmd_value,
         sim_cycles=10,
     )
@@ -463,7 +462,6 @@ def _backfill_cyclic_free_support(
             trial,
             shift_hours=shift_hours,
             config=config,
-            gold_mode=gold_mode,
             drone_lmd_value=drone_lmd_value,
             sim_cycles=10,
         )
@@ -612,7 +610,6 @@ def _backfill_cyclic_cc(
     config: dict[str, Any],
     *,
     shift_hours: float,
-    gold_mode: str,
     drone_lmd_value: float,
     triple: tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime] | None = None,
 ) -> list[dict[str, tuple[OwnedOperator, ...]]]:
@@ -628,7 +625,7 @@ def _backfill_cyclic_cc(
     n_shifts = len(full_shifts)
     cur_shifts = [dict(s) for s in full_shifts]
     cur_ev = evaluate_full_cyclic_schedule(
-        cur_shifts, shift_hours=shift_hours, config=config, gold_mode=gold_mode, drone_lmd_value=drone_lmd_value, sim_cycles=10
+        cur_shifts, shift_hours=shift_hours, config=config, drone_lmd_value=drone_lmd_value, sim_cycles=10
     )
     if not cur_ev.steady_state_feasible:
         return full_shifts
@@ -710,7 +707,6 @@ def _backfill_cyclic_cc(
             trial,
             shift_hours=shift_hours,
             config=config,
-            gold_mode=gold_mode,
             drone_lmd_value=drone_lmd_value,
             sim_cycles=10,
         )
@@ -1382,7 +1378,6 @@ def _solve_cyclic_milp_model(
     support_drains_by_t: list[dict[str, float]],
     dorm_free_cap_by_t: list[int],
     config: dict[str, Any],
-    gold_mode: str,
     time_limit_ms: int = 30000,
     free_power_by_t: list[list[SupportPowerCand]] | None = None,
     free_power_slots_by_t: list[list[str]] | None = None,
@@ -1415,7 +1410,7 @@ def _solve_cyclic_milp_model(
         float,
     ] | None:
         solver = _create_milp_solver()
-        pass_limit_ms = max(10000, time_limit_ms // 2) if gold_mode == "balanced" else time_limit_ms
+        pass_limit_ms = max(10000, time_limit_ms // 2) if uses_balanced_gold(config) else time_limit_ms
         solver.SetTimeLimit(pass_limit_ms)
 
         vars_by_t: list[dict[str, list[tuple[TeamCandidate, Any]]]] = []
@@ -1596,7 +1591,7 @@ def _solve_cyclic_milp_model(
             reg_t_cur = regimes_by_t[t] if (regimes_by_t is not None and t < len(regimes_by_t)) else None
             if drone_lmd_value > 0.0 and reg_t_cur is not None:
                 dl_t, dgp_t, dgc_t, de_t, dv_t = _add_milp_drone_valuation_terms(
-                    solver, f"c{t}", rvars, tpl_by_key, pwr_vars_by_t[t], reg_t_cur, config, sw, gold_mode, drone_lmd_value
+                    solver, f"c{t}", rvars, tpl_by_key, pwr_vars_by_t[t], reg_t_cur, config, sw, drone_lmd_value
                 )
                 lmd_terms.extend(dl_t)
                 gold_prod_terms.extend(dgp_t)
@@ -1661,7 +1656,6 @@ def _solve_cyclic_milp_model(
                     config=config,
                     shift_hours=shift_hours,
                     sw=sw,
-                    gold_mode=gold_mode,
                     n_free_power_slots=n_fp,
                     w_drone=w_drone,
                     cap_window_hours=shift_hours,
@@ -1687,7 +1681,7 @@ def _solve_cyclic_milp_model(
 
         sec_expr = solver.Sum(sec_terms) if sec_terms else 0.0
         drone_val_expr = solver.Sum(drone_val_terms) if drone_val_terms else 0.0
-        if gold_mode == "balanced":
+        if uses_balanced_gold(config):
             eff_lmd = solver.NumVar(0.0, 50_000.0, "eff_lmd")
             solver.Add(eff_lmd <= lmd_expr)
             ratio = ratio_override if ratio_override is not None else lmd_per_gold
@@ -1695,7 +1689,7 @@ def _solve_cyclic_milp_model(
 
             surplus_gold = solver.NumVar(0.0, 500.0, "surplus_gold")
             has_surplus = solver.BoolVar("has_surplus")
-            big_m = 200.0
+            big_m = 25.0
             solver.Add(surplus_gold <= g_prod_expr - g_cons_expr + big_m * (1.0 - has_surplus))
             solver.Add(surplus_gold <= big_m * has_surplus)
 
@@ -1743,17 +1737,37 @@ def _solve_cyclic_milp_model(
         lmd_val = float(lmd_expr.solution_value()) if hasattr(lmd_expr, "solution_value") else float(lmd_expr)
         gp_val = float(g_prod_expr.solution_value()) if hasattr(g_prod_expr, "solution_value") else float(g_prod_expr)
         gc_val = float(g_cons_expr.solution_value()) if hasattr(g_cons_expr, "solution_value") else float(g_cons_expr)
-        return out_assigns, rest_by_t, sup_assigns, lmd_val, gp_val, gc_val
+        exp_val = float(exp_expr.solution_value()) if hasattr(exp_expr, "solution_value") else float(exp_expr)
+        dv_val = float(drone_val_expr.solution_value()) if hasattr(drone_val_expr, "solution_value") else float(drone_val_expr)
+        sec_val = float(sec_expr.solution_value()) if hasattr(sec_expr, "solution_value") else float(sec_expr)
+        return out_assigns, rest_by_t, sup_assigns, lmd_val, gp_val, gc_val, exp_val, dv_val + sec_val
+
+    weights_outer = config["economics"]["weights"]
+    w_gold_outer = float(weights_outer["factory_gold_lmd_equiv"])
+    w_exp_outer = float(weights_outer["factory_exp"])
+    lmd_per_gold_outer = float(config["economics"]["lmd_per_gold_bar"])
+
+    def _true_bal_score(lmd_v: float, gp_v: float, gc_v: float, exp_v: float, extra_v: float) -> float:
+        eff = lmd_v if (gc_v <= gp_v + 1e-9 or gc_v <= 1e-9) else lmd_v * (gp_v / gc_v)
+        surp = max(0.0, gp_v - gc_v)
+        return w_gold_outer * (eff + 0.05 * lmd_per_gold_outer * surp) + w_exp_outer * exp_v + extra_v
 
     res = _build_and_solve(ratio_override=None)
     if res is None:
         return None
-    out_assigns, rest_by_t, sup_assigns, lmd_val, gp_val, gc_val = res
+    out_assigns, rest_by_t, sup_assigns, lmd_val, gp_val, gc_val, exp_val, extra_val = res
 
-    if gold_mode == "balanced" and gc_val > gp_val + 1e-6 and gc_val > 1e-6:
+    if (
+        uses_balanced_gold(config)
+        and gc_val > 1e-6
+        and abs((lmd_val / gc_val) - lmd_per_gold_outer) > 1e-3
+    ):
         res2 = _build_and_solve(ratio_override=lmd_val / gc_val)
         if res2 is not None:
-            out_assigns, rest_by_t, sup_assigns = res2[0], res2[1], res2[2]
+            sc1 = _true_bal_score(lmd_val, gp_val, gc_val, exp_val, extra_val)
+            sc2 = _true_bal_score(res2[3], res2[4], res2[5], res2[6], res2[7])
+            if sc2 >= sc1 - 1e-6:
+                out_assigns, rest_by_t, sup_assigns = res2[0], res2[1], res2[2]
 
     return out_assigns, rest_by_t, sup_assigns
 
@@ -1849,7 +1863,6 @@ def optimize_cyclic_three_shifts(
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     shift_hours: float = 12.0,
-    gold_mode: str = "uncapped",
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
     allow_immortal_cc_reuse: bool = True,
@@ -1858,8 +1871,6 @@ def optimize_cyclic_three_shifts(
     """Optimize a 3-period cyclic full-base schedule (e.g. 3x12h or 3x8h) with exact 20-slot Dorm cap."""
     if shift_hours <= 0:
         raise ValueError("shift_hours must be > 0.")
-    if gold_mode not in ("uncapped", "balanced"):
-        raise ValueError(f"Unknown gold_mode '{gold_mode}'. Use 'uncapped' or 'balanced'.")
 
     effective_config = apply_focus_weights(config, focus)
     weights = effective_config["economics"]["weights"]
@@ -1919,7 +1930,6 @@ def optimize_cyclic_three_shifts(
             w_a=1.0,
             w_b=0.0,
             config=effective_config,
-            gold_mode=gold_mode,
             solve_a=True,
             solve_b=False,
             time_limit_ms=8000,
@@ -1929,7 +1939,7 @@ def optimize_cyclic_three_shifts(
         prod_a = _fill_partial_rooms(prod_a, facilities_ordered, owned_ops, used)
         full_a = _pack_cyclic_period_assignment(reg, prod_a, set(), owned_ops, effective_config)
         ev_fast = evaluate_full_shift(full_a, effective_config, duration_hours=shift_hours, cap_window_hours=shift_hours)
-        sc = _single_shift_score(ev_fast, effective_config, gold_mode, drone_lmd_value)
+        sc = _single_shift_score(ev_fast, effective_config, drone_lmd_value)
         scored_regimes.append((sc, reg))
 
     demand = _owned_token_demand(owned_ops)
@@ -2075,7 +2085,6 @@ def optimize_cyclic_three_shifts(
             w_a=1.0,
             w_b=0.0,
             config=effective_config,
-            gold_mode=gold_mode,
             solve_a=True,
             solve_b=False,
             time_limit_ms=2000,
@@ -2085,7 +2094,7 @@ def optimize_cyclic_three_shifts(
         prod_fast = _fill_partial_rooms(prod_fast, facilities_ordered, owned_ops, used_fast)
         full_fast = _pack_cyclic_period_assignment(reg_t, prod_fast, set(), owned_ops, effective_config)
         ev_t = evaluate_full_shift(full_fast, effective_config, duration_hours=shift_hours, cap_window_hours=shift_hours)
-        sc_t = _single_shift_score(ev_t, effective_config, gold_mode, drone_lmd_value)
+        sc_t = _single_shift_score(ev_t, effective_config, drone_lmd_value)
         single_period_score_cache[ckey] = sc_t
         return sc_t
 
@@ -2288,7 +2297,6 @@ def optimize_cyclic_three_shifts(
                     support_drains_by_t=support_drains_by_t,
                     dorm_free_cap_by_t=dorm_free_cap_by_t,
                     config=effective_config,
-                    gold_mode=gold_mode,
                     time_limit_ms=30000,
                     free_power_by_t=free_power_by_t,
                     free_power_slots_by_t=free_power_slots_by_t,
@@ -2333,7 +2341,6 @@ def optimize_cyclic_three_shifts(
                     owned_ops,
                     effective_config,
                     shift_hours=shift_hours,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                 )
 
@@ -2342,7 +2349,6 @@ def optimize_cyclic_three_shifts(
                     owned_ops,
                     effective_config,
                     shift_hours=shift_hours,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     triple=triple,
                 )
@@ -2351,7 +2357,6 @@ def optimize_cyclic_three_shifts(
                     full_shifts,
                     shift_hours=shift_hours,
                     config=effective_config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     sim_cycles=10,
                 )
@@ -2365,7 +2370,6 @@ def optimize_cyclic_three_shifts(
             [empty, empty, empty],
             shift_hours=shift_hours,
             config=effective_config,
-            gold_mode=gold_mode,
             drone_lmd_value=drone_lmd_value,
             sim_cycles=10,
         )

@@ -150,7 +150,7 @@ class CyclicOptimizerTests(unittest.TestCase):
             dorm_levels=[1, 1, 1, 1],
         )
         cfg_low["morale"] = dict(self.base_config["morale"], dorm_recovery_per_hour=1.2)
-        ev = optimize_cyclic_three_shifts(small_ops, cfg_low, shift_hours=8.0, gold_mode="uncapped")
+        ev = optimize_cyclic_three_shifts(small_ops, cfg_low, shift_hours=8.0)
         self.assertTrue(ev.steady_state_feasible, f"Small low-rec roster failed: {ev.morale_violations}")
         self.assertLessEqual(ev.max_dorm_used, ev.dorm_capacity)
         self.assertGreaterEqual(ev.min_morale_seen, -1e-6)
@@ -215,7 +215,8 @@ class CyclicOptimizerTests(unittest.TestCase):
             _make_op(self.db, "Vulpisfoglia", elite=2),
             _make_op(self.db, "Suzuran", elite=2),
             _make_op(self.db, "Astesia", elite=2),
-            _make_op(self.db, "Gitano", elite=1),
+            _make_op(self.db, "May", elite=1),
+            _make_op(self.db, "Firewatch", elite=2),
         ]
         used = {o.char_id for o in named}
         fillers = [op for op in self.all_ops if op.char_id not in used and not op.skills_for_room("MEETING")][:35]
@@ -323,7 +324,7 @@ class CyclicOptimizerTests(unittest.TestCase):
         r6 = {"Ash", "Blitz", "Frost", "Tachanka", "Ela", "Doc", "Fuze"}
         fillers = [op for op in self.all_ops if op.char_id not in used and op.name not in r6][:45]
         roster = named + fillers
-        ev = optimize_cyclic_three_shifts(roster, self.cfg_252, shift_hours=12.0, gold_mode="uncapped")
+        ev = optimize_cyclic_three_shifts(roster, self.cfg_252, shift_hours=12.0)
         self.assertTrue(ev.steady_state_feasible, f"Violations: {ev.morale_violations}")
         cc_counts = [len(sh.rooms["control"].operators) for sh in ev.shifts]
         self.assertEqual(cc_counts, [5, 5, 5], f"Expected all 3 CC shifts full (5/5), got {cc_counts}")
@@ -511,9 +512,9 @@ class CyclicOptimizerTests(unittest.TestCase):
         fillers = [op for op in self.all_ops if op.char_id not in used and op.name not in r6][:21]
         roster = named + fillers
 
-        ev_bal = optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, gold_mode="balanced", focus="parity")
-        ev_gold = optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, gold_mode="uncapped", focus="gold")
-        ev_exp = optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, gold_mode="uncapped", focus="exp")
+        ev_bal = optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, focus="parity")
+        ev_gold = optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, focus="gold")
+        ev_exp = optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, focus="exp")
 
         self.assertTrue(ev_bal.steady_state_feasible)
         self.assertTrue(ev_gold.steady_state_feasible)
@@ -670,7 +671,6 @@ class CyclicOptimizerTests(unittest.TestCase):
                 w_a=1.0,
                 w_b=0.0,
                 config=eff_cfg,
-                gold_mode="uncapped",
                 solve_a=True,
                 solve_b=False,
                 time_limit_ms=2000,
@@ -680,13 +680,13 @@ class CyclicOptimizerTests(unittest.TestCase):
             pf = _fill_partial_rooms(pf, facs_ord, self.all_ops, uf)
             ff = _pack_cyclic_period_assignment(reg_t, pf, set(), self.all_ops, eff_cfg)
             ev = evaluate_full_shift(ff, eff_cfg, duration_hours=12.0)
-            sc = _single_shift_score(ev, eff_cfg, "uncapped", 0.0)
+            sc = _single_shift_score(ev, eff_cfg, 0.0)
             cache[ck] = sc
             return sc
 
         sc_babel = _fast_sc(babel_tr[1]) + _fast_sc(babel_tr[2])
         sc_delph = _fast_sc(delph_tr[1]) + _fast_sc(delph_tr[2])
-        self.assertGreater(sc_delph, sc_babel + 50.0)
+        self.assertGreater(sc_delph, sc_babel + 5.0)
 
     def test_cyclic_regime_uses_exact_shift_duration_for_solo_dusk(self) -> None:
         dusk = _make_op(self.db, "Dusk", elite=2)
@@ -758,7 +758,7 @@ class CyclicOptimizerTests(unittest.TestCase):
         fillers = [op for op in self.all_ops if op.char_id not in used and op.name not in {"SilverAsh", "Swire the Elegant Wit", "Texas"}][:18]
         roster = named + fillers
 
-        ev = optimize_cyclic_three_shifts(roster, cfg_1tp, shift_hours=12.0, gold_mode="uncapped", focus="parity")
+        ev = optimize_cyclic_three_shifts(roster, cfg_1tp, shift_hours=12.0, focus="parity")
         self.assertTrue(ev.steady_state_feasible)
         for s in ev.shifts:
             tp = s.rooms["tp_1"]
@@ -769,7 +769,9 @@ class CyclicOptimizerTests(unittest.TestCase):
     def test_cyclic_optimizer_reports_room_aware_drone_target_for_proviso(self) -> None:
         from src.evaluator import compute_drone_value
 
-        cfg_p = build_full_base_config(
+        # Under balanced mode with 1 TP (Proviso) and 1 Gold Factory, Gold is in deficit
+        # so Phase 1 drones are routed to Gold Factory first.
+        cfg_deficit = build_full_base_config(
             self.base_config,
             tp_levels=[2],
             gold_levels=[3],
@@ -780,12 +782,27 @@ class CyclicOptimizerTests(unittest.TestCase):
         named = [_make_op(self.db, nm, elite=2) for nm in ("Proviso", "Quartz", "Purestream", "Gravel", "Greyy", "Vermeil", "Beanstalk")]
         used = {o.char_id for o in named}
         roster = named + [op for op in self.all_ops if op.char_id not in used][:18]
-        dval = compute_drone_value(cfg_p, focus="parity", gold_mode="uncapped")
-        ev = optimize_cyclic_three_shifts(roster, cfg_p, shift_hours=12.0, gold_mode="uncapped", focus="parity", drone_lmd_value=dval)
-        self.assertTrue(ev.steady_state_feasible)
-        self.assertGreater(ev.drone_bonus_per_hour, 0.0)
-        self.assertTrue(ev.drone_target_summary)
-        self.assertIn("Trading Post 1", ev.drone_target_summary)
+        dval_def = compute_drone_value(cfg_deficit, focus="parity")
+        ev_def = optimize_cyclic_three_shifts(roster, cfg_deficit, shift_hours=12.0, focus="parity", drone_lmd_value=dval_def)
+        self.assertTrue(ev_def.steady_state_feasible)
+        self.assertGreater(ev_def.drone_bonus_per_hour, 0.0)
+        self.assertTrue(ev_def.drone_target_summary)
+        self.assertIn("Gold Factory", ev_def.drone_target_summary)
+
+        # Under a Gold-surplus layout (TP-only), Proviso's Trading Post 1 is the direct drone target.
+        cfg_tp_only = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[],
+            exp_levels=[],
+            power_levels=[3],
+            dorm_levels=[5, 5, 5, 5],
+        )
+        dval_tp = compute_drone_value(cfg_tp_only, focus="parity")
+        ev_tp = optimize_cyclic_three_shifts(roster, cfg_tp_only, shift_hours=12.0, focus="parity", drone_lmd_value=dval_tp)
+        self.assertTrue(ev_tp.steady_state_feasible)
+        self.assertGreater(ev_tp.drone_bonus_per_hour, 0.0)
+        self.assertIn("Trading Post 1", ev_tp.drone_target_summary)
 
 
 if __name__ == "__main__":

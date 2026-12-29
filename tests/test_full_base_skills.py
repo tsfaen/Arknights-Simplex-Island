@@ -1119,13 +1119,22 @@ class FullBaseSkillsTests(unittest.TestCase):
         from src.evaluator import compute_drone_value
 
         # 2-5-2 (TP Lv3, Gold Lv2/2/1, EXP Lv3/3):
+        #   Balanced Gold mode always applies when both TPs and Factories exist:
         #   Gold = 0.05 * (5/6) * 500 = 20.8333...
         #   EXP Lv3 = 0.05 * (1000/3) = 16.6667...
-        #   TP Lv3 = 0.05 * (1450 / 3.39) = 21.3864...
-        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="parity", gold_mode="uncapped"), 0.05 * 1450.0 / 3.39, places=4)
-        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="parity", gold_mode="balanced"), 0.05 * (5.0 / 6.0) * 500.0, places=4)
-        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="gold", gold_mode="uncapped"), 4.0 * 0.05 * (5.0 / 6.0) * 500.0, places=4)
-        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="exp", gold_mode="uncapped"), 4.0 * 0.05 * (1000.0 / 3.0), places=4)
+        #   TP-only base (no Factories) uses TP Lv3 = 0.05 * (1450 / 3.39) = 21.3864...
+        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="parity"), 0.05 * (5.0 / 6.0) * 500.0, places=4)
+        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="gold"), 4.0 * 0.05 * (5.0 / 6.0) * 500.0, places=4)
+        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="exp"), 4.0 * 0.05 * (1000.0 / 3.0), places=4)
+        cfg_tp_only = build_full_base_config(
+            self.base_config,
+            tp_levels=[3],
+            gold_levels=[],
+            exp_levels=[],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        self.assertAlmostEqual(compute_drone_value(cfg_tp_only, focus="parity"), 0.05 * 1450.0 / 3.39, places=4)
 
         # Gold-only layout (no EXP, balanced skips TP)
         cfg_gold_only = build_full_base_config(
@@ -1136,7 +1145,7 @@ class FullBaseSkillsTests(unittest.TestCase):
             power_levels=[3],
             dorm_levels=[1, 1, 1, 1],
         )
-        self.assertAlmostEqual(compute_drone_value(cfg_gold_only, focus="parity", gold_mode="balanced"), 0.05 * (5.0 / 6.0) * 500.0, places=4)
+        self.assertAlmostEqual(compute_drone_value(cfg_gold_only, focus="parity"), 0.05 * (5.0 / 6.0) * 500.0, places=4)
 
     def test_drone_valuation_toggle_updates_objective(self) -> None:
         from src.evaluator import compute_drone_value, evaluate_full_cyclic_schedule
@@ -1144,12 +1153,13 @@ class FullBaseSkillsTests(unittest.TestCase):
         greyy = _make_op(self.db, "Greyy", elite=0)
         filler = _make_op(self.db, "12F", elite=0)
         s = {"power_1": (greyy,), "fac_1": (filler,)}
-        dval = compute_drone_value(self.cfg_243, focus="parity", gold_mode="uncapped")
+        dval = compute_drone_value(self.cfg_243, focus="parity")
         ev0 = evaluate_full_cyclic_schedule([s], 12.0, self.cfg_243, drone_lmd_value=0.0)
         ev1 = evaluate_full_cyclic_schedule([s], 12.0, self.cfg_243, drone_lmd_value=dval)
+        self.assertGreater(ev1.drone_bonus_per_hour, 0.0)
         self.assertAlmostEqual(
             ev1.objective_per_hour - ev0.objective_per_hour,
-            dval * ev1.avg_drone_rate_per_hour,
+            ev1.drone_bonus_per_hour,
             places=4,
         )
 
@@ -1504,18 +1514,27 @@ class FullBaseSkillsTests(unittest.TestCase):
         self.assertAlmostEqual(ev_pe.drone_lmd_per_drone, 0.0, places=5)
         self.assertAlmostEqual(ev_tail.drone_lmd_per_drone, 0.05 * 2360.0 / 4.424, places=3)
 
-        # Uncapped: Proviso Lv.2 TP beats vanilla (~21.39) by > 1.7x
-        dval = compute_drone_value(cfg_lv2_tp, focus="parity", gold_mode="uncapped")
-        s_prov = {"tp_1": (proviso,), "fac_1": (filler,), "power_1": (_make_op(self.db, "Greyy", elite=0),)}
-        ev_u = evaluate_full_cyclic_schedule([s_prov], 12.0, cfg_lv2_tp, gold_mode="uncapped", drone_lmd_value=dval)
+        # TP-only base (no Factories): Proviso Lv.2 TP beats vanilla (~21.39) by > 1.7x
+        cfg_tp_only_lv2 = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[],
+            exp_levels=[],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        dval = compute_drone_value(cfg_tp_only_lv2, focus="parity")
+        s_prov_only = {"tp_1": (proviso,), "power_1": (_make_op(self.db, "Greyy", elite=0),)}
+        ev_u = evaluate_full_cyclic_schedule([s_prov_only], 12.0, cfg_tp_only_lv2, drone_lmd_value=dval)
         self.assertGreater(ev_u.drone_bonus_per_hour / ev_u.avg_drone_rate_per_hour, 38.0)
         self.assertIn("Trading Post 1", ev_u.drone_target_summary)
 
         # Balanced with Gold deficit (Proviso Lv.2 TP burns > 1 Gold/hr, 1 idle Gold Fac makes 0.84/hr):
         # Phase 1 sends drones to Gold Factory first (20.83/drone to clear deficit), then Phase 3 sends
         # remaining drones to EXP Factory (16.67/drone > self-funded Gold+Proviso ~13.55/drone)
-        dval_b = compute_drone_value(cfg_lv2_tp, focus="parity", gold_mode="balanced")
-        ev_def = evaluate_full_cyclic_schedule([s_prov], 12.0, cfg_lv2_tp, gold_mode="balanced", drone_lmd_value=dval_b)
+        s_prov = {"tp_1": (proviso,), "fac_1": (filler,), "power_1": (_make_op(self.db, "Greyy", elite=0),)}
+        dval_b = compute_drone_value(cfg_lv2_tp, focus="parity")
+        ev_def = evaluate_full_cyclic_schedule([s_prov], 12.0, cfg_lv2_tp, drone_lmd_value=dval_b)
         self.assertIn("Gold Factory", ev_def.drone_target_summary)
         self.assertIn("EXP Factory", ev_def.drone_target_summary)
         def_rate = ev_def.drone_bonus_per_hour / ev_def.avg_drone_rate_per_hour
@@ -1532,7 +1551,7 @@ class FullBaseSkillsTests(unittest.TestCase):
             dorm_levels=[1, 1, 1, 1],
         )
         s_surp = {"tp_1": (proviso,), "fac_1": (_make_op(self.db, "Purestream", elite=2), _make_op(self.db, "Gravel", elite=1)), "fac_2": (_make_op(self.db, "Vanilla", elite=0), _make_op(self.db, "Jessica", elite=0))}
-        ev_surp = evaluate_full_cyclic_schedule([s_surp], 12.0, cfg_surp, gold_mode="balanced", drone_lmd_value=dval_b)
+        ev_surp = evaluate_full_cyclic_schedule([s_surp], 12.0, cfg_surp, drone_lmd_value=dval_b)
         self.assertIn("Trading Post 1", ev_surp.drone_target_summary)
 
     def test_declarative_partner_requirements(self) -> None:

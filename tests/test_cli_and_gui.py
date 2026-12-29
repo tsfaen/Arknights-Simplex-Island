@@ -174,7 +174,7 @@ class CliAndGuiHelperTests(unittest.TestCase):
 
         cfg_tf = build_layout_config(self.base_config, [2], [2], [2])
         ev_tf = optimize_two_shifts(self.owned_ops, cfg_tf)
-        rep_tf = gui_app.build_text_report("test", len(self.owned_ops), ev_tf, cfg_tf, "cycle_avg", "uncapped")
+        rep_tf = gui_app.build_text_report("test", len(self.owned_ops), ev_tf, cfg_tf, "cycle_avg")
         self.assertIn("scope=tp_factory", rep_tf)
         self.assertIn("Shift A", rep_tf)
 
@@ -200,7 +200,7 @@ class CliAndGuiHelperTests(unittest.TestCase):
         ev_fb = optimize_two_shifts_stage2(self.owned_ops, cfg_fb)
         self.assertEqual(ev_fb.dorm_capacity, 20)
         self.assertTrue(ev_fb.dorm_capacity_feasible)
-        rep_fb = gui_app.build_full_text_report("test", len(self.owned_ops), ev_fb, cfg_fb, "cycle_avg", "uncapped")
+        rep_fb = gui_app.build_full_text_report("test", len(self.owned_ops), ev_fb, cfg_fb, "cycle_avg")
         self.assertIn("scope=full_base", rep_fb)
         self.assertIn("Drones Made", rep_fb)
         self.assertIn("Power Budget", rep_fb)
@@ -215,21 +215,21 @@ class CliAndGuiHelperTests(unittest.TestCase):
         self.assertFalse(ev_fb_ov.dorm_capacity_feasible)
         self.assertFalse(ev_fb_ov.fully_sustainable)
         rep_fb_ov = gui_app.build_full_text_report(
-            "test", len(self.owned_ops), ev_fb_ov, cfg_fb_overflow, "cycle_avg", "uncapped"
+            "test", len(self.owned_ops), ev_fb_ov, cfg_fb_overflow, "cycle_avg"
         )
         self.assertIn("OVERFLOW", rep_fb_ov)
 
         ev_c3 = optimize_cyclic_three_shifts(self.owned_ops, cfg_fb, shift_hours=12.0)
-        rep_c3 = gui_app.build_cyclic_text_report("test", len(self.owned_ops), ev_c3, cfg_fb, "uncapped")
+        rep_c3 = gui_app.build_cyclic_text_report("test", len(self.owned_ops), ev_c3, cfg_fb)
         self.assertIn("schedule=3x12h", rep_c3)
         self.assertIn("10-Cycle Check", rep_c3)
         self.assertIn("Shift 3", rep_c3)
         self.assertNotIn("value_drones=on", rep_c3)
 
         from src.evaluator import compute_drone_value
-        dval = compute_drone_value(cfg_fb, focus="parity", gold_mode="uncapped")
+        dval = compute_drone_value(cfg_fb, focus="parity")
         rep_c3_dv = gui_app.build_cyclic_text_report(
-            "test", len(self.owned_ops), ev_c3, cfg_fb, "uncapped", drone_lmd_value=dval
+            "test", len(self.owned_ops), ev_c3, cfg_fb, drone_lmd_value=dval
         )
         self.assertIn("value_drones=on", rep_c3_dv)
 
@@ -264,7 +264,7 @@ class CliAndGuiHelperTests(unittest.TestCase):
         self.assertFalse(d_on["auto_factory_split"])
 
         rep_c3_as = gui_app.build_cyclic_text_report(
-            "test", len(self.owned_ops), ev_c3, cfg_fb, "uncapped", auto_factory_split=True
+            "test", len(self.owned_ops), ev_c3, cfg_fb, auto_factory_split=True
         )
         self.assertIn("auto_factory_split=on", rep_c3_as)
 

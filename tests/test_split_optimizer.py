@@ -169,7 +169,7 @@ class SplitOptimizerTests(unittest.TestCase):
             ]
         )
         cfg = build_layout_config(self.base_config, tp_levels=[2], gold_levels=[3, 3], exp_levels=[])
-        base_ev = optimize_two_shifts(ops, cfg, mode="cycle_avg", gold_mode="uncapped", focus="exp")
+        base_ev = optimize_two_shifts(ops, cfg, mode="cycle_avg", focus="exp")
 
         res = optimize_with_auto_factory_split(
             ops,
@@ -177,7 +177,6 @@ class SplitOptimizerTests(unittest.TestCase):
             scope="tp_factory",
             schedule="2shift",
             mode="cycle_avg",
-            gold_mode="uncapped",
             focus="exp",
         )
         self.assertEqual(res.tested_splits, 3)
@@ -215,7 +214,7 @@ class SplitOptimizerTests(unittest.TestCase):
             ]
         )
         cfg = build_layout_config(self.base_config, tp_levels=[3], gold_levels=[], exp_levels=[3, 3, 2])
-        base_ev = optimize_two_shifts(ops, cfg, mode="cycle_avg", gold_mode="balanced", focus="parity")
+        base_ev = optimize_two_shifts(ops, cfg, mode="cycle_avg", focus="parity")
 
         res = optimize_with_auto_factory_split(
             ops,
@@ -223,7 +222,6 @@ class SplitOptimizerTests(unittest.TestCase):
             scope="tp_factory",
             schedule="2shift",
             mode="cycle_avg",
-            gold_mode="balanced",
             focus="parity",
         )
         self.assertEqual(res.tested_splits, 6)
@@ -252,16 +250,15 @@ class SplitOptimizerTests(unittest.TestCase):
             power_levels=[3],
             dorm_levels=[1, 1, 1, 1],
         )
-        dv_base = compute_drone_value(cfg_small, focus="parity", gold_mode="uncapped")
+        dv_base = compute_drone_value(cfg_small, focus="parity")
         base_ev = optimize_cyclic_three_shifts(
-            ops, cfg_small, shift_hours=12.0, gold_mode="uncapped", focus="parity", drone_lmd_value=dv_base
+            ops, cfg_small, shift_hours=12.0, focus="parity", drone_lmd_value=dv_base
         )
         res_small = optimize_with_auto_factory_split(
             ops,
             cfg_small,
             scope="full_base",
             schedule="3x12h",
-            gold_mode="uncapped",
             focus="parity",
             value_drones=True,
         )
@@ -280,9 +277,9 @@ class SplitOptimizerTests(unittest.TestCase):
             power_levels=[3],
             dorm_levels=[1, 1, 1, 1],
         )
-        dv_scr = compute_drone_value(cfg_screen, focus="exp", gold_mode="uncapped")
+        dv_scr = compute_drone_value(cfg_screen, focus="exp")
         base_scr_ev = optimize_cyclic_three_shifts(
-            ops, cfg_screen, shift_hours=12.0, gold_mode="uncapped", focus="exp", drone_lmd_value=dv_scr
+            ops, cfg_screen, shift_hours=12.0, focus="exp", drone_lmd_value=dv_scr
         )
         progress_msgs: list[str] = []
         res_screen = optimize_with_auto_factory_split(
@@ -290,7 +287,6 @@ class SplitOptimizerTests(unittest.TestCase):
             cfg_screen,
             scope="full_base",
             schedule="3x12h",
-            gold_mode="uncapped",
             focus="exp",
             value_drones=True,
             max_full_solves=2,
@@ -302,6 +298,28 @@ class SplitOptimizerTests(unittest.TestCase):
         self.assertGreaterEqual(
             res_screen.evaluation.objective_per_hour, base_scr_ev.objective_per_hour - 1e-6
         )
+
+    def test_auto_split_never_drops_exp_to_zero_under_parity(self) -> None:
+        ops = self._build_small_ops(
+            [
+                "Proviso", "Tequila", "Shamare", "Bibeak", "Exusiai", "Lemuen",
+                "Texas", "Lappland", "Closure", "Mousse", "Quartz", "Vina Victoria",
+                "Purestream", "Gravel", "Vanilla", "Jessica", "Haze", "Spot",
+                "Ptilopsis", "Nasti", "Vermeil", "Beanstalk", "Cuora", "Popukar",
+                "Vigna", "Fang", "Steward", "Perfumer", "Mechanist", "Noir Corne",
+            ]
+        )
+        cfg = build_layout_config(self.base_config, tp_levels=[2, 3], gold_levels=[3, 3], exp_levels=[3, 2, 2])
+        res = optimize_with_auto_factory_split(
+            ops,
+            cfg,
+            scope="tp_factory",
+            schedule="2shift",
+            mode="cycle_avg",
+            focus="parity",
+        )
+        self.assertGreaterEqual(len(res.chosen_split[0]), 1)
+        self.assertGreaterEqual(len(res.chosen_split[1]), 1)
 
 
 if __name__ == "__main__":

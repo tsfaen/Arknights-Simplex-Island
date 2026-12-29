@@ -2204,11 +2204,16 @@ def evaluate_full_shift(
     )
 
 
+def uses_balanced_gold(config: dict[str, Any]) -> bool:
+    """Return True when the base has both Trading Posts and Factories (enforce Gold conservation)."""
+    facs = config["facilities"]
+    return bool(facs.get("trading_posts")) and bool(facs.get("factories"))
+
+
 def evaluate_full_two_shift_schedule(
     shift_a: dict[str, tuple[OwnedOperator, ...]],
     shift_b: dict[str, tuple[OwnedOperator, ...]],
     config: dict[str, Any],
-    gold_mode: str = "uncapped",
     drone_lmd_value: float = 0.0,
     allow_immortal_cc_reuse: bool = True,
 ) -> FullTwoShiftEvaluation:
@@ -2343,11 +2348,11 @@ def evaluate_full_two_shift_schedule(
     drone_summary = ""
     if drone_lmd_value > 0.0:
         drone_bonus, drone_summary = evaluate_optimal_drone_allocation(
-            [eval_a, eval_b], [w_a, w_b], config, gold_mode, shift_labels=["Shift A", "Shift B"]
+            [eval_a, eval_b], [w_a, w_b], config, shift_labels=["Shift A", "Shift B"]
         )
 
     effective_tp_lmd = avg_tp_lmd
-    if gold_mode == "balanced":
+    if uses_balanced_gold(config):
         if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
             effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
         surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
@@ -2403,7 +2408,6 @@ def evaluate_full_cyclic_schedule(
     shifts: list[dict[str, tuple[OwnedOperator, ...]]] | tuple[dict[str, tuple[OwnedOperator, ...]], ...],
     shift_hours: float,
     config: dict[str, Any],
-    gold_mode: str = "uncapped",
     drone_lmd_value: float = 0.0,
     sim_cycles: int = 10,
 ) -> FullCyclicEvaluation:
@@ -2412,8 +2416,6 @@ def evaluate_full_cyclic_schedule(
         raise ValueError("shifts must be non-empty.")
     if shift_hours <= 0:
         raise ValueError("shift_hours must be > 0.")
-    if gold_mode not in ("uncapped", "balanced"):
-        raise ValueError(f"Unknown gold_mode '{gold_mode}'. Use 'uncapped' or 'balanced'.")
     if sim_cycles < 2:
         raise ValueError("sim_cycles must be >= 2 to verify cyclic steady state.")
 
@@ -2584,12 +2586,11 @@ def evaluate_full_cyclic_schedule(
             evals,
             [w] * num_shifts,
             config,
-            gold_mode,
             shift_labels=[f"Shift {i + 1}" for i in range(num_shifts)],
         )
 
     effective_tp_lmd = avg_tp_lmd
-    if gold_mode == "balanced":
+    if uses_balanced_gold(config):
         if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
             effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
         surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
@@ -2635,7 +2636,6 @@ def evaluate_two_shift_schedule(
     shift_a: dict[str, tuple[OwnedOperator, ...]],
     shift_b: dict[str, tuple[OwnedOperator, ...]],
     config: dict[str, Any],
-    gold_mode: str = "uncapped",
 ) -> TwoShiftEvaluation:
     """Simulate full Shift A -> Dorm Recovery (Shift B) -> Shift A cycle."""
     morale_cfg = config["morale"]
@@ -2677,7 +2677,7 @@ def evaluate_two_shift_schedule(
     avg_exp = w_a * eval_a.exp_per_hour + w_b * eval_b.exp_per_hour
 
     effective_tp_lmd = avg_tp_lmd
-    if gold_mode == "balanced":
+    if uses_balanced_gold(config):
         if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
             effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
         surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
@@ -2717,7 +2717,6 @@ def evaluate_optimal_drone_allocation(
     shifts: list[FullShiftEvaluation] | tuple[FullShiftEvaluation, ...],
     shift_weights: list[float] | tuple[float, ...],
     config: dict[str, Any],
-    gold_mode: str = "uncapped",
     shift_labels: list[str] | None = None,
 ) -> tuple[float, str]:
     """Allocate generated Power Plant drones to the highest-value actual staffed room(s)."""
@@ -2742,7 +2741,7 @@ def evaluate_optimal_drone_allocation(
     tp_name_by_id = {tp["id"]: tp.get("name", tp["id"]) for tp in tp_list}
     labels = shift_labels if (shift_labels and len(shift_labels) == len(shifts)) else [f"S{i + 1}" for i in range(len(shifts))]
 
-    if gold_mode != "balanced":
+    if not uses_balanced_gold(config):
         total_bonus = 0.0
         per_shift_targets: list[tuple[str, str]] = []
         for idx, (sh, wt) in enumerate(zip(shifts, shift_weights)):
@@ -2890,7 +2889,6 @@ def evaluate_optimal_drone_allocation(
 def compute_drone_value(
     config: dict[str, Any],
     focus: str = "parity",
-    gold_mode: str = "uncapped",
 ) -> float:
     """Compute first-principles value per Power Plant drone (1 drone = 3 min = 0.05 hr of base production)."""
     econ = config["economics"]
@@ -2911,7 +2909,7 @@ def compute_drone_value(
         if f.get("product") != "F_GOLD":
             exp_base_hr = float(econ["exp_factory_base_exp_per_hour"][str(int(f["level"]))])
             candidates.append(drone_hours * exp_base_hr * w_exp)
-    if gold_mode == "uncapped":
+    if not uses_balanced_gold(config):
         for tp in facs.get("trading_posts", []):
             tp_cfg = econ["trading_post_base"][str(int(tp["level"]))]
             order_probs = tp_cfg["order_probs"]

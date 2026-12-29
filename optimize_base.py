@@ -411,12 +411,6 @@ def main(argv: list[str] | None = None) -> int:
         help="2-shift optimization mode: 'cycle_avg' or 'greedy_shift_a'.",
     )
     parser.add_argument(
-        "--gold-mode",
-        choices=("uncapped", "balanced"),
-        default="uncapped",
-        help="'uncapped' assumes reserves/drones cover deficits; 'balanced' penalizes TP LMD if gold runs dry.",
-    )
-    parser.add_argument(
         "--focus",
         choices=("parity", "gold", "exp"),
         default="parity",
@@ -533,7 +527,6 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             schedule=args.schedule,
             mode=args.mode,
-            gold_mode=args.gold_mode,
             focus=args.focus,
             value_drones=args.value_drones,
         )
@@ -542,7 +535,7 @@ def main(argv: list[str] | None = None) -> int:
         drone_val = split_res.drone_lmd_value
     else:
         drone_val = (
-            compute_drone_value(config, focus=args.focus, gold_mode=args.gold_mode)
+            compute_drone_value(config, focus=args.focus)
             if (args.scope == "full_base" and args.value_drones)
             else 0.0
         )
@@ -560,10 +553,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.scope == "tp_factory":
         if split_res is None:
             ev = optimize_two_shifts(
-                owned_ops, config, mode=args.mode, gold_mode=args.gold_mode, focus=args.focus
+                owned_ops, config, mode=args.mode, focus=args.focus
             )
         print(
-            f"\n=== {format_layout_summary(config)} Two-Shift Summary (scope=tp_factory, mode={args.mode}, gold_mode={args.gold_mode}, focus={args.focus}{split_tag}) ==="
+            f"\n=== {format_layout_summary(config)} Two-Shift Summary (scope=tp_factory, mode={args.mode}, focus={args.focus}{split_tag}) ==="
         )
         if split_res is not None:
             print(_split_line(), end="")
@@ -589,12 +582,12 @@ def main(argv: list[str] | None = None) -> int:
     elif args.schedule == "2shift":
         if split_res is None:
             ev = optimize_two_shifts_stage2(
-                owned_ops, config, mode=args.mode, gold_mode=args.gold_mode, focus=args.focus, drone_lmd_value=drone_val
+                owned_ops, config, mode=args.mode, focus=args.focus, drone_lmd_value=drone_val
             )
         pwr = config["power"]
         print(
             f"\n=== {format_layout_summary(config)} Full-Base Two-Shift Summary "
-            f"(Power {pwr['power_used']}/{pwr['power_supply']}, mode={args.mode}, gold_mode={args.gold_mode}, focus={args.focus}{drone_tag}{split_tag}) ==="
+            f"(Power {pwr['power_used']}/{pwr['power_supply']}, mode={args.mode}, focus={args.focus}{drone_tag}{split_tag}) ==="
         )
         if split_res is not None:
             print(_split_line(), end="")
@@ -633,12 +626,12 @@ def main(argv: list[str] | None = None) -> int:
         shift_hours = 12.0 if args.schedule == "3x12h" else 8.0
         if split_res is None:
             ev = optimize_cyclic_three_shifts(
-                owned_ops, config, shift_hours=shift_hours, gold_mode=args.gold_mode, focus=args.focus, drone_lmd_value=drone_val
+                owned_ops, config, shift_hours=shift_hours, focus=args.focus, drone_lmd_value=drone_val
             )
         pwr = config["power"]
         print(
             f"\n=== {format_layout_summary(config)} Cyclic 3×{int(shift_hours)}h Summary "
-            f"(Power {pwr['power_used']}/{pwr['power_supply']}, gold_mode={args.gold_mode}, focus={args.focus}{drone_tag}{split_tag}) ==="
+            f"(Power {pwr['power_used']}/{pwr['power_supply']}, focus={args.focus}{drone_tag}{split_tag}) ==="
         )
         if split_res is not None:
             print(_split_line(), end="")

@@ -211,7 +211,6 @@ def build_text_report(
     ev: TwoShiftEvaluation,
     config: dict[str, Any],
     mode: str,
-    gold_mode: str,
     focus: str = "parity",
     auto_factory_split: bool = False,
 ) -> str:
@@ -220,7 +219,7 @@ def build_text_report(
     lines.append(f"Source           : {source_desc} ({owned_count} owned operators)")
     lines.append(f"Base Layout      : {format_layout_summary(config)}")
     lines.append(
-        f"Settings         : scope=tp_factory, schedule=2shift, mode={mode}, gold_mode={gold_mode}, "
+        f"Settings         : scope=tp_factory, schedule=2shift, mode={mode}, "
         f"focus={focus}{split_tag}, dorm_recovery={config['morale']['dorm_recovery_per_hour']}/hr"
     )
     lines.append("")
@@ -269,7 +268,6 @@ def build_full_text_report(
     ev: FullTwoShiftEvaluation,
     config: dict[str, Any],
     mode: str,
-    gold_mode: str,
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
     auto_factory_split: bool = False,
@@ -283,7 +281,7 @@ def build_full_text_report(
     lines.append(f"Base Layout      : {format_layout_summary(config)}")
     lines.append(f"Power Budget     : {pwr['power_used']}/{pwr['power_supply']} ({pwr_status})")
     lines.append(
-        f"Settings         : scope=full_base, schedule=2shift, mode={mode}, gold_mode={gold_mode}, "
+        f"Settings         : scope=full_base, schedule=2shift, mode={mode}, "
         f"focus={focus}{drone_tag}{split_tag}, dorm_recovery={config['morale']['dorm_recovery_per_hour']}/hr"
     )
     lines.append("")
@@ -347,7 +345,6 @@ def build_cyclic_text_report(
     owned_count: int,
     ev: FullCyclicEvaluation,
     config: dict[str, Any],
-    gold_mode: str,
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
     auto_factory_split: bool = False,
@@ -363,7 +360,7 @@ def build_cyclic_text_report(
     lines.append(f"Power Budget     : {pwr['power_used']}/{pwr['power_supply']} ({pwr_status})")
     lines.append(
         f"Settings         : scope=full_base, schedule={ev.num_shifts}x{int(ev.shift_hours)}h, "
-        f"gold_mode={gold_mode}, focus={focus}{drone_tag}{split_tag}, dorm_recovery={config['morale']['dorm_recovery_per_hour']}/hr"
+        f"focus={focus}{drone_tag}{split_tag}, dorm_recovery={config['morale']['dorm_recovery_per_hour']}/hr"
     )
     lines.append("")
     lines.append("=== Cyclic Rotation Summary ===")
@@ -1007,16 +1004,6 @@ class OptimizerApp(tk.Tk):
         )
         self.mode_cb.pack(side="left", padx=(0, 14))
 
-        ttk.Label(opt_row, text="Gold Balance:", style="Panel.TLabel").pack(side="left", padx=(0, 5))
-        self.gold_mode_var = tk.StringVar(value="uncapped")
-        ttk.Combobox(
-            opt_row,
-            textvariable=self.gold_mode_var,
-            values=("uncapped", "balanced"),
-            state="readonly",
-            width=11,
-        ).pack(side="left", padx=(0, 14))
-
         ttk.Label(opt_row, text="Focus:", style="Panel.TLabel").pack(side="left", padx=(0, 5))
         self.focus_var = tk.StringVar(value=FOCUS_OPTIONS[0][0])
         ttk.Combobox(
@@ -1461,7 +1448,6 @@ class OptimizerApp(tk.Tk):
         if scope == "tp_factory":
             schedule = "2shift"
         mode = self.mode_var.get()
-        gold_mode = self.gold_mode_var.get()
         focus = LABEL_TO_FOCUS.get(self.focus_var.get(), "parity")
         value_drones = bool(self.value_drones_var.get()) and scope == "full_base"
         auto_factory_split = bool(self.auto_split_var.get())
@@ -1493,7 +1479,6 @@ class OptimizerApp(tk.Tk):
                 scope,
                 schedule,
                 mode,
-                gold_mode,
                 dorm_rate,
                 focus,
                 value_drones,
@@ -1512,7 +1497,6 @@ class OptimizerApp(tk.Tk):
         scope: str,
         schedule: str,
         mode: str,
-        gold_mode: str,
         dorm_rate: float,
         focus: str,
         value_drones: bool,
@@ -1587,7 +1571,6 @@ class OptimizerApp(tk.Tk):
                     scope=scope,
                     schedule=schedule,
                     mode=mode,
-                    gold_mode=gold_mode,
                     focus=focus,
                     value_drones=value_drones,
                     progress_cb=lambda msg: self._result_queue.put(("status", msg)),
@@ -1602,7 +1585,6 @@ class OptimizerApp(tk.Tk):
                         ev,  # type: ignore[arg-type]
                         config,
                         mode,
-                        gold_mode,
                         focus=focus,
                         auto_factory_split=True,
                     )
@@ -1613,7 +1595,6 @@ class OptimizerApp(tk.Tk):
                         ev,  # type: ignore[arg-type]
                         config,
                         mode,
-                        gold_mode,
                         focus=focus,
                         drone_lmd_value=drone_val,
                         auto_factory_split=True,
@@ -1624,39 +1605,38 @@ class OptimizerApp(tk.Tk):
                         len(owned_ops),
                         ev,  # type: ignore[arg-type]
                         config,
-                        gold_mode,
                         focus=focus,
                         drone_lmd_value=drone_val,
                         auto_factory_split=True,
                     )
             else:
                 drone_val = (
-                    compute_drone_value(config, focus=focus, gold_mode=gold_mode)
+                    compute_drone_value(config, focus=focus)
                     if (scope == "full_base" and value_drones)
                     else 0.0
                 )
                 if scope == "tp_factory":
                     self._result_queue.put(("status", "Solving TP + Factory Only (2-shift)..."))
                     ev = optimize_two_shifts(
-                        owned_ops, config, mode=mode, gold_mode=gold_mode, focus=focus
+                        owned_ops, config, mode=mode, focus=focus
                     )
-                    report = build_text_report(source, len(owned_ops), ev, config, mode, gold_mode, focus=focus)
+                    report = build_text_report(source, len(owned_ops), ev, config, mode, focus=focus)
                 elif schedule == "2shift":
                     self._result_queue.put(("status", "Solving Full Base (2-shift)..."))
                     ev = optimize_two_shifts_stage2(
-                        owned_ops, config, mode=mode, gold_mode=gold_mode, focus=focus, drone_lmd_value=drone_val
+                        owned_ops, config, mode=mode, focus=focus, drone_lmd_value=drone_val
                     )
                     report = build_full_text_report(
-                        source, len(owned_ops), ev, config, mode, gold_mode, focus=focus, drone_lmd_value=drone_val
+                        source, len(owned_ops), ev, config, mode, focus=focus, drone_lmd_value=drone_val
                     )
                 else:
                     shift_hours = 12.0 if schedule == "3x12h" else 8.0
                     self._result_queue.put(("status", f"Solving Full Base (3×{int(shift_hours)}h cyclic)..."))
                     ev = optimize_cyclic_three_shifts(
-                        owned_ops, config, shift_hours=shift_hours, gold_mode=gold_mode, focus=focus, drone_lmd_value=drone_val
+                        owned_ops, config, shift_hours=shift_hours, focus=focus, drone_lmd_value=drone_val
                     )
                     report = build_cyclic_text_report(
-                        source, len(owned_ops), ev, config, gold_mode, focus=focus, drone_lmd_value=drone_val
+                        source, len(owned_ops), ev, config, focus=focus, drone_lmd_value=drone_val
                     )
 
             self._result_queue.put(

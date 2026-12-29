@@ -252,7 +252,7 @@ class FullBaseCrossRoomTests(unittest.TestCase):
         cfg = build_full_base_config(
             self.base_config,
             tp_levels=[2, 3],
-            gold_levels=[3, 3],
+            gold_levels=[3, 3, 3, 3, 3],
             exp_levels=[],
             power_levels=[3],
             dorm_levels=[1, 1, 1, 1],
@@ -264,7 +264,7 @@ class FullBaseCrossRoomTests(unittest.TestCase):
         durin = _make_op(self.db, "Durin", elite=0)
         minimalist = _make_op(self.db, "Minimalist")
         roster = [proviso, tuye, pozemka, myrtle, durin, minimalist]
-        roster.extend(_generic_fillers(self.db, {o.name for o in roster}, 12))
+        roster.extend(_generic_fillers(self.db, {o.name for o in roster}, 14))
 
         from src.full_base_optimizer import _evaluate_stage2_regime
         reg = _evaluate_stage2_regime(
@@ -285,7 +285,7 @@ class FullBaseCrossRoomTests(unittest.TestCase):
             for tpl in templates
         }
         sol = _solve_milp_model_stage2(
-            templates, teams_a, teams_a, {}, {}, w_a=1.0, w_b=0.0, config=cfg, gold_mode="uncapped",
+            templates, teams_a, teams_a, {}, {}, w_a=1.0, w_b=0.0, config=cfg,
             solve_a=True, solve_b=False, reg_a=reg, duration_a=12.0, time_limit_ms=5000,
         )
         self.assertIsNotNone(sol)
@@ -296,7 +296,7 @@ class FullBaseCrossRoomTests(unittest.TestCase):
         self.assertIn("Tuye", {o.name for o in ev.rooms["tp_1"].operators})
         self.assertIn("Proviso", {o.name for o in ev.rooms["tp_1"].operators})
         self.assertIn("Pozëmka", {o.name for o in ev.rooms["tp_2"].operators})
-        self.assertEqual(ev.rooms["tp_1"].efficiency_pct, 52.0)  # Tuye(5 + 15*3 = 50%) + 2% innate
+        self.assertEqual(ev.rooms["tp_1"].efficiency_pct, 67.0)  # Tuye(5 + 15*4 = 65%) + 2% innate
 
     def test_cross_room_muelsyse_nasti_rhine_and_vigil_reception_bellone(self) -> None:
         from src.evaluator import evaluate_full_shift
@@ -352,7 +352,7 @@ class FullBaseCrossRoomTests(unittest.TestCase):
             has_free_office=True, has_free_rec=True, free_power_ids=["power_1"], disallow_bots_in_power=False,
         )
         sol = _solve_milp_model_stage2(
-            templates, teams_a, teams_a, {}, {}, w_a=1.0, w_b=0.0, config=cfg, gold_mode="uncapped",
+            templates, teams_a, teams_a, {}, {}, w_a=1.0, w_b=0.0, config=cfg,
             solve_a=True, solve_b=False,
             free_power_a=fp, free_power_slots_a=["power_1"], free_office_a=fo, free_rec_a=fr,
             reg_a=reg, duration_a=12.0, time_limit_ms=6000, return_support=True,
@@ -457,7 +457,7 @@ class FullBaseCrossRoomTests(unittest.TestCase):
         )
         self.assertTrue(any(c.is_operation_platform for c in fp))
         sol = _solve_milp_model_stage2(
-            tpls, teams_a, teams_a, {}, {}, w_a=1.0, w_b=0.0, config=cfg_1pp, gold_mode="uncapped",
+            tpls, teams_a, teams_a, {}, {}, w_a=1.0, w_b=0.0, config=cfg_1pp,
             solve_a=True, solve_b=False,
             free_power_a=fp, free_power_slots_a=["power_1"], free_office_a=fo, free_rec_a=fr,
             reg_a=reg_empty, duration_a=12.0, time_limit_ms=4000, return_support=True,

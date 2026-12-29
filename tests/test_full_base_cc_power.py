@@ -648,7 +648,7 @@ class FullBaseCCPowerTests(unittest.TestCase):
         fillers = [op for op in self.all_ops if op.char_id not in used and op.name not in r6][:30]
         roster = named + fillers
 
-        ev = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", gold_mode="uncapped")
+        ev = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg")
         self.assertTrue(ev.steady_state_feasible)
 
         dorm_ids = {d["id"] for d in cfg_small["facilities"]["dormitories"]}
@@ -693,9 +693,9 @@ class FullBaseCCPowerTests(unittest.TestCase):
 
         cfg_small = build_full_base_config(
             self.base_config,
-            tp_levels=[2],
-            gold_levels=[2],
-            exp_levels=[2],
+            tp_levels=[3],
+            gold_levels=[3],
+            exp_levels=[3],
             power_levels=[3],
             dorm_levels=[1, 1],
         )
@@ -735,9 +735,9 @@ class FullBaseCCPowerTests(unittest.TestCase):
         fillers = [op for op in self.all_ops if op.char_id not in used and op.name not in r6][:21]
         roster = named + fillers
 
-        ev_bal = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", gold_mode="balanced", focus="parity")
-        ev_gold = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", gold_mode="uncapped", focus="gold")
-        ev_exp = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", gold_mode="uncapped", focus="exp")
+        ev_bal = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", focus="parity")
+        ev_gold = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", focus="gold")
+        ev_exp = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", focus="exp")
 
         self.assertTrue(ev_bal.steady_state_feasible)
         self.assertTrue(ev_gold.steady_state_feasible)

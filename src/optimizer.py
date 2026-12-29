@@ -14,6 +14,7 @@ from src.evaluator import (
     evaluate_factory,
     evaluate_trading_post,
     evaluate_two_shift_schedule,
+    uses_balanced_gold,
 )
 from src.roster import OwnedOperator
 from src.skills import (
@@ -741,7 +742,6 @@ def _solve_milp_model(
     w_a: float,
     w_b: float,
     config: dict[str, Any],
-    gold_mode: str,
     forbidden_a: frozenset[str] = frozenset(),
     solve_a: bool = True,
     solve_b: bool = True,
@@ -751,9 +751,15 @@ def _solve_milp_model(
     tpl_by_key = {t.key: t for t in templates}
     all_fids = [fid for tpl in templates for fid in tpl.facility_ids]
 
+    weights = config["economics"]["weights"]
+    w_gold = float(weights["factory_gold_lmd_equiv"])
+    w_exp = float(weights["factory_exp"])
+    lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
+
     def _build_and_solve(ratio_override: float | None = None) -> tuple[
         dict[str, tuple[OwnedOperator, ...]],
         dict[str, tuple[OwnedOperator, ...]],
+        float,
         float,
         float,
         float,
@@ -837,7 +843,7 @@ def _solve_milp_model(
         g_cons_expr = solver.Sum(gold_cons_terms) if gold_cons_terms else 0.0
         exp_expr = solver.Sum(exp_terms) if exp_terms else 0.0
 
-        if gold_mode == "balanced" and solve_a and solve_b:
+        if uses_balanced_gold(config):
             eff_lmd = solver.NumVar(0.0, 50_000.0, "eff_lmd")
             solver.Add(eff_lmd <= lmd_expr)
             ratio = ratio_override if ratio_override is not None else lmd_per_gold
@@ -845,7 +851,7 @@ def _solve_milp_model(
 
             surplus_gold = solver.NumVar(0.0, 500.0, "surplus_gold")
             has_surplus = solver.BoolVar("has_surplus")
-            big_m = 200.0
+            big_m = 25.0
             solver.Add(surplus_gold <= g_prod_expr - g_cons_expr + big_m * (1.0 - has_surplus))
             solver.Add(surplus_gold <= big_m * has_surplus)
 
@@ -878,17 +884,30 @@ def _solve_milp_model(
         lmd_val = float(lmd_expr.solution_value()) if hasattr(lmd_expr, "solution_value") else float(lmd_expr)
         gp_val = float(g_prod_expr.solution_value()) if hasattr(g_prod_expr, "solution_value") else float(g_prod_expr)
         gc_val = float(g_cons_expr.solution_value()) if hasattr(g_cons_expr, "solution_value") else float(g_cons_expr)
-        return out_a, out_b, lmd_val, gp_val, gc_val
+        exp_val = float(exp_expr.solution_value()) if hasattr(exp_expr, "solution_value") else float(exp_expr)
+        return out_a, out_b, lmd_val, gp_val, gc_val, exp_val
+
+    def _true_bal_score(lmd_v: float, gp_v: float, gc_v: float, exp_v: float) -> float:
+        eff = lmd_v if (gc_v <= gp_v + 1e-9 or gc_v <= 1e-9) else lmd_v * (gp_v / gc_v)
+        surp = max(0.0, gp_v - gc_v)
+        return w_gold * (eff + 0.05 * lmd_per_gold * surp) + w_exp * exp_v
 
     res = _build_and_solve(ratio_override=None)
     if res is None:
         return None
-    out_a, out_b, lmd_val, gp_val, gc_val = res
+    out_a, out_b, lmd_val, gp_val, gc_val, exp_val = res
 
-    if gold_mode == "balanced" and solve_a and solve_b and gc_val > gp_val + 1e-6 and gc_val > 1e-6:
+    if (
+        uses_balanced_gold(config)
+        and gc_val > 1e-6
+        and abs((lmd_val / gc_val) - lmd_per_gold) > 1e-3
+    ):
         res2 = _build_and_solve(ratio_override=lmd_val / gc_val)
         if res2 is not None:
-            out_a, out_b = res2[0], res2[1]
+            sc1 = _true_bal_score(lmd_val, gp_val, gc_val, exp_val)
+            sc2 = _true_bal_score(res2[2], res2[3], res2[4], res2[5])
+            if sc2 >= sc1 - 1e-6:
+                out_a, out_b = res2[0], res2[1]
 
     return out_a, out_b
 
@@ -918,7 +937,6 @@ def optimize_two_shifts(
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     mode: str = "cycle_avg",
-    gold_mode: str = "uncapped",
     focus: str = "parity",
 ) -> TwoShiftEvaluation:
     """Find provably optimal Shift A and Shift B assignments across all 7 stations using MILP.
@@ -933,8 +951,6 @@ def optimize_two_shifts(
     """
     if mode not in ("cycle_avg", "greedy_shift_a"):
         raise ValueError(f"Unknown mode '{mode}'. Use 'cycle_avg' or 'greedy_shift_a'.")
-    if gold_mode not in ("uncapped", "balanced"):
-        raise ValueError(f"Unknown gold_mode '{gold_mode}'. Use 'uncapped' or 'balanced'.")
 
     effective_config = apply_focus_weights(config, focus)
     weights = effective_config["economics"]["weights"]
@@ -986,7 +1002,6 @@ def optimize_two_shifts(
             w_a=1.0,
             w_b=0.0,
             config=effective_config,
-            gold_mode=gold_mode,
             solve_a=True,
             solve_b=False,
         )
@@ -995,7 +1010,7 @@ def optimize_two_shifts(
         shift_a = _fill_partial_rooms(shift_a, facilities_ordered, owned_ops, used_a)
 
         init_eval = evaluate_two_shift_schedule(
-            shift_a, {f["id"]: () for f in facilities_ordered}, effective_config, gold_mode
+            shift_a, {f["id"]: () for f in facilities_ordered}, effective_config
         )
         max_b_drain = min(max_morale / t_b, (dorm_rec * init_eval.shift_a_hours) / t_b)
         teams_b_feasible = {
@@ -1009,7 +1024,6 @@ def optimize_two_shifts(
             w_a=0.0,
             w_b=1.0,
             config=effective_config,
-            gold_mode=gold_mode,
             forbidden_a=frozenset(used_a),
             solve_a=False,
             solve_b=True,
@@ -1017,7 +1031,7 @@ def optimize_two_shifts(
         shift_b = solved_b[1] if solved_b else {f["id"]: () for f in facilities_ordered}
         used_all = set(used_a) | {op.char_id for ops in shift_b.values() for op in ops}
         shift_b = _fill_partial_rooms(shift_b, facilities_ordered, owned_ops, used_all)
-        return evaluate_two_shift_schedule(shift_a, shift_b, effective_config, gold_mode=gold_mode)
+        return evaluate_two_shift_schedule(shift_a, shift_b, effective_config)
 
     # cycle_avg mode: sweep attainable Shift A drain caps, solving Shift A + B jointly via MILP
     raw_caps = sorted({
@@ -1076,7 +1090,6 @@ def optimize_two_shifts(
             w_a=w_a,
             w_b=w_b,
             config=effective_config,
-            gold_mode=gold_mode,
             solve_a=True,
             solve_b=True,
         )
@@ -1089,7 +1102,7 @@ def optimize_two_shifts(
         used_all = set(used_a) | {op.char_id for ops in shift_b.values() for op in ops}
         shift_b = _fill_partial_rooms(shift_b, facilities_ordered, owned_ops, used_all)
 
-        ev = evaluate_two_shift_schedule(shift_a, shift_b, effective_config, gold_mode=gold_mode)
+        ev = evaluate_two_shift_schedule(shift_a, shift_b, effective_config)
         if not ev.steady_state_feasible:
             continue
         if best_eval is None or ev.objective_per_hour > best_eval.objective_per_hour + 1e-6:
@@ -1097,6 +1110,6 @@ def optimize_two_shifts(
 
     if best_eval is None:
         empty = {f["id"]: () for f in facilities_ordered}
-        return evaluate_two_shift_schedule(empty, empty, effective_config, gold_mode=gold_mode)
+        return evaluate_two_shift_schedule(empty, empty, effective_config)
 
     return best_eval
