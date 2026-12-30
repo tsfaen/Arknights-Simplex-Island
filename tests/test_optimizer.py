@@ -8,12 +8,17 @@ from pathlib import Path
 
 from src.evaluator import (
     build_base_context,
+    compute_balanced_gold_effective_lmd,
     evaluate_factory,
+    evaluate_full_shift,
+    evaluate_optimal_drone_allocation,
     evaluate_trading_post,
     evaluate_two_shift_schedule,
+    extract_tp_streams,
+    score_balanced_gold_objective,
 )
-from src.layout import apply_layout_preset, build_layout_config, extract_layout_levels
-from src.optimizer import optimize_two_shifts
+from src.layout import apply_layout_preset, build_full_base_config, build_layout_config, extract_layout_levels
+from src.optimizer import BalancedGoldAccumulator, optimize_two_shifts
 from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -263,18 +268,99 @@ class BaseOptimizerTests(unittest.TestCase):
         self.assertTrue(ev_bal.steady_state_feasible)
         w_a = ev_bal.shift_a_hours / ev_bal.cycle_hours
         w_b = ev_bal.shift_b_hours / ev_bal.cycle_hours
-        raw_tp_lmd = (
-            w_a * ev_bal.shift_a.trading_lmd_per_hour
-            + w_b * ev_bal.shift_b.trading_lmd_per_hour
-        )
+        tp_streams = extract_tp_streams([ev_bal.shift_a, ev_bal.shift_b], [w_a, w_b], self.config)
         gp = ev_bal.avg_gold_produced_per_hour
         gc = ev_bal.avg_gold_consumed_per_hour
-        eff_lmd = raw_tp_lmd if (gc <= gp + 1e-9 or gc <= 1e-9) else raw_tp_lmd * (gp / gc)
+        eff_lmd, raw_tp_lmd, _ = compute_balanced_gold_effective_lmd(tp_streams, gp)
         self.assertAlmostEqual(ev_bal.avg_trading_lmd_per_hour, eff_lmd, places=4)
         excess_tp = max(0.0, raw_tp_lmd - eff_lmd)
         surplus_hr = max(0.0, gp - gc)
         expected_obj = eff_lmd + 0.001 * excess_tp + 0.05 * 500.0 * surplus_hr + ev_bal.avg_exp_per_hour
         self.assertAlmostEqual(ev_bal.objective_per_hour, expected_obj, places=4)
+
+    def test_balanced_gold_priority_fulfillment_pepe_closure_tequila(self) -> None:
+        from ortools.linear_solver import pywraplp
+
+        # 1) Exact priority ordering + Pepe 0-Gold exemption + extreme deficit (>25 bars/hr, no Big-M infeasibility)
+        streams = [
+            (1000.0 / 4.5, 0.0),
+            (605.0, 1.0),
+            (600.0, 1.0),
+            (15_000.0, 30.0),
+        ]
+        eff_lmd, tot_lmd, tot_gc = compute_balanced_gold_effective_lmd(streams, 1.5)
+        expected_eff = (1000.0 / 4.5) + 605.0 + 300.0
+        self.assertAlmostEqual(eff_lmd, expected_eff, places=6)
+        self.assertAlmostEqual(tot_lmd, (1000.0 / 4.5) + 605.0 + 600.0 + 15_000.0, places=6)
+        self.assertAlmostEqual(tot_gc, 32.0, places=6)
+
+        # Verify BalancedGoldAccumulator LP matches score_balanced_gold_objective 1:1 across deficit, exact, and surplus
+        for gp in (0.0, 1.5, 32.0, 35.0):
+            solver = pywraplp.Solver.CreateSolver("SCIP")
+            acc = BalancedGoldAccumulator(500.0)
+            for idx, (lmd_c, gc_c) in enumerate(streams):
+                v = solver.NumVar(1.0, 1.0, f"fix_{idx}")
+                acc.add_stream(v, lmd_c, gc_c)
+            obj_expr = acc.build_objective_expr(solver, gp, 1.0)
+            solver.Maximize(obj_expr)
+            status = solver.Solve()
+            self.assertEqual(status, pywraplp.Solver.OPTIMAL)
+            eval_obj = score_balanced_gold_objective(streams, gp, 0.0, self.config)
+            self.assertAlmostEqual(solver.Objective().Value(), eval_obj, places=5)
+
+        # 2) End-to-end 2-shift evaluation with Pepe + Closure in Gold deficit: Pepe's 0-Gold LMD is never scaled down
+        cfg_def = build_layout_config(self.config, tp_levels=[3, 3], gold_levels=[1], exp_levels=[3])
+        pepe = _make_op(self.db, "Pepe", elite=2, level=30)
+        closure = _make_op(self.db, "Closure", elite=2, level=30)
+        exusiai = _make_op(self.db, "Exusiai", elite=2, level=30)
+        lemuen = _make_op(self.db, "Lemuen", elite=2, level=30)
+        purestream = _make_op(self.db, "Purestream", elite=2, level=30)
+        vermeil = _make_op(self.db, "Vermeil", elite=2, level=30)
+        shift_a = {
+            "tp_1": (pepe,),
+            "tp_2": (closure, exusiai, lemuen),
+            "fac_1": (purestream,),
+            "fac_2": (vermeil,),
+        }
+        shift_b = {
+            "tp_1": (pepe,),
+            "tp_2": (closure,),
+            "fac_1": (),
+            "fac_2": (),
+        }
+        ev = evaluate_two_shift_schedule(shift_a, shift_b, cfg_def)
+        self.assertGreater(ev.avg_gold_consumed_per_hour, ev.avg_gold_produced_per_hour)
+        expected_lmd = (1000.0 / 4.5) + 600.0 * ev.avg_gold_produced_per_hour
+        self.assertAlmostEqual(ev.avg_trading_lmd_per_hour, expected_lmd, places=4)
+
+        # 3) Drone allocation under priority order fulfillment covers Closure's 600/bar deficit cleanly
+        cfg_fb = build_full_base_config(
+            self.config, tp_levels=[3, 3], gold_levels=[1], exp_levels=[3], power_levels=[3], dorm_levels=[1]
+        )
+        goldenglow = _make_op(self.db, "Goldenglow", elite=2, level=30)
+        full_sh = evaluate_full_shift(
+            {
+                "tp_1": (pepe,),
+                "tp_2": (closure, exusiai, lemuen),
+                "fac_1": (purestream,),
+                "fac_2": (vermeil,),
+                "power_1": (goldenglow,),
+            },
+            cfg_fb,
+            duration_hours=12.0,
+            cap_window_hours=12.0,
+        )
+        drone_bonus, summary = evaluate_optimal_drone_allocation([full_sh], [1.0], cfg_fb)
+        self.assertGreater(drone_bonus, 0.0)
+        self.assertIn("Gold Factory", summary)
+        # Expected: Gold drones cover Closure's 600/bar deficit at 0.999 * 600 * (0.05 * 0.8333) = ~24.975/drone
+        deficit_gold = full_sh.gold_consumed_per_hour - full_sh.gold_produced_per_hour
+        gold_pd = 0.05 * float(cfg_fb["economics"]["gold_factory_base_bars_per_hour"])
+        d_to_gold = min(full_sh.drone_rate_per_hour, deficit_gold / gold_pd)
+        d_rem = full_sh.drone_rate_per_hour - d_to_gold
+        exp_pd = 0.05 * float(cfg_fb["economics"]["exp_factory_base_exp_per_hour"]["3"])
+        expected_bonus = d_to_gold * gold_pd * (1.0 - 0.001) * 600.0 + d_rem * exp_pd
+        self.assertAlmostEqual(drone_bonus, expected_bonus, places=3)
 
     def test_gold_deficit_keeps_idle_tp_ops_and_moves_dual_role_ops_for_real_gain(self) -> None:
         from src.layout import build_layout_config

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -2213,6 +2214,85 @@ def uses_balanced_gold(config: dict[str, Any]) -> bool:
     return bool(facs.get("trading_posts")) and bool(facs.get("factories"))
 
 
+def extract_tp_streams(
+    shifts: Sequence[ShiftEvaluation | FullShiftEvaluation],
+    shift_weights: Sequence[float],
+    config: dict[str, Any],
+) -> list[tuple[float, float]]:
+    """Extract weighted per-room `(lmd_per_hour, gold_consumed_per_hour)` streams across shifts."""
+    tp_ids = [tp["id"] for tp in config["facilities"].get("trading_posts", [])]
+    streams: list[tuple[float, float]] = []
+    for sh, wt in zip(shifts, shift_weights):
+        if wt <= 0.0:
+            continue
+        for tid in tp_ids:
+            room = sh.rooms.get(tid)
+            if room is not None:
+                streams.append((wt * room.lmd_per_hour, wt * room.gold_consumed_per_hour))
+    return streams
+
+
+def compute_balanced_gold_effective_lmd(
+    tp_streams: Sequence[tuple[float, float]],
+    gold_produced_per_hour: float,
+) -> tuple[float, float, float]:
+    """Compute priority-fulfilled effective LMD under balanced Pure Gold accounting.
+
+    Zero-Gold streams (e.g. Pepe) are fulfilled unconditionally; Gold-consuming
+    streams are fulfilled in descending order of LMD per Gold bar up to
+    `gold_produced_per_hour`.
+
+    Returns `(effective_tp_lmd, total_tp_lmd, total_gold_consumed)`.
+    """
+    eff_lmd = 0.0
+    total_lmd = 0.0
+    total_gold = 0.0
+    gold_streams: list[tuple[float, float, float]] = []
+    for lmd, g_cons in tp_streams:
+        if lmd <= 0.0 and g_cons <= 0.0:
+            continue
+        total_lmd += lmd
+        total_gold += g_cons
+        if g_cons <= 1e-12:
+            eff_lmd += lmd
+        else:
+            gold_streams.append((lmd / g_cons, lmd, g_cons))
+
+    rem_gold = max(0.0, gold_produced_per_hour)
+    if rem_gold > 1e-12 and gold_streams:
+        gold_streams.sort(key=lambda item: -item[0])
+        for _ratio, lmd, g_cons in gold_streams:
+            if rem_gold <= 1e-12:
+                break
+            if rem_gold >= g_cons - 1e-12:
+                eff_lmd += lmd
+                rem_gold = max(0.0, rem_gold - g_cons)
+            else:
+                eff_lmd += lmd * (rem_gold / g_cons)
+                rem_gold = 0.0
+
+    return eff_lmd, total_lmd, total_gold
+
+
+def score_balanced_gold_objective(
+    tp_streams: Sequence[tuple[float, float]],
+    gold_produced_per_hour: float,
+    exp_per_hour: float,
+    config: dict[str, Any],
+) -> float:
+    """Compute the balanced-Gold base objective/hr from TP streams, Gold output, and EXP output."""
+    weights = config["economics"]["weights"]
+    lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
+    eff_lmd, total_lmd, total_gc = compute_balanced_gold_effective_lmd(tp_streams, gold_produced_per_hour)
+    excess_tp = max(0.0, total_lmd - eff_lmd)
+    surplus_gold = max(0.0, gold_produced_per_hour - total_gc)
+    surplus_tiebreak = 0.05 * lmd_per_gold * surplus_gold
+    return (
+        float(weights["factory_gold_lmd_equiv"]) * (eff_lmd + EXCESS_TP_LMD_TIEBREAK * excess_tp + surplus_tiebreak)
+        + float(weights["factory_exp"]) * exp_per_hour
+    )
+
+
 def evaluate_full_two_shift_schedule(
     shift_a: dict[str, tuple[OwnedOperator, ...]],
     shift_b: dict[str, tuple[OwnedOperator, ...]],
@@ -2354,22 +2434,12 @@ def evaluate_full_two_shift_schedule(
             [eval_a, eval_b], [w_a, w_b], config, shift_labels=["Shift A", "Shift B"]
         )
 
-    effective_tp_lmd = avg_tp_lmd
     if uses_balanced_gold(config):
-        if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
-            effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
-        excess_tp_tiebreak = EXCESS_TP_LMD_TIEBREAK * max(0.0, avg_tp_lmd - effective_tp_lmd)
-        surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
-        surplus_tiebreak = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus_gold_hr
-        gold_pipe_w = float(weights["factory_gold_lmd_equiv"])
-        objective = (
-            gold_pipe_w * (effective_tp_lmd + excess_tp_tiebreak + surplus_tiebreak)
-            + float(weights["factory_exp"]) * avg_exp
-            + drone_bonus
-        )
+        tp_streams = extract_tp_streams([eval_a, eval_b], [w_a, w_b], config)
+        objective = score_balanced_gold_objective(tp_streams, avg_gold_prod, avg_exp, config) + drone_bonus
     else:
         objective = (
-            float(weights["trading_lmd"]) * effective_tp_lmd
+            float(weights["trading_lmd"]) * avg_tp_lmd
             + float(weights["factory_gold_lmd_equiv"]) * avg_gold_lmd_eq
             + float(weights["factory_exp"]) * avg_exp
             + drone_bonus
@@ -2593,22 +2663,12 @@ def evaluate_full_cyclic_schedule(
             shift_labels=[f"Shift {i + 1}" for i in range(num_shifts)],
         )
 
-    effective_tp_lmd = avg_tp_lmd
     if uses_balanced_gold(config):
-        if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
-            effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
-        excess_tp_tiebreak = EXCESS_TP_LMD_TIEBREAK * max(0.0, avg_tp_lmd - effective_tp_lmd)
-        surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
-        surplus_tiebreak = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus_gold_hr
-        gold_pipe_w = float(weights["factory_gold_lmd_equiv"])
-        objective = (
-            gold_pipe_w * (effective_tp_lmd + excess_tp_tiebreak + surplus_tiebreak)
-            + float(weights["factory_exp"]) * avg_exp
-            + drone_bonus
-        )
+        tp_streams = extract_tp_streams(evals, [w] * num_shifts, config)
+        objective = score_balanced_gold_objective(tp_streams, avg_gold_prod, avg_exp, config) + drone_bonus
     else:
         objective = (
-            float(weights["trading_lmd"]) * effective_tp_lmd
+            float(weights["trading_lmd"]) * avg_tp_lmd
             + float(weights["factory_gold_lmd_equiv"]) * avg_gold_lmd_eq
             + float(weights["factory_exp"]) * avg_exp
             + drone_bonus
@@ -2683,16 +2743,9 @@ def evaluate_two_shift_schedule(
 
     effective_tp_lmd = avg_tp_lmd
     if uses_balanced_gold(config):
-        if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
-            effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
-        excess_tp_tiebreak = EXCESS_TP_LMD_TIEBREAK * max(0.0, avg_tp_lmd - effective_tp_lmd)
-        surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
-        surplus_tiebreak = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus_gold_hr
-        gold_pipe_w = float(weights["factory_gold_lmd_equiv"])
-        objective = (
-            gold_pipe_w * (effective_tp_lmd + excess_tp_tiebreak + surplus_tiebreak)
-            + float(weights["factory_exp"]) * avg_exp
-        )
+        tp_streams = extract_tp_streams([eval_a, eval_b], [w_a, w_b], config)
+        effective_tp_lmd, _, _ = compute_balanced_gold_effective_lmd(tp_streams, avg_gold_prod)
+        objective = score_balanced_gold_objective(tp_streams, avg_gold_prod, avg_exp, config)
     else:
         objective = (
             float(weights["trading_lmd"]) * effective_tp_lmd
@@ -2774,23 +2827,15 @@ def evaluate_optimal_drone_allocation(
             return total_bonus, next(iter(unique_tgts))
         return total_bonus, "; ".join(f"{lbl}: {tgt}" for lbl, tgt in per_shift_targets)
 
-    # Balanced Gold mode: exact piecewise allocation across Gold deficit, Gold surplus, and self-funded Gold+TP
-    def _bal_obj(tp_lmd: float, g_prod: float, g_cons: float, exp_hr: float) -> float:
-        eff_lmd = (tp_lmd * (g_prod / g_cons)) if (g_cons > g_prod and g_cons > 1e-9) else tp_lmd
-        excess_tp = max(0.0, tp_lmd - eff_lmd)
-        surplus = max(0.0, g_prod - g_cons)
-        return (
-            w_gold * (eff_lmd + EXCESS_TP_LMD_TIEBREAK * excess_tp + 0.05 * lmd_per_gold * surplus)
-            + w_exp * exp_hr
-        )
-
-    base_tp_lmd = sum(wt * sh.trading_lmd_per_hour for sh, wt in zip(shifts, shift_weights))
+    # Balanced Gold mode: piecewise priority-order allocation across Gold deficit, Gold surplus, and self-funded Gold+TP
+    base_streams = extract_tp_streams(shifts, shift_weights, config)
     base_g_prod = sum(wt * sh.gold_produced_per_hour for sh, wt in zip(shifts, shift_weights))
     base_g_cons = sum(wt * sh.gold_consumed_per_hour for sh, wt in zip(shifts, shift_weights))
     base_exp = sum(wt * sh.exp_per_hour for sh, wt in zip(shifts, shift_weights))
-    base_obj = _bal_obj(base_tp_lmd, base_g_prod, base_g_cons, base_exp)
+    base_obj = score_balanced_gold_objective(base_streams, base_g_prod, base_exp, config)
 
-    cur_lmd, cur_gp, cur_gc, cur_exp = base_tp_lmd, base_g_prod, base_g_cons, base_exp
+    cur_streams = list(base_streams)
+    cur_gp, cur_gc, cur_exp = base_g_prod, base_g_cons, base_exp
     rem_d = [wt * sh.drone_rate_per_hour for sh, wt in zip(shifts, shift_weights)]
     total_drones = sum(rem_d)
     if total_drones <= 1e-12:
@@ -2816,11 +2861,27 @@ def evaluate_optimal_drone_allocation(
     alloc_tp_by_name: dict[str, float] = {}
     exp_marginal = w_exp * exp_pd
 
-    # Phase 1: cover existing Gold deficit using drones from shifts with lowest TP drone yield first
+    # Phase 1: cover unfulfilled Gold-consuming TP streams in descending LMD/bar priority order
     if cur_gp < cur_gc - 1e-9 and has_gold_fac and cur_gc > 1e-9:
-        gold_marginal = w_gold * (1.0 - EXCESS_TP_LMD_TIEBREAK) * (cur_lmd / cur_gc) * gold_pd
-        if gold_marginal >= exp_marginal - 1e-9:
-            needed = (cur_gc - cur_gp) / gold_pd
+        gold_streams = sorted(
+            ((lmd / g, g) for lmd, g in base_streams if g > 1e-12),
+            key=lambda x: -x[0],
+        )
+        unfulfilled_segs: list[tuple[float, float]] = []
+        skip_g = cur_gp
+        for ratio, g_req in gold_streams:
+            if skip_g >= g_req - 1e-12:
+                skip_g -= g_req
+                continue
+            rem_seg = g_req - skip_g
+            skip_g = 0.0
+            if rem_seg > 1e-12:
+                unfulfilled_segs.append((ratio, rem_seg))
+        for seg_ratio, seg_gold in unfulfilled_segs:
+            gold_marginal = w_gold * (1.0 - EXCESS_TP_LMD_TIEBREAK) * seg_ratio * gold_pd
+            if gold_marginal < exp_marginal - 1e-9:
+                break
+            needed = seg_gold / gold_pd
             for t in sorted(range(len(shifts)), key=lambda i: best_tp_by_t[i][0]):
                 if needed <= 1e-9:
                     break
@@ -2844,7 +2905,7 @@ def evaluate_optimal_drone_allocation(
             if marginal >= exp_marginal - 1e-9:
                 used = min(rem_d[t], (cur_gp - cur_gc) / g_pd_tp)
                 rem_d[t] -= used
-                cur_lmd += used * lmd_pd
+                cur_streams.append((used * lmd_pd, used * g_pd_tp))
                 cur_gc += used * g_pd_tp
                 alloc_tp_by_name[tp_nm] = alloc_tp_by_name.get(tp_nm, 0.0) + used
 
@@ -2869,7 +2930,7 @@ def evaluate_optimal_drone_allocation(
         if co_val > max(exp_marginal, surplus_marginal) + 1e-9:
             d_tp = rem_d[t] / (1.0 + g_pd_tp / gold_pd)
             d_g = rem_d[t] - d_tp
-            cur_lmd += d_tp * lmd_pd
+            cur_streams.append((d_tp * lmd_pd, d_tp * g_pd_tp))
             cur_gc += d_tp * g_pd_tp
             cur_gp += d_g * gold_pd
             alloc_gold += d_g
@@ -2882,7 +2943,7 @@ def evaluate_optimal_drone_allocation(
             alloc_gold += rem_d[t]
         rem_d[t] = 0.0
 
-    bonus = max(0.0, _bal_obj(cur_lmd, cur_gp, cur_gc, cur_exp) - base_obj)
+    bonus = max(0.0, score_balanced_gold_objective(cur_streams, cur_gp, cur_exp, config) - base_obj)
     parts: list[tuple[float, str]] = []
     if alloc_gold / total_drones > 0.01:
         parts.append((alloc_gold, f"Gold Factory ({100.0 * alloc_gold / total_drones:.0f}%)"))

@@ -601,6 +601,68 @@ def reevaluate_teams_for_duration(
     return updated
 
 
+class BalancedGoldAccumulator:
+    """Collects paired `(var, lmd_coeff, gcons_coeff)` TP streams for exact single-pass balanced-Gold LP."""
+
+    def __init__(self, lmd_per_gold: float) -> None:
+        self.lmd_per_gold = float(lmd_per_gold)
+        self.lmd_terms: list[Any] = []
+        self.gold_cons_terms: list[Any] = []
+        self.free_lmd_terms: list[Any] = []
+        self.premium_streams: list[tuple[Any, float, float]] = []
+
+    def add_stream(self, var: Any, lmd_coeff: float, gcons_coeff: float) -> None:
+        if lmd_coeff <= 1e-9 and gcons_coeff <= 1e-9:
+            return
+        if lmd_coeff > 1e-9:
+            self.lmd_terms.append(lmd_coeff * var)
+        if gcons_coeff > 1e-9:
+            self.gold_cons_terms.append(gcons_coeff * var)
+            prem = lmd_coeff - self.lmd_per_gold * gcons_coeff
+            if prem > 1e-6:
+                self.premium_streams.append((var, gcons_coeff, prem))
+        elif lmd_coeff > 1e-9:
+            # Zero-Gold order stream (e.g. Pepe): unconditionally realized even in Gold deficit
+            self.free_lmd_terms.append(lmd_coeff * var)
+
+    def build_objective_expr(
+        self,
+        solver: Any,
+        g_prod_expr: Any,
+        w_gold: float,
+    ) -> Any:
+        """Build exact single-pass linear balanced-Gold objective (0 extra binaries, 0 Big-M)."""
+        lmd_expr = solver.Sum(self.lmd_terms) if self.lmd_terms else 0.0
+        g_cons_expr = solver.Sum(self.gold_cons_terms) if self.gold_cons_terms else 0.0
+        free_lmd_expr = solver.Sum(self.free_lmd_terms) if self.free_lmd_terms else 0.0
+
+        gold_sold = solver.NumVar(0.0, solver.infinity(), "gold_sold")
+        solver.Add(gold_sold <= g_prod_expr)
+        solver.Add(gold_sold <= g_cons_expr)
+
+        prem_used_terms: list[Any] = []
+        prem_gold_terms: list[Any] = []
+        for idx, (var, g_c, p_c) in enumerate(self.premium_streams):
+            ub = var.ub() if hasattr(var, "ub") else 1.0
+            u = solver.NumVar(0.0, ub, f"prem_u_{idx}")
+            solver.Add(u <= var)
+            prem_gold_terms.append(g_c * u)
+            prem_used_terms.append(p_c * u)
+
+        if prem_gold_terms:
+            solver.Add(solver.Sum(prem_gold_terms) <= gold_sold)
+
+        prem_used_expr = solver.Sum(prem_used_terms) if prem_used_terms else 0.0
+        eff_lmd = free_lmd_expr + self.lmd_per_gold * gold_sold + prem_used_expr
+        surplus_gold = g_prod_expr - gold_sold
+
+        return w_gold * (
+            (1.0 - EXCESS_TP_LMD_TIEBREAK) * eff_lmd
+            + EXCESS_TP_LMD_TIEBREAK * lmd_expr
+            + 0.05 * self.lmd_per_gold * surplus_gold
+        )
+
+
 def _add_shift_cross_room_terms(
     solver: pywraplp.Solver,
     shift_tag: str,
@@ -609,6 +671,7 @@ def _add_shift_cross_room_terms(
     shift_weight: float,
     extra_stationed_vars: dict[str, list[Any]] | None = None,
     locked_stationed_names: frozenset[str] = frozenset(),
+    gold_acc: BalancedGoldAccumulator | None = None,
 ) -> tuple[list[Any], list[Any], list[Any]]:
     """Create exact linear indicator expressions for cross-room buffs in one shift."""
     lmd_terms: list[Any] = []
@@ -657,21 +720,27 @@ def _add_shift_cross_room_terms(
         if (not is_locked and pres_var is None) or (lmd_delta <= 0 and gold_delta <= 0 and exp_delta <= 0):
             return
         if is_locked:
-            if lmd_delta > 0:
-                lmd_terms.append((shift_weight * lmd_delta) * team_var)
-            if gold_delta > 0:
-                gold_cons_terms.append((shift_weight * gold_delta) * team_var)
-            if exp_delta > 0:
+            if gold_acc is not None and (lmd_delta > 1e-9 or gold_delta > 1e-9):
+                gold_acc.add_stream(team_var, shift_weight * lmd_delta, shift_weight * gold_delta)
+            else:
+                if lmd_delta > 1e-9:
+                    lmd_terms.append((shift_weight * lmd_delta) * team_var)
+                if gold_delta > 1e-9:
+                    gold_cons_terms.append((shift_weight * gold_delta) * team_var)
+            if exp_delta > 1e-9:
                 exp_terms.append((shift_weight * exp_delta) * team_var)
             return
         bv = solver.BoolVar(f"{shift_tag}_x_{tag}")
         solver.Add(bv <= team_var)
         solver.Add(bv <= pres_var)
-        if lmd_delta > 0:
-            lmd_terms.append((shift_weight * lmd_delta) * bv)
-        if gold_delta > 0:
-            gold_cons_terms.append((shift_weight * gold_delta) * bv)
-        if exp_delta > 0:
+        if gold_acc is not None and (lmd_delta > 1e-9 or gold_delta > 1e-9):
+            gold_acc.add_stream(bv, shift_weight * lmd_delta, shift_weight * gold_delta)
+        else:
+            if lmd_delta > 1e-9:
+                lmd_terms.append((shift_weight * lmd_delta) * bv)
+            if gold_delta > 1e-9:
+                gold_cons_terms.append((shift_weight * gold_delta) * bv)
+        if exp_delta > 1e-9:
             exp_terms.append((shift_weight * exp_delta) * bv)
 
     idx_counter = 0
@@ -753,169 +822,105 @@ def _solve_milp_model(
     all_fids = [fid for tpl in templates for fid in tpl.facility_ids]
 
     weights = config["economics"]["weights"]
+    w_tr = float(weights["trading_lmd"])
     w_gold = float(weights["factory_gold_lmd_equiv"])
     w_exp = float(weights["factory_exp"])
     lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
 
-    def _build_and_solve(ratio_override: float | None = None) -> tuple[
-        dict[str, tuple[OwnedOperator, ...]],
-        dict[str, tuple[OwnedOperator, ...]],
-        float,
-        float,
-        float,
-        float,
-    ] | None:
-        solver = _create_milp_solver()
-        solver.SetTimeLimit(time_limit_ms)
+    solver = _create_milp_solver()
+    solver.SetTimeLimit(time_limit_ms)
 
-        vars_a: dict[str, list[tuple[TeamCandidate, Any]]] = {}
-        vars_b: dict[str, list[tuple[TeamCandidate, Any]]] = {}
-        op_usage: dict[str, list[Any]] = {}
+    vars_a: dict[str, list[tuple[TeamCandidate, Any]]] = {}
+    vars_b: dict[str, list[tuple[TeamCandidate, Any]]] = {}
+    op_usage: dict[str, list[Any]] = {}
 
-        for tpl in templates:
-            k = tpl.key
-            req = tpl.required_count
-            if solve_a:
-                opts_a = [t for t in teams_a_by_tpl[k] if t.op_ids.isdisjoint(forbidden_a)]
-                if len(opts_a) < req:
-                    return None
-                rlist_a: list[tuple[TeamCandidate, Any]] = []
-                for idx, t in enumerate(opts_a):
-                    v = solver.BoolVar(f"a_{k}_{idx}")
-                    rlist_a.append((t, v))
-                    for cid in t.op_ids:
-                        op_usage.setdefault(cid, []).append(v)
-                solver.Add(sum(v for _, v in rlist_a) == req)
-                vars_a[k] = rlist_a
+    for tpl in templates:
+        k = tpl.key
+        req = tpl.required_count
+        if solve_a:
+            opts_a = [t for t in teams_a_by_tpl[k] if t.op_ids.isdisjoint(forbidden_a)]
+            if len(opts_a) < req:
+                return None
+            rlist_a: list[tuple[TeamCandidate, Any]] = []
+            for idx, t in enumerate(opts_a):
+                v = solver.BoolVar(f"a_{k}_{idx}")
+                rlist_a.append((t, v))
+                for cid in t.op_ids:
+                    op_usage.setdefault(cid, []).append(v)
+            solver.Add(sum(v for _, v in rlist_a) == req)
+            vars_a[k] = rlist_a
 
-            if solve_b:
-                opts_b = [t for t in teams_b_by_tpl[k] if t.op_ids.isdisjoint(forbidden_a)]
-                if len(opts_b) < req:
-                    return None
-                rlist_b: list[tuple[TeamCandidate, Any]] = []
-                for idx, t in enumerate(opts_b):
-                    v = solver.BoolVar(f"b_{k}_{idx}")
-                    rlist_b.append((t, v))
-                    for cid in t.op_ids:
-                        op_usage.setdefault(cid, []).append(v)
-                solver.Add(sum(v for _, v in rlist_b) == req)
-                vars_b[k] = rlist_b
+        if solve_b:
+            opts_b = [t for t in teams_b_by_tpl[k] if t.op_ids.isdisjoint(forbidden_a)]
+            if len(opts_b) < req:
+                return None
+            rlist_b: list[tuple[TeamCandidate, Any]] = []
+            for idx, t in enumerate(opts_b):
+                v = solver.BoolVar(f"b_{k}_{idx}")
+                rlist_b.append((t, v))
+                for cid in t.op_ids:
+                    op_usage.setdefault(cid, []).append(v)
+            solver.Add(sum(v for _, v in rlist_b) == req)
+            vars_b[k] = rlist_b
 
-        for usage_vars in op_usage.values():
-            if len(usage_vars) > 1:
-                solver.Add(sum(usage_vars) <= 1)
+    for usage_vars in op_usage.values():
+        if len(usage_vars) > 1:
+            solver.Add(sum(usage_vars) <= 1)
 
-        lmd_terms: list[Any] = []
-        gold_prod_terms: list[Any] = []
-        gold_lmd_eq_terms: list[Any] = []
-        gold_cons_terms: list[Any] = []
-        exp_terms: list[Any] = []
+    gold_acc = BalancedGoldAccumulator(lmd_per_gold)
+    gold_prod_terms: list[Any] = []
+    gold_lmd_eq_terms: list[Any] = []
+    exp_terms: list[Any] = []
 
-        for shift_tag, rvars, sw in (("a", vars_a, w_a), ("b", vars_b, w_b)):
-            if not rvars or sw <= 0:
-                continue
-            for pairs in rvars.values():
-                for t, v in pairs:
-                    if t.lmd_per_hour > 0:
-                        lmd_terms.append((sw * t.lmd_per_hour) * v)
-                    if t.gold_prod_per_hour > 0:
-                        gold_prod_terms.append((sw * t.gold_prod_per_hour) * v)
-                    if t.gold_lmd_equiv_per_hour > 0:
-                        gold_lmd_eq_terms.append((sw * t.gold_lmd_equiv_per_hour) * v)
-                    if t.gold_cons_per_hour > 0:
-                        gold_cons_terms.append((sw * t.gold_cons_per_hour) * v)
-                    if t.exp_per_hour > 0:
-                        exp_terms.append((sw * t.exp_per_hour) * v)
+    for shift_tag, rvars, sw in (("a", vars_a, w_a), ("b", vars_b, w_b)):
+        if not rvars or sw <= 0:
+            continue
+        for pairs in rvars.values():
+            for t, v in pairs:
+                if t.lmd_per_hour > 0 or t.gold_cons_per_hour > 0:
+                    gold_acc.add_stream(v, sw * t.lmd_per_hour, sw * t.gold_cons_per_hour)
+                if t.gold_prod_per_hour > 0:
+                    gold_prod_terms.append((sw * t.gold_prod_per_hour) * v)
+                if t.gold_lmd_equiv_per_hour > 0:
+                    gold_lmd_eq_terms.append((sw * t.gold_lmd_equiv_per_hour) * v)
+                if t.exp_per_hour > 0:
+                    exp_terms.append((sw * t.exp_per_hour) * v)
 
-            x_lmd, x_gcons, x_exp = _add_shift_cross_room_terms(solver, shift_tag, rvars, tpl_by_key, sw)
-            lmd_terms.extend(x_lmd)
-            gold_cons_terms.extend(x_gcons)
-            exp_terms.extend(x_exp)
+        _, _, x_exp = _add_shift_cross_room_terms(
+            solver, shift_tag, rvars, tpl_by_key, sw, gold_acc=gold_acc
+        )
+        exp_terms.extend(x_exp)
 
-        weights = config["economics"]["weights"]
-        w_tr = float(weights["trading_lmd"])
-        w_gold = float(weights["factory_gold_lmd_equiv"])
-        w_exp = float(weights["factory_exp"])
-        lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
+    g_prod_expr = solver.Sum(gold_prod_terms) if gold_prod_terms else 0.0
+    g_lmd_eq_expr = solver.Sum(gold_lmd_eq_terms) if gold_lmd_eq_terms else 0.0
+    exp_expr = solver.Sum(exp_terms) if exp_terms else 0.0
 
-        lmd_expr = solver.Sum(lmd_terms) if lmd_terms else 0.0
-        g_prod_expr = solver.Sum(gold_prod_terms) if gold_prod_terms else 0.0
-        g_lmd_eq_expr = solver.Sum(gold_lmd_eq_terms) if gold_lmd_eq_terms else 0.0
-        g_cons_expr = solver.Sum(gold_cons_terms) if gold_cons_terms else 0.0
-        exp_expr = solver.Sum(exp_terms) if exp_terms else 0.0
+    if uses_balanced_gold(config):
+        bal_gold_expr = gold_acc.build_objective_expr(solver, g_prod_expr, w_gold)
+        solver.Maximize(bal_gold_expr + w_exp * exp_expr)
+    else:
+        lmd_expr = solver.Sum(gold_acc.lmd_terms) if gold_acc.lmd_terms else 0.0
+        solver.Maximize(w_tr * lmd_expr + w_gold * g_lmd_eq_expr + w_exp * exp_expr)
 
-        if uses_balanced_gold(config):
-            eff_lmd = solver.NumVar(0.0, 50_000.0, "eff_lmd")
-            solver.Add(eff_lmd <= lmd_expr)
-            ratio = ratio_override if ratio_override is not None else lmd_per_gold
-            solver.Add(eff_lmd <= ratio * g_prod_expr)
-
-            surplus_gold = solver.NumVar(0.0, 500.0, "surplus_gold")
-            has_surplus = solver.BoolVar("has_surplus")
-            big_m = 25.0
-            solver.Add(surplus_gold <= g_prod_expr - g_cons_expr + big_m * (1.0 - has_surplus))
-            solver.Add(surplus_gold <= big_m * has_surplus)
-
-            solver.Maximize(
-                w_gold
-                * (
-                    (1.0 - EXCESS_TP_LMD_TIEBREAK) * eff_lmd
-                    + EXCESS_TP_LMD_TIEBREAK * lmd_expr
-                    + 0.05 * lmd_per_gold * surplus_gold
-                )
-                + w_exp * exp_expr
-            )
-        else:
-            solver.Maximize(w_tr * lmd_expr + w_gold * g_lmd_eq_expr + w_exp * exp_expr)
-
-        status = solver.Solve()
-        if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
-            return None
-
-        out_a: dict[str, tuple[OwnedOperator, ...]] = {fid: () for fid in all_fids}
-        out_b: dict[str, tuple[OwnedOperator, ...]] = {fid: () for fid in all_fids}
-
-        for tpl in templates:
-            k = tpl.key
-            if k in vars_a:
-                chosen_a = [t for t, v in vars_a[k] if v.solution_value() > 0.5]
-                chosen_a.sort(key=lambda t: (-t.primary_value, t.max_drain))
-                for fid, tc in zip(tpl.facility_ids, chosen_a):
-                    out_a[fid] = tc.operators
-            if k in vars_b:
-                chosen_b = [t for t, v in vars_b[k] if v.solution_value() > 0.5]
-                chosen_b.sort(key=lambda t: (-t.primary_value, t.max_drain))
-                for fid, tc in zip(tpl.facility_ids, chosen_b):
-                    out_b[fid] = tc.operators
-
-        lmd_val = float(lmd_expr.solution_value()) if hasattr(lmd_expr, "solution_value") else float(lmd_expr)
-        gp_val = float(g_prod_expr.solution_value()) if hasattr(g_prod_expr, "solution_value") else float(g_prod_expr)
-        gc_val = float(g_cons_expr.solution_value()) if hasattr(g_cons_expr, "solution_value") else float(g_cons_expr)
-        exp_val = float(exp_expr.solution_value()) if hasattr(exp_expr, "solution_value") else float(exp_expr)
-        return out_a, out_b, lmd_val, gp_val, gc_val, exp_val
-
-    def _true_bal_score(lmd_v: float, gp_v: float, gc_v: float, exp_v: float) -> float:
-        eff = lmd_v if (gc_v <= gp_v + 1e-9 or gc_v <= 1e-9) else lmd_v * (gp_v / gc_v)
-        excess = max(0.0, lmd_v - eff)
-        surp = max(0.0, gp_v - gc_v)
-        return w_gold * (eff + EXCESS_TP_LMD_TIEBREAK * excess + 0.05 * lmd_per_gold * surp) + w_exp * exp_v
-
-    res = _build_and_solve(ratio_override=None)
-    if res is None:
+    status = solver.Solve()
+    if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
         return None
-    out_a, out_b, lmd_val, gp_val, gc_val, exp_val = res
 
-    if (
-        uses_balanced_gold(config)
-        and gc_val > 1e-6
-        and abs((lmd_val / gc_val) - lmd_per_gold) > 1e-3
-    ):
-        res2 = _build_and_solve(ratio_override=lmd_val / gc_val)
-        if res2 is not None:
-            sc1 = _true_bal_score(lmd_val, gp_val, gc_val, exp_val)
-            sc2 = _true_bal_score(res2[2], res2[3], res2[4], res2[5])
-            if sc2 >= sc1 - 1e-6:
-                out_a, out_b = res2[0], res2[1]
+    out_a: dict[str, tuple[OwnedOperator, ...]] = {fid: () for fid in all_fids}
+    out_b: dict[str, tuple[OwnedOperator, ...]] = {fid: () for fid in all_fids}
+
+    for tpl in templates:
+        k = tpl.key
+        if k in vars_a:
+            chosen_a = [t for t, v in vars_a[k] if v.solution_value() > 0.5]
+            chosen_a.sort(key=lambda t: (-t.primary_value, t.max_drain))
+            for fid, tc in zip(tpl.facility_ids, chosen_a):
+                out_a[fid] = tc.operators
+        if k in vars_b:
+            chosen_b = [t for t, v in vars_b[k] if v.solution_value() > 0.5]
+            chosen_b.sort(key=lambda t: (-t.primary_value, t.max_drain))
+            for fid, tc in zip(tpl.facility_ids, chosen_b):
+                out_b[fid] = tc.operators
 
     return out_a, out_b
 

@@ -16,14 +16,17 @@ from typing import Any
 
 from src.cyclic_optimizer import optimize_cyclic_three_shifts
 from src.evaluator import (
-    EXCESS_TP_LMD_TIEBREAK,
     FullCyclicEvaluation,
+    FullShiftEvaluation,
     FullTwoShiftEvaluation,
+    ShiftEvaluation,
     TwoShiftEvaluation,
     compute_drone_value,
     evaluate_full_shift,
     evaluate_optimal_drone_allocation,
     evaluate_shift,
+    extract_tp_streams,
+    score_balanced_gold_objective,
     uses_balanced_gold,
 )
 from src.full_base_optimizer import (
@@ -76,29 +79,22 @@ def _format_split(split: tuple[tuple[int, ...], tuple[int, ...]]) -> str:
 
 
 def _score_production(
-    tp_lmd: float,
-    gold_prod: float,
-    gold_cons: float,
-    exp_hr: float,
+    shifts: list[ShiftEvaluation] | list[FullShiftEvaluation],
+    shift_weights: list[float],
     config: dict[str, Any],
 ) -> float:
-    weights = config["economics"]["weights"]
+    avg_tp_lmd = sum(wt * sh.trading_lmd_per_hour for sh, wt in zip(shifts, shift_weights))
+    avg_gp = sum(wt * sh.gold_produced_per_hour for sh, wt in zip(shifts, shift_weights))
+    avg_exp = sum(wt * sh.exp_per_hour for sh, wt in zip(shifts, shift_weights))
     if uses_balanced_gold(config):
-        eff_lmd = tp_lmd
-        if gold_cons > gold_prod and gold_cons > 1e-9:
-            eff_lmd = tp_lmd * (gold_prod / gold_cons)
-        excess = max(0.0, tp_lmd - eff_lmd)
-        surplus = max(0.0, gold_prod - gold_cons)
-        tie = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus
-        return (
-            float(weights["factory_gold_lmd_equiv"]) * (eff_lmd + EXCESS_TP_LMD_TIEBREAK * excess + tie)
-            + float(weights["factory_exp"]) * exp_hr
-        )
+        tp_streams = extract_tp_streams(shifts, shift_weights, config)
+        return score_balanced_gold_objective(tp_streams, avg_gp, avg_exp, config)
+    weights = config["economics"]["weights"]
     lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
     return (
-        float(weights["trading_lmd"]) * tp_lmd
-        + float(weights["factory_gold_lmd_equiv"]) * gold_prod * lmd_per_gold
-        + float(weights["factory_exp"]) * exp_hr
+        float(weights["trading_lmd"]) * avg_tp_lmd
+        + float(weights["factory_gold_lmd_equiv"]) * avg_gp * lmd_per_gold
+        + float(weights["factory_exp"]) * avg_exp
     )
 
 
@@ -162,13 +158,7 @@ def _screen_split_tp_factory(
     used = {op.char_id for ops in assign.values() for op in ops}
     assign = _fill_partial_rooms(assign, facilities_ordered, owned_ops, used)
     sh_ev = evaluate_shift(assign, effective_config, duration_hours=24.0, cap_window_hours=12.0)
-    return _score_production(
-        sh_ev.trading_lmd_per_hour,
-        sh_ev.gold_produced_per_hour,
-        sh_ev.gold_consumed_per_hour,
-        sh_ev.exp_per_hour,
-        effective_config,
-    )
+    return _score_production([sh_ev], [1.0], effective_config)
 
 
 def _screen_split_full_base(
@@ -255,11 +245,7 @@ def _screen_split_full_base(
             ev_b = evaluate_full_shift(
                 full_b, effective_config, duration_hours=shift_hours, cap_window_hours=shift_hours
             )
-            avg_lmd = 0.5 * (ev_a.trading_lmd_per_hour + ev_b.trading_lmd_per_hour)
-            avg_gp = 0.5 * (ev_a.gold_produced_per_hour + ev_b.gold_produced_per_hour)
-            avg_gc = 0.5 * (ev_a.gold_consumed_per_hour + ev_b.gold_consumed_per_hour)
-            avg_exp = 0.5 * (ev_a.exp_per_hour + ev_b.exp_per_hour)
-            sc = _score_production(avg_lmd, avg_gp, avg_gc, avg_exp, effective_config)
+            sc = _score_production([ev_a, ev_b], [0.5, 0.5], effective_config)
             if drone_val > 0.0:
                 sc += evaluate_optimal_drone_allocation(
                     [ev_a, ev_b], [0.5, 0.5], effective_config
@@ -290,13 +276,7 @@ def _screen_split_full_base(
             ev_a = evaluate_full_shift(
                 full_a, effective_config, duration_hours=shift_hours, cap_window_hours=shift_hours
             )
-            sc = _score_production(
-                ev_a.trading_lmd_per_hour,
-                ev_a.gold_produced_per_hour,
-                ev_a.gold_consumed_per_hour,
-                ev_a.exp_per_hour,
-                effective_config,
-            )
+            sc = _score_production([ev_a], [1.0], effective_config)
             if drone_val > 0.0:
                 sc += evaluate_optimal_drone_allocation(
                     [ev_a], [1.0], effective_config
