@@ -2848,6 +2848,7 @@ def _add_milp_drone_valuation_terms(
     w_gold = float(weights["factory_gold_lmd_equiv"])
     w_exp = float(weights["factory_exp"])
     lmd_per_gold = float(econ["lmd_per_gold_bar"])
+    allow_tp_drones = bool(econ.get("allow_tp_drones", True))
     power_list = facs.get("power_plants", [])
     has_gold_fac = any(f.get("product") == "F_GOLD" for f in facs.get("factories", []))
     gold_pd = (0.05 * float(econ["gold_factory_base_bars_per_hour"])) if has_gold_fac else 0.0
@@ -2883,13 +2884,14 @@ def _add_milp_drone_valuation_terms(
             drone_val_terms.append((sw * v_base) * d_expr)
 
         tiers: dict[float, list[Any]] = {}
-        for k, pairs in rvars.items():
-            if tpl_by_key[k].representative["room_type"] != "TRADING":
-                continue
-            for tc, x in pairs:
-                dv_q = round(w_tr * tc.drone_lmd_per_drone - v_base, 2)
-                if dv_q > 0.01:
-                    tiers.setdefault(dv_q, []).append(x)
+        if allow_tp_drones:
+            for k, pairs in rvars.items():
+                if tpl_by_key[k].representative["room_type"] != "TRADING":
+                    continue
+                for tc, x in pairs:
+                    dv_q = round(w_tr * tc.drone_lmd_per_drone - v_base, 2)
+                    if dv_q > 0.01:
+                        tiers.setdefault(dv_q, []).append(x)
         if tiers:
             y_tiers: list[Any] = []
             d_tiers: list[Any] = []
@@ -2917,14 +2919,15 @@ def _add_milp_drone_valuation_terms(
         exp_terms.append((sw * exp_pd) * d_exp)
 
     tp_tiers: dict[tuple[float, float], list[Any]] = {}
-    for k, pairs in rvars.items():
-        if tpl_by_key[k].representative["room_type"] != "TRADING":
-            continue
-        for tc, x in pairs:
-            lq = round(tc.drone_lmd_per_drone, 2)
-            gq = round(tc.drone_gold_per_drone, 4)
-            if lq > 1e-6:
-                tp_tiers.setdefault((lq, gq), []).append(x)
+    if allow_tp_drones:
+        for k, pairs in rvars.items():
+            if tpl_by_key[k].representative["room_type"] != "TRADING":
+                continue
+            for tc, x in pairs:
+                lq = round(tc.drone_lmd_per_drone, 2)
+                gq = round(tc.drone_gold_per_drone, 4)
+                if lq > 1e-6:
+                    tp_tiers.setdefault((lq, gq), []).append(x)
     for t_idx, ((lq, gq), t_vars) in enumerate(sorted(tp_tiers.items(), reverse=True)):
         d_t = solver.NumVar(0.0, d_max, f"{shift_tag}_dr_btp_{t_idx}")
         solver.Add(d_t <= d_max * solver.Sum(t_vars))

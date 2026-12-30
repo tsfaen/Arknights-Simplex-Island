@@ -122,11 +122,24 @@ LABEL_TO_SCHEDULE_CHOICE: dict[str, tuple[str, str]] = {
 }
 
 FOCUS_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("1:1 Parity (Default)", "parity"),
-    ("Prioritize LMD / Gold", "gold"),
-    ("Prioritize EXP", "exp"),
+    ("Max EXP (4:1)", "exp"),
+    ("Lean EXP (2:1)", "lean_exp"),
+    ("Parity (1:1)", "parity"),
+    ("Lean LMD (2:1)", "lean_gold"),
+    ("Max LMD (4:1)", "gold"),
 )
+DEFAULT_FOCUS_INDEX: int = 3  # "lean_gold" — Lean LMD (2:1)
 LABEL_TO_FOCUS: dict[str, str] = {label: key for label, key in FOCUS_OPTIONS}
+FOCUS_KEY_TO_INDEX: dict[str, int] = {key: idx for idx, (_lbl, key) in enumerate(FOCUS_OPTIONS)}
+
+DRONE_MODE_OPTIONS: tuple[tuple[str, bool, bool], ...] = (
+    ("Factories Only (Default)", True, False),
+    ("All Rooms", True, True),
+    ("Off", False, True),
+)
+LABEL_TO_DRONE_MODE: dict[str, tuple[bool, bool]] = {
+    label: (val_drones, allow_tp) for label, val_drones, allow_tp in DRONE_MODE_OPTIONS
+}
 
 
 def _avg_dorm_recovery(dorm_levels: list[int]) -> float:
@@ -267,6 +280,33 @@ def _format_net_gold(val: float, decimals: int = 2) -> str:
     return f"{val:+.{decimals}f}"
 
 
+def _format_drone_banner(
+    ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation,
+) -> str:
+    if not isinstance(ev, (FullCyclicEvaluation, FullTwoShiftEvaluation)):
+        return ""
+    if not ev.drone_allocations:
+        return "Drone Split: Off (drones not factored into optimization)"
+    d_day = ev.avg_drone_rate_per_hour * 24.0
+    is_cyclic = isinstance(ev, FullCyclicEvaluation)
+    items: list[str] = []
+    for s in ev.drone_allocations:
+        out_str = f"{s.output_per_day:.1f}" if s.output_unit == "bars/d" else f"{s.output_per_day:,.0f}"
+        if is_cyclic:
+            items.append(
+                f"{s.target} {s.share_pct:.0f}% (~{s.drones_per_hour * 24.0:.0f}/d · "
+                f"~{s.drones_per_hour * ev.shift_hours:.0f}/shift → +{out_str} {s.output_unit})"
+            )
+        else:
+            items.append(
+                f"{s.target} {s.share_pct:.0f}% (~{s.drones_per_hour * 24.0:.0f}/d → +{out_str} {s.output_unit})"
+            )
+    if is_cyclic:
+        d_shift = ev.avg_drone_rate_per_hour * ev.shift_hours
+        return f"Drone Split ({d_day:.0f}/day · ~{d_shift:.0f} per {ev.shift_hours:.0f}h shift):   " + "   |   ".join(items)
+    return f"Drone Split ({d_day:.0f}/day):   " + "   |   ".join(items)
+
+
 def _format_production_summary_lines(
     ev: FullTwoShiftEvaluation | FullCyclicEvaluation,
     config: dict[str, Any],
@@ -308,15 +348,33 @@ def _format_production_summary_lines(
         if ev.drone_exp_per_hour > 1e-6
         else ""
     )
+    is_cyclic = isinstance(ev, FullCyclicEvaluation)
+    per_shift_str = (
+        f" | ~{ev.avg_drone_rate_per_hour * ev.shift_hours:.0f} per {ev.shift_hours:.0f}h shift"
+        if is_cyclic
+        else ""
+    )
 
     lines = [
         f"{indent}{lmd_label:<{label_width}}: {tot_lmd_hr * 24.0:,.0f} LMD/day ({tot_lmd_hr:,.1f}/hr{lmd_split})",
         f"{indent}{'Pure Gold Made':<{label_width}}: {tot_gp_hr * 24.0:.2f} bars/day ({tot_gp_hr:.2f}/hr, {tot_gp_lmd_eq_day:,.0f} LMD-eq/day{gp_split})",
         f"{indent}{'Pure Gold Used':<{label_width}}: {tot_gc_hr * 24.0:.2f} bars/day (Net: {_format_net_gold(tot_net_day, 2)} bars/day{gc_split})",
         f"{indent}{'Battle Records':<{label_width}}: {tot_exp_hr * 24.0:,.0f} EXP/day ({tot_exp_hr:,.1f}/hr{exp_split})",
-        f"{indent}{'Drones Made':<{label_width}}: {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)",
+        f"{indent}{'Drones Made':<{label_width}}: {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr{per_shift_str})",
     ]
-    if drone_lmd_value > 0.0 and ev.drone_target_summary:
+    if drone_lmd_value > 0.0 and ev.drone_allocations:
+        lines.append(f"{indent}{'Drone Split':<{label_width}}:")
+        for s in ev.drone_allocations:
+            out_str = f"{s.output_per_day:.1f}" if s.output_unit == "bars/d" else f"{s.output_per_day:,.0f}"
+            shift_part = (
+                f" (~{s.drones_per_hour * ev.shift_hours:.0f}/shift)"
+                if is_cyclic
+                else ""
+            )
+            lines.append(
+                f"{indent}  - {s.target:<18}: {s.share_pct:3.0f}%  |  ~{s.drones_per_hour * 24.0:3.0f} drones/day{shift_part}  →  +{out_str} {s.output_unit}"
+            )
+    elif drone_lmd_value > 0.0 and ev.drone_target_summary:
         lines.append(f"{indent}{drone_label:<{label_width}}: {ev.drone_target_summary}")
     lines.append(f"{indent}{'Combined Score':<{label_width}}: {ev.objective_per_hour:,.1f} value/hr")
     return lines
@@ -335,7 +393,15 @@ def build_full_text_report(
 ) -> str:
     pwr = config.get("power") or validate_base_power(config)
     pwr_status = "OK" if pwr["is_valid"] else f"OVER by {-pwr['power_surplus']}"
-    drone_tag = f", value_drones=on ({drone_lmd_value:.2f}/drone)" if drone_lmd_value > 0.0 else ""
+    drone_tag = (
+        (
+            f", value_drones=on/factories_only ({drone_lmd_value:.2f}/drone)"
+            if not config.get("economics", {}).get("allow_tp_drones", True)
+            else f", value_drones=on ({drone_lmd_value:.2f}/drone)"
+        )
+        if drone_lmd_value > 0.0
+        else ""
+    )
     split_tag = (
         ", auto_factory_split=on, lv2_tp_variants=on"
         if (auto_factory_split and explore_lv2_tp_variants)
@@ -407,7 +473,15 @@ def build_cyclic_text_report(
     pwr = config.get("power") or validate_base_power(config)
     pwr_status = "OK" if pwr["is_valid"] else f"OVER by {-pwr['power_surplus']}"
     reused_count = _count_reused_prod_ops(ev, config)
-    drone_tag = f", value_drones=on ({drone_lmd_value:.2f}/drone)" if drone_lmd_value > 0.0 else ""
+    drone_tag = (
+        (
+            f", value_drones=on/factories_only ({drone_lmd_value:.2f}/drone)"
+            if not config.get("economics", {}).get("allow_tp_drones", True)
+            else f", value_drones=on ({drone_lmd_value:.2f}/drone)"
+        )
+        if drone_lmd_value > 0.0
+        else ""
+    )
     split_tag = (
         ", auto_factory_split=on, lv2_tp_variants=on"
         if (auto_factory_split and explore_lv2_tp_variants)
@@ -551,7 +625,7 @@ class BaseConfigDialog(tk.Toplevel):
         ).pack(anchor="w")
         self.lv2_tp_chk = ttk.Checkbutton(
             split_card,
-            text="Also explore Power-Neutral Lv.2 TP Variants (downgrade Lv.3 TP to Lv.2 to upgrade Factories within Power budget)",
+            text="Also explore Power-Neutral TP/Factory Level Variants (trade Lv.2 ↔ Lv.3 TP and Factory levels within your Power budget)",
             variable=self.lv2_tp_var,
             style="Card.TCheckbutton",
         )
@@ -850,7 +924,7 @@ class OptimizerApp(tk.Tk):
         self._result_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._last_eval: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation | None = None
         self._last_config: dict[str, Any] | None = None
-        self._last_focus: str = "parity"
+        self._last_focus: str = "gold"
         self._last_drone_lmd_value: float = 0.0
         self._last_auto_factory_split: bool = False
         self._last_explore_lv2_tp_variants: bool = False
@@ -1008,6 +1082,18 @@ class OptimizerApp(tk.Tk):
             selectbackground=[("readonly", self.BG_CARD)],
             selectforeground=[("readonly", self.FG_PRIMARY)],
         )
+        style.configure(
+            "Focus.Horizontal.TScale",
+            background=self.BG_PANEL,
+            troughcolor="#252c3b",
+            bordercolor="#334155",
+            lightcolor="#3b82f6",
+            darkcolor="#2563eb",
+        )
+        style.map(
+            "Focus.Horizontal.TScale",
+            background=[("active", self.ACCENT_HOVER), ("pressed", self.ACCENT)],
+        )
 
         style.configure("TNotebook", background=self.BG_DARK, borderwidth=0)
         style.configure(
@@ -1132,23 +1218,57 @@ class OptimizerApp(tk.Tk):
         self.schedule_cb.bind("<<ComboboxSelected>>", self._on_schedule_choice_selected)
 
         ttk.Label(opt_row, text="Focus:", style="Panel.TLabel").pack(side="left", padx=(0, 6))
-        self.focus_var = tk.StringVar(value=FOCUS_OPTIONS[0][0])
-        ttk.Combobox(
+        ttk.Label(
+            opt_row,
+            text="EXP",
+            style="Panel.TLabel",
+            foreground=self.CYAN,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(0, 4))
+        self._focus_index: int = DEFAULT_FOCUS_INDEX
+        self.focus_idx_var = tk.DoubleVar(value=float(DEFAULT_FOCUS_INDEX))
+        self.focus_var = tk.StringVar(value=FOCUS_OPTIONS[DEFAULT_FOCUS_INDEX][0])
+        self.focus_scale = ttk.Scale(
+            opt_row,
+            from_=0,
+            to=len(FOCUS_OPTIONS) - 1,
+            orient="horizontal",
+            length=115,
+            variable=self.focus_idx_var,
+            command=self._on_focus_slider_changed,
+            style="Focus.Horizontal.TScale",
+        )
+        self.focus_scale.pack(side="left", padx=(0, 4))
+        self.focus_scale.bind("<ButtonRelease-1>", self._snap_focus_slider)
+        self.focus_scale.bind("<KeyRelease>", self._snap_focus_slider)
+        ttk.Label(
+            opt_row,
+            text="LMD",
+            style="Panel.TLabel",
+            foreground=self.GOLD,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(0, 6))
+        self.focus_readout_lbl = ttk.Label(
             opt_row,
             textvariable=self.focus_var,
-            values=tuple(label for label, _ in FOCUS_OPTIONS),
-            state="readonly",
-            width=21,
-        ).pack(side="left", padx=(0, 14))
-
-        self.value_drones_var = tk.BooleanVar(value=True)
-        self.value_drones_cb = ttk.Checkbutton(
-            opt_row,
-            text="Value Drones",
-            variable=self.value_drones_var,
-            style="Panel.TCheckbutton",
+            style="Panel.TLabel",
+            font=("Segoe UI Semibold", 9),
+            width=15,
+            anchor="w",
+            foreground=self._focus_readout_color(DEFAULT_FOCUS_INDEX),
         )
-        self.value_drones_cb.pack(side="left")
+        self.focus_readout_lbl.pack(side="left", padx=(0, 14))
+
+        ttk.Label(opt_row, text="Drones:", style="Panel.TLabel").pack(side="left", padx=(0, 6))
+        self.drone_mode_var = tk.StringVar(value=DRONE_MODE_OPTIONS[0][0])
+        self.drone_mode_cb = ttk.Combobox(
+            opt_row,
+            textvariable=self.drone_mode_var,
+            values=tuple(label for label, _, _ in DRONE_MODE_OPTIONS),
+            state="readonly",
+            width=23,
+        )
+        self.drone_mode_cb.pack(side="left")
 
         self.progress = ttk.Progressbar(opt_row, mode="indeterminate", length=140)
         self.progress.pack(side="right")
@@ -1193,11 +1313,19 @@ class OptimizerApp(tk.Tk):
         self.kpi_shift_a = self._make_kpi_card(cards_frame, 3, "CYCLE TIMING", "—", "Full cycle", self.FG_PRIMARY)
         self.kpi_shift_b = self._make_kpi_card(cards_frame, 4, "SUSTAINABILITY", "—", "Morale / Dorms", self.FG_PRIMARY)
 
-        # Status / Bottleneck Banner
+        # Status / Bottleneck & Drone Split Banner
         banner_frame = ttk.Frame(self, style="Panel.TFrame", padding=(14, 7))
         banner_frame.pack(fill="x", padx=14, pady=(0, 8))
         self.bottleneck_var = tk.StringVar(value="Run an optimization to view shift details, tokens, and sustainability checks.")
-        ttk.Label(banner_frame, textvariable=self.bottleneck_var, style="Banner.TLabel").pack(side="left")
+        ttk.Label(banner_frame, textvariable=self.bottleneck_var, style="Banner.TLabel").pack(anchor="w")
+        self.drone_banner_var = tk.StringVar(value="")
+        ttk.Label(
+            banner_frame,
+            textvariable=self.drone_banner_var,
+            style="Banner.TLabel",
+            foreground=self.CYAN,
+            font=("Segoe UI Semibold", 9),
+        ).pack(anchor="w", pady=(2, 0))
 
         # Notebook Tabs: Spacious Per-Shift Tabs + Full Text Report
         self.notebook = ttk.Notebook(self)
@@ -1290,9 +1418,26 @@ class OptimizerApp(tk.Tk):
         vsb.pack(side="right", fill="y")
         return tree, container
 
+    def _focus_readout_color(self, idx: int) -> str:
+        if idx in (0, 1):
+            return self.CYAN
+        if idx == 2:
+            return self.FG_PRIMARY
+        return self.GOLD
+
+    def _on_focus_slider_changed(self, raw_val: str) -> None:
+        idx = max(0, min(len(FOCUS_OPTIONS) - 1, int(round(float(raw_val)))))
+        self._focus_index = idx
+        self.focus_var.set(FOCUS_OPTIONS[idx][0])
+        if hasattr(self, "focus_readout_lbl"):
+            self.focus_readout_lbl.configure(foreground=self._focus_readout_color(idx))
+
+    def _snap_focus_slider(self, _event: Any = None) -> None:
+        self.focus_idx_var.set(float(self._focus_index))
+
     def _on_schedule_choice_selected(self, _event: Any = None) -> None:
         scope, _schedule = LABEL_TO_SCHEDULE_CHOICE.get(self.schedule_var.get(), ("full_base", "3x12h"))
-        self.value_drones_cb.configure(state="disabled" if scope == "tp_factory" else "normal")
+        self.drone_mode_cb.configure(state="disabled" if scope == "tp_factory" else "readonly")
         self._refresh_layout_subtitle()
 
     def _refresh_layout_subtitle(self) -> None:
@@ -1303,8 +1448,8 @@ class OptimizerApp(tk.Tk):
         num_fac = len(self._gold_levels) + len(self._exp_levels)
         num_pow = len(self._power_levels)
         if self._auto_factory_split and self._explore_lv2_tp_variants:
-            split_suffix = "  |  Auto Split + Lv.2 TP"
-            badge_txt = "Auto Split + Lv.2 TP: ON"
+            split_suffix = "  |  Auto Split + TP Levels"
+            badge_txt = "Auto Split + TP/Fac Levels: ON"
         elif self._auto_factory_split:
             split_suffix = "  |  Auto Split"
             badge_txt = "Auto Gold/EXP Split: ON"
@@ -1534,8 +1679,9 @@ class OptimizerApp(tk.Tk):
 
         scope, schedule = LABEL_TO_SCHEDULE_CHOICE.get(self.schedule_var.get(), ("full_base", "3x12h"))
         mode = "cycle_avg"
-        focus = LABEL_TO_FOCUS.get(self.focus_var.get(), "parity")
-        value_drones = bool(self.value_drones_var.get()) and scope == "full_base"
+        focus = LABEL_TO_FOCUS.get(self.focus_var.get(), FOCUS_OPTIONS[DEFAULT_FOCUS_INDEX][1])
+        raw_val_drones, allow_tp_drones = LABEL_TO_DRONE_MODE.get(self.drone_mode_var.get(), (True, False))
+        value_drones = bool(raw_val_drones) and scope == "full_base"
         auto_factory_split = self._auto_factory_split
         explore_lv2_tp_variants = bool(auto_factory_split and self._explore_lv2_tp_variants)
         selected_profile = self._selected_profile_name()
@@ -1569,6 +1715,7 @@ class OptimizerApp(tk.Tk):
                 dorm_rate,
                 focus,
                 value_drones,
+                allow_tp_drones,
                 auto_factory_split,
                 explore_lv2_tp_variants,
                 layout_params,
@@ -1588,6 +1735,7 @@ class OptimizerApp(tk.Tk):
         dorm_rate: float,
         focus: str,
         value_drones: bool,
+        allow_tp_drones: bool,
         auto_factory_split: bool,
         explore_lv2_tp_variants: bool,
         layout_params: tuple[list[int], list[int], list[int], list[int], list[int], int, int, int, int],
@@ -1617,6 +1765,7 @@ class OptimizerApp(tk.Tk):
             else:
                 config = build_layout_config(base_config, tp_lvs, gold_lvs, exp_lvs)
             config["morale"]["dorm_recovery_per_hour"] = dorm_rate
+            config.setdefault("economics", {})["allow_tp_drones"] = bool(allow_tp_drones)
 
             source, needs_convert = normalize_krooster_input(raw_source)
             cached = (
@@ -1828,6 +1977,7 @@ class OptimizerApp(tk.Tk):
         report: str,
     ) -> None:
         self.status_var.set(f"Optimized {owned_count} owned operators from {source}")
+        self.drone_banner_var.set(_format_drone_banner(ev))
 
         if isinstance(ev, (FullCyclicEvaluation, FullTwoShiftEvaluation)):
             self.kpi_lmd[0].set(f"{ev.total_trading_lmd_per_hour * 24.0:,.0f} LMD/day")

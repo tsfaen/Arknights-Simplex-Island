@@ -135,6 +135,17 @@ class FullShiftEvaluation:
 
 
 @dataclass(frozen=True)
+class DroneTargetSlice:
+    """Single target room's share of allocated Power Plant drones."""
+
+    target: str
+    share_pct: float
+    drones_per_hour: float
+    output_per_day: float
+    output_unit: str
+
+
+@dataclass(frozen=True)
 class DroneAllocationResult:
     """Exact cross-shift drone allocation outcome and per-resource daily/hourly deltas."""
 
@@ -144,6 +155,7 @@ class DroneAllocationResult:
     drone_gold_produced_per_hour: float = 0.0
     drone_gold_consumed_per_hour: float = 0.0
     drone_exp_per_hour: float = 0.0
+    allocations: tuple[DroneTargetSlice, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -175,6 +187,7 @@ class FullTwoShiftEvaluation:
     drone_gold_produced_per_hour: float = 0.0
     drone_gold_consumed_per_hour: float = 0.0
     drone_exp_per_hour: float = 0.0
+    drone_allocations: tuple[DroneTargetSlice, ...] = ()
 
     @property
     def peak_draining_ops(self) -> int:
@@ -236,6 +249,7 @@ class FullCyclicEvaluation:
     drone_gold_produced_per_hour: float = 0.0
     drone_gold_consumed_per_hour: float = 0.0
     drone_exp_per_hour: float = 0.0
+    drone_allocations: tuple[DroneTargetSlice, ...] = ()
 
     @property
     def total_trading_lmd_per_hour(self) -> float:
@@ -2401,6 +2415,34 @@ def evaluate_full_shift(
 
 EXCESS_TP_LMD_TIEBREAK: float = 0.001
 
+DEFAULT_FOCUS_PRESETS: dict[str, dict[str, float]] = {
+    "exp": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 1.0,
+        "factory_exp": 4.0,
+    },
+    "lean_exp": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 1.0,
+        "factory_exp": 2.0,
+    },
+    "parity": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 1.0,
+        "factory_exp": 1.0,
+    },
+    "lean_gold": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 2.0,
+        "factory_exp": 1.0,
+    },
+    "gold": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 4.0,
+        "factory_exp": 1.0,
+    },
+}
+
 
 def uses_balanced_gold(config: dict[str, Any]) -> bool:
     """Return True when the base has both Trading Posts and Factories (enforce Gold conservation)."""
@@ -2673,6 +2715,7 @@ def evaluate_full_two_shift_schedule(
         drone_gold_produced_per_hour=drone_res.drone_gold_produced_per_hour,
         drone_gold_consumed_per_hour=drone_res.drone_gold_consumed_per_hour,
         drone_exp_per_hour=drone_res.drone_exp_per_hour,
+        drone_allocations=drone_res.allocations,
     )
 
 
@@ -2940,6 +2983,7 @@ def evaluate_full_cyclic_schedule(
         drone_gold_produced_per_hour=drone_res.drone_gold_produced_per_hour,
         drone_gold_consumed_per_hour=drone_res.drone_gold_consumed_per_hour,
         drone_exp_per_hour=drone_res.drone_exp_per_hour,
+        drone_allocations=drone_res.allocations,
     )
 
 
@@ -3042,6 +3086,7 @@ def evaluate_optimal_drone_allocation_detail(
     exp_facs = [f for f in facs.get("factories", []) if f.get("product") != "F_GOLD"]
     best_exp_fac = max(exp_facs, key=lambda f: float(exp_base_map[str(int(f["level"]))]), default=None)
     exp_pd = (0.05 * float(exp_base_map[str(int(best_exp_fac["level"]))])) if best_exp_fac else 0.0
+    allow_tp_drones = bool(econ.get("allow_tp_drones", True))
     tp_list = list(facs.get("trading_posts", []))
     tp_name_by_id = {tp["id"]: tp.get("name", tp["id"]) for tp in tp_list}
     labels = shift_labels if (shift_labels and len(shift_labels) == len(shifts)) else [f"S{i + 1}" for i in range(len(shifts))]
@@ -3053,31 +3098,39 @@ def evaluate_optimal_drone_allocation_detail(
         drone_gold_cons_hr = 0.0
         drone_exp_hr = 0.0
         per_shift_targets: list[tuple[str, str]] = []
+        agg_nonbal: dict[str, list[Any]] = {}
+        total_nonbal_drones = 0.0
         for idx, (sh, wt) in enumerate(zip(shifts, shift_weights)):
             drones_wt = wt * sh.drone_rate_per_hour
-            cands: list[tuple[float, str, str, float, float]] = []
+            cands: list[tuple[float, str, str, str, float, float]] = []
             if has_gold_fac:
-                cands.append((w_gold * gold_pd * lmd_per_gold, "Gold Factory", "gold", gold_pd, 0.0))
+                cands.append((w_gold * gold_pd * lmd_per_gold, "Gold Factory", "Gold Factory", "gold", gold_pd, 0.0))
             if best_exp_fac is not None:
-                cands.append((w_exp * exp_pd, f"EXP Factory Lv{best_exp_fac['level']}", "exp", exp_pd, 0.0))
-            for tp in tp_list:
-                tid = tp["id"]
-                if tid in sh.rooms:
-                    r = sh.rooms[tid]
-                    if r.drone_lmd_per_drone > 0.0:
-                        cands.append(
-                            (
-                                w_tr * r.drone_lmd_per_drone,
-                                f"{tp_name_by_id[tid]} ({r.drone_lmd_per_drone:.1f}/drone)",
-                                "tp",
-                                r.drone_lmd_per_drone,
-                                r.drone_gold_per_drone,
+                exp_name = f"EXP Factory Lv{best_exp_fac['level']}"
+                cands.append((w_exp * exp_pd, exp_name, exp_name, "exp", exp_pd, 0.0))
+            if allow_tp_drones:
+                for tp in tp_list:
+                    tid = tp["id"]
+                    if tid in sh.rooms:
+                        r = sh.rooms[tid]
+                        if r.drone_lmd_per_drone > 0.0:
+                            tp_nm = tp_name_by_id[tid]
+                            cands.append(
+                                (
+                                    w_tr * r.drone_lmd_per_drone,
+                                    f"{tp_nm} ({r.drone_lmd_per_drone:.1f}/drone)",
+                                    tp_nm,
+                                    "tp",
+                                    r.drone_lmd_per_drone,
+                                    r.drone_gold_per_drone,
+                                )
                             )
-                        )
             if not cands:
                 continue
-            best_val, best_lbl, kind, r1, r2 = max(cands, key=lambda x: x[0])
+            best_val, best_lbl, tgt_name, kind, r1, r2 = max(cands, key=lambda x: x[0])
             total_bonus += drones_wt * best_val
+            total_nonbal_drones += drones_wt
+            out_unit = "bars/d" if kind == "gold" else ("EXP/d" if kind == "exp" else "LMD/d")
             if kind == "gold":
                 drone_gold_prod_hr += drones_wt * r1
             elif kind == "exp":
@@ -3085,6 +3138,9 @@ def evaluate_optimal_drone_allocation_detail(
             else:
                 drone_lmd_hr += drones_wt * r1
                 drone_gold_cons_hr += drones_wt * r2
+            entry = agg_nonbal.setdefault(tgt_name, [0.0, 0.0, out_unit])
+            entry[0] += drones_wt
+            entry[1] += drones_wt * r1 * 24.0
             per_shift_targets.append((labels[idx], best_lbl))
         if not per_shift_targets:
             return DroneAllocationResult(
@@ -3094,6 +3150,20 @@ def evaluate_optimal_drone_allocation_detail(
                 drone_gold_consumed_per_hour=drone_gold_cons_hr,
                 drone_exp_per_hour=drone_exp_hr,
             )
+        slices_nb: list[DroneTargetSlice] = []
+        if total_nonbal_drones > 1e-12:
+            for tgt_name, (d_hr, out_day, out_unit) in sorted(agg_nonbal.items(), key=lambda kv: -kv[1][0]):
+                share = d_hr / total_nonbal_drones
+                if share > 0.01:
+                    slices_nb.append(
+                        DroneTargetSlice(
+                            target=tgt_name,
+                            share_pct=100.0 * share,
+                            drones_per_hour=d_hr,
+                            output_per_day=out_day,
+                            output_unit=out_unit,
+                        )
+                    )
         unique_tgts = {t for _, t in per_shift_targets}
         summary = (
             next(iter(unique_tgts))
@@ -3107,6 +3177,7 @@ def evaluate_optimal_drone_allocation_detail(
             drone_gold_produced_per_hour=drone_gold_prod_hr,
             drone_gold_consumed_per_hour=drone_gold_cons_hr,
             drone_exp_per_hour=drone_exp_hr,
+            allocations=tuple(slices_nb),
         )
 
     # Balanced Gold mode: exact cross-shift priority-order GLOP LP
@@ -3142,14 +3213,15 @@ def evaluate_optimal_drone_allocation_detail(
             de = solver.NumVar(0.0, budget, f"de_{t}")
             d_exp_vars.append(de)
             shift_alloc.append(de)
-        for tp in tp_list:
-            tid = tp["id"]
-            if tid in sh.rooms:
-                r = sh.rooms[tid]
-                if r.drone_lmd_per_drone > 1e-9:
-                    dtp = solver.NumVar(0.0, budget, f"dtp_{t}_{tid}")
-                    d_tp_entries.append((dtp, r.drone_lmd_per_drone, r.drone_gold_per_drone, tp_name_by_id[tid]))
-                    shift_alloc.append(dtp)
+        if allow_tp_drones:
+            for tp in tp_list:
+                tid = tp["id"]
+                if tid in sh.rooms:
+                    r = sh.rooms[tid]
+                    if r.drone_lmd_per_drone > 1e-9:
+                        dtp = solver.NumVar(0.0, budget, f"dtp_{t}_{tid}")
+                        d_tp_entries.append((dtp, r.drone_lmd_per_drone, r.drone_gold_per_drone, tp_name_by_id[tid]))
+                        shift_alloc.append(dtp)
         if shift_alloc:
             solver.Add(solver.Sum(shift_alloc) <= budget)
 
@@ -3225,29 +3297,53 @@ def evaluate_optimal_drone_allocation_detail(
     final_gp = base_g_prod + drone_gold_prod_hr
     final_exp = base_exp + drone_exp_hr
     bonus = max(0.0, score_balanced_gold_objective(final_streams, final_gp, final_exp, config) - base_obj)
-    parts: list[tuple[float, str]] = []
+    slices: list[DroneTargetSlice] = []
     if alloc_gold / total_drones > 0.01:
-        parts.append(
-            (alloc_gold, f"Gold Factory {100.0 * alloc_gold / total_drones:.0f}% (+{drone_gold_prod_hr * 24.0:.1f} bars/d)")
+        slices.append(
+            DroneTargetSlice(
+                target="Gold Factory",
+                share_pct=100.0 * alloc_gold / total_drones,
+                drones_per_hour=alloc_gold,
+                output_per_day=drone_gold_prod_hr * 24.0,
+                output_unit="bars/d",
+            )
         )
     if alloc_exp / total_drones > 0.01:
         exp_lbl = f"EXP Factory Lv{best_exp_fac['level']}" if best_exp_fac else "EXP Factory"
-        parts.append(
-            (alloc_exp, f"{exp_lbl} {100.0 * alloc_exp / total_drones:.0f}% (+{drone_exp_hr * 24.0:,.0f} EXP/d)")
+        slices.append(
+            DroneTargetSlice(
+                target=exp_lbl,
+                share_pct=100.0 * alloc_exp / total_drones,
+                drones_per_hour=alloc_exp,
+                output_per_day=drone_exp_hr * 24.0,
+                output_unit="EXP/d",
+            )
         )
     for tp_nm, val in alloc_tp_by_name.items():
         if val / total_drones > 0.01:
-            parts.append(
-                (val, f"{tp_nm} {100.0 * val / total_drones:.0f}% (+{alloc_tp_lmd_by_name[tp_nm] * 24.0:,.0f} LMD/d)")
+            slices.append(
+                DroneTargetSlice(
+                    target=tp_nm,
+                    share_pct=100.0 * val / total_drones,
+                    drones_per_hour=val,
+                    output_per_day=alloc_tp_lmd_by_name[tp_nm] * 24.0,
+                    output_unit="LMD/d",
+                )
             )
-    parts.sort(key=lambda x: -x[0])
+    slices.sort(key=lambda s: -s.drones_per_hour)
+
+    def _fmt_slice(s: DroneTargetSlice) -> str:
+        out_str = f"{s.output_per_day:.1f}" if s.output_unit == "bars/d" else f"{s.output_per_day:,.0f}"
+        return f"{s.target} {s.share_pct:.0f}% (~{s.drones_per_hour * 24.0:.0f}/d, +{out_str} {s.output_unit})"
+
     return DroneAllocationResult(
         bonus_per_hour=bonus,
-        target_summary=", ".join(lbl for _, lbl in parts),
+        target_summary=", ".join(_fmt_slice(s) for s in slices),
         drone_lmd_per_hour=drone_lmd_hr,
         drone_gold_produced_per_hour=drone_gold_prod_hr,
         drone_gold_consumed_per_hour=drone_gold_cons_hr,
         drone_exp_per_hour=drone_exp_hr,
+        allocations=tuple(slices),
     )
 
 
@@ -3272,7 +3368,7 @@ def compute_drone_value(
     econ = config["economics"]
     facs = config["facilities"]
     presets = econ.get("focus_presets", {})
-    weights = presets.get(focus, econ["weights"])
+    weights = presets.get(focus, DEFAULT_FOCUS_PRESETS.get(focus, econ["weights"]))
     w_tr = float(weights["trading_lmd"])
     w_gold = float(weights["factory_gold_lmd_equiv"])
     w_exp = float(weights["factory_exp"])
@@ -3287,7 +3383,7 @@ def compute_drone_value(
         if f.get("product") != "F_GOLD":
             exp_base_hr = float(econ["exp_factory_base_exp_per_hour"][str(int(f["level"]))])
             candidates.append(drone_hours * exp_base_hr * w_exp)
-    if not uses_balanced_gold(config):
+    if not uses_balanced_gold(config) and bool(econ.get("allow_tp_drones", True)):
         for tp in facs.get("trading_posts", []):
             tp_cfg = econ["trading_post_base"][str(int(tp["level"]))]
             order_probs = tp_cfg["order_probs"]

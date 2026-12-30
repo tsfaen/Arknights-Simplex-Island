@@ -383,6 +383,7 @@ class SplitOptimizerTests(unittest.TestCase):
             variants,
             [
                 ([3, 3], [3, 3, 2, 2, 1]),
+                ([3, 3], [3, 2, 2, 2, 2]),
                 ([3, 2], [3, 3, 3, 2, 1]),
                 ([3, 2], [3, 3, 2, 2, 2]),
                 ([2, 2], [3, 3, 3, 3, 1]),
@@ -401,6 +402,62 @@ class SplitOptimizerTests(unittest.TestCase):
                 [d["level"] for d in rebuilt["facilities"]["dormitories"]], [1, 1, 1, 1]
             )
             self.assertEqual(rebuilt["facilities"]["reception"]["level"], 3)
+            self.assertEqual(rebuilt["facilities"]["office"]["level"], 3)
+
+        # Bidirectional invariance: starting from TP [3,3], TP [3,2], or TP [2,2] at 530/540 (Reception Lv.2)
+        # must enumerate the exact same 5 Pareto-optimal (TP, Factory) combinations.
+        cfg_tp33 = build_full_base_config(
+            self.base_config,
+            tp_levels=[3, 3],
+            gold_levels=[2, 2],
+            exp_levels=[3, 3, 2],
+            power_levels=[3, 3],
+            dorm_levels=[1, 1, 1, 1],
+            reception_level=2,
+        )
+        cfg_tp32 = build_full_base_config(
+            self.base_config,
+            tp_levels=[3, 2],
+            gold_levels=[2, 2],
+            exp_levels=[3, 3, 3],
+            power_levels=[3, 3],
+            dorm_levels=[1, 1, 1, 1],
+            reception_level=2,
+        )
+        cfg_tp22 = build_full_base_config(
+            self.base_config,
+            tp_levels=[2, 2],
+            gold_levels=[3, 2],
+            exp_levels=[3, 3, 3],
+            power_levels=[3, 3],
+            dorm_levels=[1, 1, 1, 1],
+            reception_level=2,
+        )
+        v33 = enumerate_power_neutral_tp_variants(cfg_tp33)
+        v32 = enumerate_power_neutral_tp_variants(cfg_tp32)
+        v22 = enumerate_power_neutral_tp_variants(cfg_tp22)
+        s33 = {(tuple(t), tuple(f)) for t, f in v33}
+        s32 = {(tuple(t), tuple(f)) for t, f in v32}
+        s22 = {(tuple(t), tuple(f)) for t, f in v22}
+        self.assertEqual(len(s33), 5)
+        self.assertEqual(s33, s32)
+        self.assertEqual(s33, s22)
+        self.assertEqual(v33[0], ([3, 3], [3, 3, 2, 2, 2]))
+        self.assertEqual(v32[0], ([3, 2], [3, 3, 3, 2, 2]))
+        self.assertEqual(v22[0], ([2, 2], [3, 3, 3, 3, 2]))
+        for tp_lvs, fac_lvs in v33:
+            rebuilt = rebuild_config_with_factory_split(
+                cfg_tp33, fac_lvs[:2], fac_lvs[2:], tp_levels=tp_lvs
+            )
+            self.assertTrue(rebuilt["power"]["is_valid"])
+            self.assertLessEqual(rebuilt["power"]["power_used"], 540)
+            self.assertEqual(
+                [p["level"] for p in rebuilt["facilities"]["power_plants"]], [3, 3]
+            )
+            self.assertEqual(
+                [d["level"] for d in rebuilt["facilities"]["dormitories"]], [1, 1, 1, 1]
+            )
+            self.assertEqual(rebuilt["facilities"]["reception"]["level"], 2)
             self.assertEqual(rebuilt["facilities"]["office"]["level"], 3)
 
         # All-Lv.3 2-4-3 layout cannot upgrade any factory

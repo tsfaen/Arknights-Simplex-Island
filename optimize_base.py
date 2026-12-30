@@ -258,10 +258,24 @@ def _serialize_full_shift(sh: FullShiftEvaluation, all_facs: list[dict[str, Any]
 
 
 def _drone_cycle_average_fields(ev: FullTwoShiftEvaluation | FullCyclicEvaluation) -> dict[str, Any]:
+    is_cyclic = isinstance(ev, FullCyclicEvaluation)
+    allocs: list[dict[str, Any]] = []
+    for s in ev.drone_allocations:
+        item: dict[str, Any] = {
+            "target": s.target,
+            "share_pct": round(s.share_pct, 1),
+            "drones_per_day": round(s.drones_per_hour * 24.0, 1),
+            "output_per_day": round(s.output_per_day, 2 if s.output_unit == "bars/d" else 1),
+            "output_unit": s.output_unit,
+        }
+        if is_cyclic:
+            item["drones_per_shift"] = round(s.drones_per_hour * ev.shift_hours, 1)
+        allocs.append(item)
     return {
         "drone_rate_per_hour": round(ev.avg_drone_rate_per_hour, 2),
         "drone_bonus_per_hour": round(ev.drone_bonus_per_hour, 2),
         "drone_target_summary": ev.drone_target_summary,
+        "drone_allocations": allocs,
         "drone_lmd_per_day": round(ev.drone_lmd_per_hour * 24.0, 1),
         "drone_gold_produced_per_day": round(ev.drone_gold_produced_per_hour * 24.0, 2),
         "drone_gold_consumed_per_day": round(ev.drone_gold_consumed_per_hour * 24.0, 2),
@@ -313,18 +327,37 @@ def _format_cli_production_block(
         if ev.drone_exp_per_hour > 1e-6
         else ""
     )
+    is_cyclic = isinstance(ev, FullCyclicEvaluation)
+    per_shift_str = (
+        f" | ~{ev.avg_drone_rate_per_hour * ev.shift_hours:.0f} per {ev.shift_hours:.0f}h shift"
+        if is_cyclic
+        else ""
+    )
+    if drone_val > 0.0 and ev.drone_allocations:
+        split_lines = ["\n    Drone Split      :"]
+        for s in ev.drone_allocations:
+            out_str = f"{s.output_per_day:.1f}" if s.output_unit == "bars/d" else f"{s.output_per_day:,.0f}"
+            shift_part = (
+                f" (~{s.drones_per_hour * ev.shift_hours:.0f}/shift)"
+                if is_cyclic
+                else ""
+            )
+            split_lines.append(
+                f"\n      - {s.target:<18}: {s.share_pct:3.0f}%  |  ~{s.drones_per_hour * 24.0:3.0f} drones/day{shift_part}  →  +{out_str} {s.output_unit}"
+            )
+        drone_block = "".join(split_lines)
+    elif drone_val > 0.0 and ev.drone_target_summary:
+        drone_block = f"\n    Drone Allocation : {ev.drone_target_summary}"
+    else:
+        drone_block = ""
     return (
         f"\n  Cycle-Weighted Daily Production (24h average):"
         f"\n    Trading Post LMD : {tot_lmd_hr * 24.0:,.0f} LMD/day ({tot_lmd_hr:,.1f}/hr{lmd_split})"
         f"\n    Pure Gold Made   : {tot_gp_hr * 24.0:.2f} bars/day ({tot_gp_hr:.2f}/hr, {tot_gp_lmd_eq_day:,.0f} LMD-eq/day{gp_split})"
         f"\n    Pure Gold Used   : {tot_gc_hr * 24.0:.2f} bars/day (Net: {tot_net_day:+.2f} bars/day{gc_split})"
         f"\n    Battle Records   : {tot_exp_hr * 24.0:,.0f} EXP/day ({tot_exp_hr:,.1f}/hr{exp_split})"
-        f"\n    Drones Generated : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)"
-        + (
-            f"\n    Drone Allocation : {ev.drone_target_summary}"
-            if drone_val > 0.0 and ev.drone_target_summary
-            else ""
-        )
+        f"\n    Drones Generated : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr{per_shift_str})"
+        + drone_block
         + f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
     )
 
@@ -347,6 +380,7 @@ def _full_eval_to_dict(
         "auto_factory_split": bool(auto_factory_split),
         "explore_lv2_tp_variants": bool(explore_lv2_tp_variants),
         "value_drones": drone_lmd_value > 0.0,
+        "allow_tp_drones": bool(config.get("economics", {}).get("allow_tp_drones", True)),
         "drone_lmd_value": round(drone_lmd_value, 3),
         "timing": {
             "shift_a_hours": round(ev.shift_a_hours, 3),
@@ -395,6 +429,7 @@ def _cyclic_eval_to_dict(
         "auto_factory_split": bool(auto_factory_split),
         "explore_lv2_tp_variants": bool(explore_lv2_tp_variants),
         "value_drones": drone_lmd_value > 0.0,
+        "allow_tp_drones": bool(config.get("economics", {}).get("allow_tp_drones", True)),
         "drone_lmd_value": round(drone_lmd_value, 3),
         "timing": {
             "num_shifts": ev.num_shifts,
@@ -501,15 +536,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--focus",
-        choices=("parity", "gold", "exp"),
-        default="parity",
-        help="Production Focus: 'parity' (default 1:1), 'gold' (prioritize Pure Gold), or 'exp' (prioritize EXP).",
+        choices=("exp", "lean_exp", "parity", "lean_gold", "gold"),
+        default="lean_gold",
+        help="Production Focus: 'exp' (4:1 EXP), 'lean_exp' (2:1 EXP), 'parity' (1:1), 'lean_gold' (default: 2:1 LMD/Gold), or 'gold' (4:1 LMD/Gold).",
     )
     parser.add_argument(
         "--value-drones",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Price Power Plant drones into the optimization objective (3 min = 0.05 hr of base production per drone; on by default for full_base, disable with --no-value-drones).",
+    )
+    parser.add_argument(
+        "--drone-target",
+        choices=("all", "factories"),
+        default="factories",
+        help="Where valued drones may be spent: 'factories' (default: cover Gold deficit, then send leftover drones to EXP) or 'all' (Gold/EXP Factories and Trading Posts).",
     )
     parser.add_argument(
         "--auto-factory-split",
@@ -521,7 +562,7 @@ def main(argv: list[str] | None = None) -> int:
         "--explore-lv2-tp-variants",
         action="store_true",
         default=False,
-        help="Requires --auto-factory-split. Also test power-neutral variants that downgrade Lv.3 Trading Posts to Lv.2 to upgrade Factories without altering Power Plants or right-side rooms.",
+        help="Requires --auto-factory-split. Explore bidirectional power-neutral Lv.2 <-> Lv.3 Trading Post and Factory level variants within the existing Power budget without altering Power Plants, Dormitories, or right-side rooms.",
     )
     parser.add_argument("--dorm-recovery", type=float, help="Override dorm recovery rate (morale/hr).")
     parser.add_argument("--output", type=Path, help="Optional JSON path to save full optimization output.")
@@ -617,6 +658,8 @@ def main(argv: list[str] | None = None) -> int:
             sk_str = " ; ".join(f"[{s.room_type}] {s.buff_name}: {s.description}" for s in tf)
             print(f"  {op.name} (E{op.elite} Lv{op.level}): {sk_str}")
 
+    config.setdefault("economics", {})["allow_tp_drones"] = args.drone_target == "all"
+
     split_res = None
     if args.auto_factory_split:
         split_res = optimize_with_auto_factory_split(
@@ -639,7 +682,15 @@ def main(argv: list[str] | None = None) -> int:
             else 0.0
         )
 
-    drone_tag = f", value_drones=on ({drone_val:.2f}/drone)" if drone_val > 0.0 else ""
+    drone_tag = (
+        (
+            f", value_drones=on/factories_only ({drone_val:.2f}/drone)"
+            if not config.get("economics", {}).get("allow_tp_drones", True)
+            else f", value_drones=on ({drone_val:.2f}/drone)"
+        )
+        if drone_val > 0.0
+        else ""
+    )
     split_tag = (
         ", auto_factory_split=on, lv2_tp_variants=on"
         if (args.auto_factory_split and args.explore_lv2_tp_variants)

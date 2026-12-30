@@ -878,6 +878,17 @@ class FullBaseCCPowerTests(unittest.TestCase):
         self.assertAlmostEqual(detail.drone_exp_per_hour, 0.0, places=6)
         self.assertIn("bars/d", detail.target_summary)
         self.assertIn("LMD/d", detail.target_summary)
+        self.assertAlmostEqual(sum(s.share_pct for s in detail.allocations), 100.0, delta=1.5)
+        self.assertAlmostEqual(
+            sum(s.output_per_day for s in detail.allocations if s.output_unit == "bars/d"),
+            detail.drone_gold_produced_per_hour * 24.0,
+            delta=0.1,
+        )
+        self.assertAlmostEqual(
+            sum(s.output_per_day for s in detail.allocations if s.output_unit == "LMD/d"),
+            detail.drone_lmd_per_hour * 24.0,
+            delta=1.0,
+        )
 
         # Verify exp focus sends 100% of drones to EXP Factory Lv3 with exact EXP/d delta
         cfg_exp = apply_focus_weights(
@@ -903,6 +914,83 @@ class FullBaseCCPowerTests(unittest.TestCase):
             sh_exp.drone_rate_per_hour * 0.05 * float(cfg_exp["economics"]["exp_factory_base_exp_per_hour"]["3"]),
             places=5,
         )
+
+    def test_allow_tp_drones_false_covers_gold_deficit_then_routes_leftover_to_exp(self) -> None:
+        from ortools.linear_solver import pywraplp
+        from src.evaluator import evaluate_full_shift, evaluate_optimal_drone_allocation_detail
+        from src.full_base_optimizer import (
+            _add_milp_drone_valuation_terms,
+            _evaluate_stage2_regime,
+            generate_room_teams_full,
+        )
+        from src.optimizer import BalancedGoldAccumulator, _group_room_templates, apply_focus_weights
+        from src.skills import collect_roster_partner_requirements
+
+        proviso = _make_op(self.db, "Proviso", elite=2)
+        quartz = _make_op(self.db, "Quartz", elite=1)
+        purestream = _make_op(self.db, "Purestream", elite=2)
+        fang = _make_op(self.db, "Fang", elite=1)
+        goldenglow = _make_op(self.db, "Goldenglow", elite=2)
+        greyy = _make_op(self.db, "Greyy", elite=0)
+
+        cfg_gold2 = apply_focus_weights(
+            build_full_base_config(
+                self.base_config,
+                tp_levels=[2],
+                gold_levels=[2, 2],
+                exp_levels=[3],
+                power_levels=[3, 3],
+                dorm_levels=[1, 1, 1, 1],
+            ),
+            "gold",
+        )
+        cfg_gold2["economics"]["allow_tp_drones"] = False
+        sh = evaluate_full_shift(
+            {
+                "tp_1": (proviso, quartz),
+                "fac_1": (purestream,),
+                "fac_2": (fang,),
+                "fac_3": (fang,),
+                "power_1": (goldenglow,),
+                "power_2": (greyy,),
+            },
+            cfg_gold2,
+            duration_hours=12.0,
+            cap_window_hours=12.0,
+        )
+        deficit_hr = max(0.0, sh.gold_consumed_per_hour - sh.gold_produced_per_hour)
+        self.assertGreater(deficit_hr, 0.0)
+        det = evaluate_optimal_drone_allocation_detail([sh], [1.0], cfg_gold2)
+        self.assertAlmostEqual(det.drone_lmd_per_hour, 0.0, places=6)
+        self.assertAlmostEqual(det.drone_gold_consumed_per_hour, 0.0, places=6)
+        self.assertAlmostEqual(det.drone_gold_produced_per_hour, deficit_hr, places=4)
+        self.assertGreater(det.drone_exp_per_hour, 0.0)
+        self.assertNotIn("Trading Post", det.target_summary)
+        self.assertIn("Gold Factory", det.target_summary)
+        self.assertIn("EXP Factory Lv3", det.target_summary)
+
+        # Verify _add_milp_drone_valuation_terms creates zero TP drone variables when allow_tp_drones=False
+        solver = pywraplp.Solver.CreateSolver("SCIP") or pywraplp.Solver.CreateSolver("CBC")
+        self.assertIsNotNone(solver)
+        reg = _evaluate_stage2_regime("dt_test", (), {"power_1": (goldenglow,), "power_2": (greyy,)}, (), (), [], 0, cfg_gold2)
+        facs = cfg_gold2["facilities"]["trading_posts"] + cfg_gold2["facilities"]["factories"]
+        templates = _group_room_templates(facs)
+        pool = [proviso, quartz, purestream, fang]
+        partner_reqs = collect_roster_partner_requirements(pool)
+        rvars = {}
+        for tpl in templates:
+            teams = generate_room_teams_full(
+                pool, tpl.representative, reg.tokens, cfg_gold2, partner_reqs, max_teams=5
+            )
+            rvars[tpl.key] = [(tc, solver.BoolVar(f"x_{tpl.key}_{i}")) for i, tc in enumerate(teams)]
+        acc = BalancedGoldAccumulator(float(cfg_gold2["economics"]["lmd_per_gold_bar"]))
+        _add_milp_drone_valuation_terms(
+            solver, "s0", rvars, {t.key: t for t in templates}, [], reg, cfg_gold2, 1.0, 83.33, gold_acc=acc
+        )
+        var_names = [v.name() for v in solver.variables()]
+        self.assertFalse(any("_dr_btp_" in n for n in var_names))
+        self.assertTrue(any("_dr_bg" in n for n in var_names))
+        self.assertTrue(any("_dr_be" in n for n in var_names))
 
     def test_milp_drone_no_phantom_vanilla_tp_for_pepe_only(self) -> None:
         from ortools.linear_solver import pywraplp

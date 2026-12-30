@@ -9,6 +9,7 @@ from pathlib import Path
 from src.evaluator import (
     build_base_context,
     compute_balanced_gold_effective_lmd,
+    compute_drone_value,
     evaluate_factory,
     evaluate_full_shift,
     evaluate_optimal_drone_allocation,
@@ -18,7 +19,7 @@ from src.evaluator import (
     score_balanced_gold_objective,
 )
 from src.layout import apply_layout_preset, build_full_base_config, build_layout_config, extract_layout_levels
-from src.optimizer import BalancedGoldAccumulator, optimize_two_shifts
+from src.optimizer import BalancedGoldAccumulator, apply_focus_weights, optimize_two_shifts
 from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -243,6 +244,36 @@ class BaseOptimizerTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             optimize_two_shifts(roster, self.config, focus="invalid")
+
+    def test_five_stop_focus_weights_and_drone_value_fallback(self) -> None:
+        expected = {
+            "exp": (1.0, 1.0, 4.0),
+            "lean_exp": (1.0, 1.0, 2.0),
+            "parity": (1.0, 1.0, 1.0),
+            "lean_gold": (1.0, 2.0, 1.0),
+            "gold": (1.0, 4.0, 1.0),
+        }
+        for key, (w_tr, w_gold, w_exp) in expected.items():
+            cfg = apply_focus_weights(self.config, key)
+            w = cfg["economics"]["weights"]
+            self.assertEqual(
+                (w["trading_lmd"], w["factory_gold_lmd_equiv"], w["factory_exp"]),
+                (w_tr, w_gold, w_exp),
+            )
+
+        # Config without focus_presets falls back cleanly to DEFAULT_FOCUS_PRESETS
+        cfg_no_presets = json.loads(json.dumps(self.config))
+        cfg_no_presets["economics"].pop("focus_presets", None)
+        dv_parity = compute_drone_value(cfg_no_presets, focus="parity")
+        dv_lean_gold = compute_drone_value(cfg_no_presets, focus="lean_gold")
+        dv_gold = compute_drone_value(cfg_no_presets, focus="gold")
+        dv_lean_exp = compute_drone_value(cfg_no_presets, focus="lean_exp")
+        dv_exp = compute_drone_value(cfg_no_presets, focus="exp")
+
+        self.assertLess(dv_parity, dv_lean_gold)
+        self.assertLess(dv_lean_gold, dv_gold)
+        self.assertLess(dv_parity, dv_lean_exp)
+        self.assertLess(dv_lean_exp, dv_exp)
 
     def test_waai_fu_hourly_integration_with_ramp(self) -> None:
         waai_fu = _make_op(self.db, "Waai Fu", elite=2)

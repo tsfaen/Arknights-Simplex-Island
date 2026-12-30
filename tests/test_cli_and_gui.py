@@ -166,7 +166,20 @@ class CliAndGuiHelperTests(unittest.TestCase):
         self.assertEqual(len(gui_app.SCHEDULE_CHOICES), 7)
         sched_keys = {s for _, _, s in gui_app.SCHEDULE_CHOICES}
         self.assertTrue({"4x6h", "4x8h", "4x12h"}.issubset(sched_keys))
-        self.assertEqual(gui_app.FOCUS_OPTIONS[0][1], "parity")
+        self.assertEqual(
+            gui_app.FOCUS_OPTIONS,
+            (
+                ("Max EXP (4:1)", "exp"),
+                ("Lean EXP (2:1)", "lean_exp"),
+                ("Parity (1:1)", "parity"),
+                ("Lean LMD (2:1)", "lean_gold"),
+                ("Max LMD (4:1)", "gold"),
+            ),
+        )
+        self.assertEqual(
+            gui_app.FOCUS_OPTIONS[gui_app.DEFAULT_FOCUS_INDEX],
+            ("Lean LMD (2:1)", "lean_gold"),
+        )
 
         url, needs_conv = gui_app.normalize_krooster_input("sample_user")
         self.assertEqual(url, "https://krooster.com/u/sample_user")
@@ -240,10 +253,16 @@ class CliAndGuiHelperTests(unittest.TestCase):
         )
         self.assertIn("value_drones=on", rep_c3_dv)
         self.assertIn("drones)", rep_c3_dv)
-        self.assertIn("Drone Target   : ", rep_c3_dv)
-        self.assertNotIn("Drone Target   : +", rep_c3_dv)
+        self.assertIn("Drone Split    :", rep_c3_dv)
+        self.assertIn("drones/day", rep_c3_dv)
+        self.assertIn("/shift)", rep_c3_dv)
         self.assertNotIn("value/hr (", rep_c3_dv)
         self.assertNotIn("-0.00 bars/day", rep_c3_dv)
+        banner_dv = gui_app._format_drone_banner(ev_c3_dv)
+        self.assertIn("Drone Split (", banner_dv)
+        self.assertIn("/shift", banner_dv)
+        self.assertIn("Off", gui_app._format_drone_banner(ev_c3))
+        self.assertEqual(gui_app._format_drone_banner(ev_tf), "")
 
         out_default = self.tmp_path / "dv_default.json"
         out_off = self.tmp_path / "dv_off.json"
@@ -269,8 +288,13 @@ class CliAndGuiHelperTests(unittest.TestCase):
         d_default = json.loads(out_default.read_text(encoding="utf-8"))
         d_off = json.loads(out_off.read_text(encoding="utf-8"))
         self.assertTrue(d_default["value_drones"])
+        self.assertFalse(d_default["allow_tp_drones"])
+        self.assertEqual(d_default["focus"], "lean_gold")
         self.assertGreater(d_default["drone_lmd_value"], 0.0)
         self.assertFalse(d_default["auto_factory_split"])
+        self.assertIsInstance(d_default["cycle_averages"]["drone_allocations"], list)
+        self.assertGreater(len(d_default["cycle_averages"]["drone_allocations"]), 0)
+        self.assertIn("drones_per_shift", d_default["cycle_averages"]["drone_allocations"][0])
         ca_on = d_default["cycle_averages"]
         ca_off = d_off["cycle_averages"]
         for key in (
@@ -314,6 +338,27 @@ class CliAndGuiHelperTests(unittest.TestCase):
             "test", len(self.owned_ops), ev_c3, cfg_fb, auto_factory_split=True
         )
         self.assertIn("auto_factory_split=on", rep_c3_as)
+
+        out_lg = self.tmp_path / "focus_lean_gold.json"
+        out_le = self.tmp_path / "focus_lean_exp.json"
+        rc_lg = optimize_base.main([
+            "--roster", str(self.roster_csv),
+            "--scope", "tp_factory",
+            "--tp-levels", "2", "--gold-levels", "2", "--exp-levels", "2",
+            "--focus", "lean_gold",
+            "--output", str(out_lg),
+        ])
+        rc_le = optimize_base.main([
+            "--roster", str(self.roster_csv),
+            "--scope", "tp_factory",
+            "--tp-levels", "2", "--gold-levels", "2", "--exp-levels", "2",
+            "--focus", "lean_exp",
+            "--output", str(out_le),
+        ])
+        self.assertEqual(rc_lg, 0)
+        self.assertEqual(rc_le, 0)
+        self.assertEqual(json.loads(out_lg.read_text(encoding="utf-8"))["focus"], "lean_gold")
+        self.assertEqual(json.loads(out_le.read_text(encoding="utf-8"))["focus"], "lean_exp")
 
         out_as = self.tmp_path / "as_on.json"
         rc_as = optimize_base.main([
@@ -527,6 +572,90 @@ class CliAndGuiHelperTests(unittest.TestCase):
         rep = gui_app.build_cyclic_text_report("test", len(self.owned_ops), sp_res.evaluation, sp_res.config)
         self.assertIn("schedule=4x6h", rep)
         self.assertIn("Shift 4", rep)
+
+    def test_drone_mode_dropdown_and_cli_factories_only(self) -> None:
+        self.assertEqual(
+            gui_app.DRONE_MODE_OPTIONS,
+            (
+                ("Factories Only (Default)", True, False),
+                ("All Rooms", True, True),
+                ("Off", False, True),
+            ),
+        )
+        out_fo = self.tmp_path / "fb_factories_only.json"
+        rc = optimize_base.main(
+            [
+                "--roster",
+                str(self.roster_csv),
+                "--scope",
+                "full_base",
+                "--schedule",
+                "3x12h",
+                "--focus",
+                "gold",
+                "--drone-target",
+                "factories",
+                "--tp-levels",
+                "2",
+                "--gold-levels",
+                "2",
+                "--exp-levels",
+                "2",
+                "--power-levels",
+                "3",
+                "--dorm-levels",
+                "1,1,1,1",
+                "--output",
+                str(out_fo),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        data = json.loads(out_fo.read_text(encoding="utf-8"))
+        self.assertTrue(data["value_drones"])
+        self.assertFalse(data["allow_tp_drones"])
+        self.assertEqual(data["cycle_averages"]["drone_lmd_per_day"], 0.0)
+        self.assertNotIn("Trading Post", data["cycle_averages"]["drone_target_summary"])
+
+        out_all = self.tmp_path / "fb_all_rooms.json"
+        rc_all = optimize_base.main(
+            [
+                "--roster",
+                str(self.roster_csv),
+                "--scope",
+                "full_base",
+                "--schedule",
+                "3x12h",
+                "--drone-target",
+                "all",
+                "--tp-levels",
+                "2",
+                "--gold-levels",
+                "2",
+                "--exp-levels",
+                "2",
+                "--power-levels",
+                "3",
+                "--dorm-levels",
+                "1,1,1,1",
+                "--output",
+                str(out_all),
+            ]
+        )
+        self.assertEqual(rc_all, 0)
+        data_all = json.loads(out_all.read_text(encoding="utf-8"))
+        self.assertTrue(data_all["allow_tp_drones"])
+
+        cfg_fb = build_full_base_config(
+            self.base_config, [2], [2], [2], power_levels=[3], dorm_levels=[1, 1, 1, 1]
+        )
+        cfg_fb["economics"]["allow_tp_drones"] = False
+        from src.evaluator import compute_drone_value
+        dval = compute_drone_value(cfg_fb, focus="gold")
+        ev = optimize_cyclic_three_shifts(self.owned_ops, cfg_fb, shift_hours=12.0, focus="gold", drone_lmd_value=dval)
+        rep = gui_app.build_cyclic_text_report(
+            "test", len(self.owned_ops), ev, cfg_fb, focus="gold", drone_lmd_value=dval
+        )
+        self.assertIn("factories_only", rep)
 
 
 if __name__ == "__main__":

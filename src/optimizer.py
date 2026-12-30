@@ -18,6 +18,7 @@ except ImportError:
     _HAS_MATH_OPT = False
 
 from src.evaluator import (
+    DEFAULT_FOCUS_PRESETS,
     EXCESS_TP_LMD_TIEBREAK,
     RoomEvaluation,
     TwoShiftEvaluation,
@@ -97,25 +98,6 @@ TIME_VARYING_BUFF_IDS: frozenset[str] = frozenset({
     "manu_prod_spd_addition[100]",
     "manu_prod_spd_reduce[000]",
 }) | TRADING_TIME_VARYING_BUFF_IDS
-
-DEFAULT_FOCUS_PRESETS: dict[str, dict[str, float]] = {
-    "parity": {
-        "trading_lmd": 1.0,
-        "factory_gold_lmd_equiv": 1.0,
-        "factory_exp": 1.0,
-    },
-    "gold": {
-        "trading_lmd": 1.0,
-        "factory_gold_lmd_equiv": 4.0,
-        "factory_exp": 1.0,
-    },
-    "exp": {
-        "trading_lmd": 1.0,
-        "factory_gold_lmd_equiv": 1.0,
-        "factory_exp": 4.0,
-    },
-}
-
 
 @dataclass(frozen=True)
 class RoomTemplate:
@@ -201,7 +183,8 @@ class TeamCandidate:
 def apply_focus_weights(config: dict[str, Any], focus: str) -> dict[str, Any]:
     """Return a shallow-copied config with economics.weights set for the requested focus preset."""
     if focus not in DEFAULT_FOCUS_PRESETS:
-        raise ValueError(f"Unknown focus '{focus}'. Use 'parity', 'gold', or 'exp'.")
+        valid = ", ".join(DEFAULT_FOCUS_PRESETS)
+        raise ValueError(f"Unknown focus '{focus}'. Use one of: {valid}.")
     presets = config["economics"].get("focus_presets", DEFAULT_FOCUS_PRESETS)
     chosen_weights = dict(presets.get(focus, DEFAULT_FOCUS_PRESETS[focus]))
     new_config = dict(config)

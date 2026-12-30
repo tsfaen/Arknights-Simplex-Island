@@ -324,10 +324,12 @@ def enumerate_factory_splits(factory_levels: list[int]) -> list[tuple[list[int],
 def enumerate_power_neutral_tp_variants(
     config: dict[str, Any],
 ) -> list[tuple[list[int], list[int]]]:
-    """Return Pareto-maximal (tp_levels, factory_levels) variants reachable by downgrading Lv.3 TPs to Lv.2.
+    """Return Pareto-maximal (tp_levels, factory_levels) variants reachable within the production Power budget.
 
-    Power Plants, Dormitories, and right-side rooms are never modified. Only strictly higher total
-    factory levels within the available Power budget (pre-existing surplus + freed TP Power) are added.
+    Explores bidirectional Lv.2 <-> Lv.3 swaps between Trading Posts and Factories so the candidate
+    set depends only on the available left-side production Power budget (not which TP/Factory levels
+    the user entered with). Power Plants, Dormitories, and right-side rooms are never modified.
+    The user's starting layout is always placed first.
     """
     orig_tp, orig_gold, orig_exp = extract_layout_levels(config)
     orig_tp_sorted = sorted(orig_tp, reverse=True)
@@ -337,54 +339,69 @@ def enumerate_power_neutral_tp_variants(
         (tuple(orig_tp_sorted), tuple(orig_fac_sorted))
     }
 
-    lv3_tp_count = sum(1 for lv in orig_tp_sorted if lv == 3)
-    if lv3_tp_count == 0 or not orig_fac_sorted:
+    if not orig_tp_sorted or not orig_fac_sorted:
         return variants
 
+    p1 = STANDARD_ROOM_ELECTRICITY[1]
+    p2 = STANDARD_ROOM_ELECTRICITY[2]
+    p3 = STANDARD_ROOM_ELECTRICITY[3]
+    orig_prod_power = sum(STANDARD_ROOM_ELECTRICITY[lv] for lv in orig_tp_sorted) + sum(
+        STANDARD_ROOM_ELECTRICITY[lv] for lv in orig_fac_sorted
+    )
     base_surplus = (
         max(0, int(validate_base_power(config)["power_surplus"]))
         if config["facilities"].get("control_center")
         else 0
     )
-    tp_downgrade_gain = STANDARD_ROOM_ELECTRICITY[3] - STANDARD_ROOM_ELECTRICITY[2]
-    cost_1_to_2 = STANDARD_ROOM_ELECTRICITY[2] - STANDARD_ROOM_ELECTRICITY[1]
-    cost_2_to_3 = STANDARD_ROOM_ELECTRICITY[3] - STANDARD_ROOM_ELECTRICITY[2]
-    orig_fac_sum = sum(orig_fac_sorted)
-    lower_tp = [lv for lv in orig_tp_sorted if lv < 3]
+    prod_budget = orig_prod_power + base_surplus
 
-    for k in range(1, lv3_tp_count + 1):
-        cand_tp = sorted([2] * k + [3] * (lv3_tp_count - k) + lower_tp, reverse=True)
-        extra_budget = base_surplus + k * tp_downgrade_gain
-        found_facs: set[tuple[int, ...]] = set()
-        visited_states: set[tuple[int, tuple[int, ...], int]] = set()
+    fixed_lv1_tp = tuple(lv for lv in orig_tp_sorted if lv == 1)
+    n_var_tp = len(orig_tp_sorted) - len(fixed_lv1_tp)
+    num_fac = len(orig_fac_sorted)
+    raw_candidates: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
 
-        def _dfs(idx: int, chosen: list[int], spent: int) -> None:
-            if idx == len(orig_fac_sorted):
-                if sum(chosen) <= orig_fac_sum:
-                    return
-                rem = extra_budget - spent
-                if (1 in chosen and rem >= cost_1_to_2) or (2 in chosen and rem >= cost_2_to_3):
-                    return
-                found_facs.add(tuple(sorted(chosen, reverse=True)))
-                return
-            state = (idx, tuple(sorted(chosen, reverse=True)), spent)
-            if state in visited_states:
-                return
-            visited_states.add(state)
-            cur_lv = orig_fac_sorted[idx]
-            for new_lv in range(cur_lv, 4):
-                inc = STANDARD_ROOM_ELECTRICITY[new_lv] - STANDARD_ROOM_ELECTRICITY[cur_lv]
-                if spent + inc <= extra_budget:
-                    chosen.append(new_lv)
-                    _dfs(idx + 1, chosen, spent + inc)
-                    chosen.pop()
+    for k_lv3 in range(n_var_tp, -1, -1):
+        cand_tp = (3,) * k_lv3 + (2,) * (n_var_tp - k_lv3) + fixed_lv1_tp
+        tp_pwr = sum(STANDARD_ROOM_ELECTRICITY[lv] for lv in cand_tp)
+        fac_budget = prod_budget - tp_pwr
+        feasible: list[tuple[int, int, int]] = []
+        for n3 in range(num_fac, -1, -1):
+            rem_fac = num_fac - n3
+            for n2 in range(rem_fac, -1, -1):
+                n1 = rem_fac - n2
+                if n3 * p3 + n2 * p2 + n1 * p1 <= fac_budget:
+                    feasible.append((n3, n2, n1))
+        if not feasible:
+            continue
+        max_slots = max(3 * n3 + 2 * n2 + n1 for n3, n2, n1 in feasible)
+        for n3, n2, n1 in feasible:
+            if 3 * n3 + 2 * n2 + n1 == max_slots:
+                raw_candidates.append((cand_tp, (3,) * n3 + (2,) * n2 + (1,) * n1))
 
-        _dfs(0, [], 0)
-        for fac_tup in sorted(found_facs, key=lambda t: (-sum(t), tuple(-x for x in t))):
-            key = (tuple(cand_tp), fac_tup)
-            if key not in seen:
-                seen.add(key)
-                variants.append((list(cand_tp), list(fac_tup)))
+    undominated: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    for tp_a, fac_a in raw_candidates:
+        dominated = any(
+            (tp_b, fac_b) != (tp_a, fac_a)
+            and all(b >= a for b, a in zip(tp_b, tp_a))
+            and all(b >= a for b, a in zip(fac_b, fac_a))
+            for tp_b, fac_b in raw_candidates
+        )
+        if not dominated:
+            undominated.append((tp_a, fac_a))
+
+    undominated.sort(
+        key=lambda item: (
+            -sum(item[0]),
+            tuple(-x for x in item[0]),
+            -sum(item[1]),
+            tuple(-x for x in item[1]),
+        )
+    )
+    for tp_tup, fac_tup in undominated:
+        key = (tp_tup, fac_tup)
+        if key not in seen:
+            seen.add(key)
+            variants.append((list(tp_tup), list(fac_tup)))
 
     return variants
 
