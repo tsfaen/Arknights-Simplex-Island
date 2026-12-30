@@ -1868,6 +1868,46 @@ class FullBaseSkillsTests(unittest.TestCase):
         self.assertEqual(ev_cyc.num_shifts, 3)
         self.assertGreater(ev_cyc.avg_exp_per_hour, 0.0)
 
+    def test_equiv_class_capping_and_max_candidates_50(self) -> None:
+        from src.full_base_optimizer import select_candidates_for_facility_full
+        from src.skills import BaseTokens, collect_roster_partner_requirements
+
+        all_ops = [
+            _make_op(self.db, o["name"], elite=2, level=30)
+            for o in self.db.values()
+        ]
+        reqs = collect_roster_partner_requirements(all_ops)
+        tok = BaseTokens(full_base_active=True)
+
+        tp3 = self.cfg_252["facilities"]["trading_posts"][0]
+        exp3 = next(f for f in self.cfg_252["facilities"]["factories"] if f["product"] == "F_EXP")
+
+        tp_cands = select_candidates_for_facility_full(all_ops, tp3, tok, reqs, config=self.cfg_252, duration_hours=12.0)
+        tp_names = {op.name for op in tp_cands}
+        self.assertLessEqual(len(tp_cands), 52)
+        for must_tp in (
+            "Proviso", "Closure", "Pepe", "Shamare", "Tequila", "Kichisei", "Siege", "Lappland",
+            "Hoederer", "Underflow", "Firewhistle", "Bena",
+        ):
+            self.assertIn(must_tp, tp_names, f"Missing {must_tp} from default top-50 TP candidates")
+
+        exp_cands = select_candidates_for_facility_full(all_ops, exp3, tok, reqs, config=self.cfg_252, duration_hours=12.0)
+        exp_names = {op.name for op in exp_cands}
+        for must_exp in ("Conviction", "Crownslayer", "FEater"):
+            self.assertIn(must_exp, exp_names, f"Missing {must_exp} from default top-50 EXP candidates")
+
+        # Small roster (<= 50 relevant ops): Pass-2 overflow backfill drops zero operators
+        small_ops = [
+            _make_op(self.db, n, elite=2, level=30)
+            for n in (
+                "Haze", "Matoimaru", "Mousse", "Sora", "Yato",
+                "Bison", "Croissant", "Sand Reckoner", "Catapult", "Midnight",
+                "12F", "Durin",
+            )
+        ]
+        small_cands = select_candidates_for_facility_full(small_ops, tp3, tok, reqs, config=self.cfg_252, duration_hours=12.0)
+        self.assertEqual({op.name for op in small_cands}, {op.name for op in small_ops})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1548,7 +1548,7 @@ def _solve_cyclic_milp_model(
                     all_var_cids.add(cid)
                     cid_op_map.setdefault(cid, op)
                     op_work_vars.setdefault((cid, t), []).append(v)
-                    op_drain_terms.setdefault((cid, t), []).append((d_val * shift_hours, v))
+                    op_drain_terms.setdefault((cid, t), []).append((round(d_val * shift_hours, 6), v))
             solver.Add(solver.Sum([v for _, v in rlist]) == tpl.required_count)
             rvars[k] = rlist
         vars_by_t.append(rvars)
@@ -1563,7 +1563,7 @@ def _solve_cyclic_milp_model(
                 all_var_cids.add(cid)
                 cid_op_map.setdefault(cid, pc.op)
                 op_work_vars.setdefault((cid, t), []).append(vp)
-                op_drain_terms.setdefault((cid, t), []).append((pc.drain_per_hour * shift_hours, vp))
+                op_drain_terms.setdefault((cid, t), []).append((round(pc.drain_per_hour * shift_hours, 6), vp))
             solver.Add(solver.Sum([vp for _, vp in p_list]) <= len(free_power_slots_by_t[t]))
             pwr_vars_by_t[t] = p_list
 
@@ -1577,7 +1577,7 @@ def _solve_cyclic_milp_model(
                 all_var_cids.add(cid)
                 cid_op_map.setdefault(cid, oc.op)
                 op_work_vars.setdefault((cid, t), []).append(vo)
-                op_drain_terms.setdefault((cid, t), []).append((oc.drain_per_hour * shift_hours, vo))
+                op_drain_terms.setdefault((cid, t), []).append((round(oc.drain_per_hour * shift_hours, 6), vo))
             solver.Add(solver.Sum([vo for _, vo in o_list]) <= 1)
             off_vars_by_t[t] = o_list
 
@@ -1592,7 +1592,7 @@ def _solve_cyclic_milp_model(
                     all_var_cids.add(cid)
                     cid_op_map.setdefault(cid, op)
                     op_work_vars.setdefault((cid, t), []).append(vr)
-                    op_drain_terms.setdefault((cid, t), []).append((d_val * shift_hours, vr))
+                    op_drain_terms.setdefault((cid, t), []).append((round(d_val * shift_hours, 6), vr))
             solver.Add(solver.Sum([vr for _, vr in rc_list]) <= 1)
             rec_vars_by_t[t] = rc_list
 
@@ -1638,7 +1638,7 @@ def _solve_cyclic_milp_model(
         for t in range(num_shifts):
             is_fixed = cid in support_drains_by_t[t]
             if is_fixed:
-                d_fix = support_drains_by_t[t][cid] * shift_hours
+                d_fix = round(support_drains_by_t[t][cid] * shift_hours, 6)
                 is_gladiia = (
                     regimes_by_t is not None
                     and t < len(regimes_by_t)
@@ -1731,9 +1731,9 @@ def _solve_cyclic_milp_model(
                             else:
                                 solver.Add(solver.Sum(pos_w) == 0)
             else:
-                solver.Add(burn_expr <= 1e-9)
+                solver.Add(burn_expr <= 0.0)
             # No intra-cycle depletion below 0 morale
-            solver.Add(burn_expr <= max_morale + 1e-6)
+            solver.Add(burn_expr <= max_morale)
 
     for t in range(num_shifts):
         if dorm_usage_by_t[t]:
@@ -1876,7 +1876,7 @@ def _solve_cyclic_milp_model(
         k = tpl.key
         teams_by_shift: list[list[tuple[OwnedOperator, ...]]] = []
         for t in range(num_shifts):
-            chosen = [tc for tc, v in vars_by_t[t][k] if v.solution_value() > 0.5]
+            chosen = [tc for tc, v in vars_by_t[t][k] if solver.value(v) > 0.5]
             chosen.sort(key=lambda tc: (-tc.primary_value, tc.max_drain, tuple(sorted(tc.op_ids))))
             teams_by_shift.append([tc.operators for tc in chosen])
         aligned_teams = _align_cyclic_room_teams(teams_by_shift, tpl.representative["room_type"])
@@ -1887,7 +1887,7 @@ def _solve_cyclic_milp_model(
     chosen_power_by_t: list[list[SupportPowerCand]] = []
     for t in range(num_shifts):
         if free_power_slots_by_t and free_power_slots_by_t[t]:
-            chosen_p = [pc for pc, vp in pwr_vars_by_t[t] if vp.solution_value() > 0.5]
+            chosen_p = [pc for pc, vp in pwr_vars_by_t[t] if solver.value(vp) > 0.5]
             chosen_p.sort(key=lambda pc: (-pc.drone_delta, pc.drain_per_hour, pc.op.name))
             chosen_power_by_t.append(chosen_p)
         else:
@@ -1913,16 +1913,16 @@ def _solve_cyclic_milp_model(
 
     for t in range(num_shifts):
         if office_def:
-            chosen_o = [oc for oc, vo in off_vars_by_t[t] if vo.solution_value() > 0.5]
+            chosen_o = [oc for oc, vo in off_vars_by_t[t] if solver.value(vo) > 0.5]
             if chosen_o:
                 sup_assigns[t][office_def["id"]] = (chosen_o[0].op,)
         if rec_def:
-            chosen_r = [rc for rc, vr in rec_vars_by_t[t] if vr.solution_value() > 0.5]
+            chosen_r = [rc for rc, vr in rec_vars_by_t[t] if solver.value(vr) > 0.5]
             if chosen_r:
                 sup_assigns[t][rec_def["id"]] = chosen_r[0].ops
 
     for (cid, t), r_var in rest_vars.items():
-        if r_var.solution_value() > 0.5:
+        if solver.value(r_var) > 0.5:
             rest_by_t[t].add(cid)
 
     return out_assigns, rest_by_t, sup_assigns
@@ -2201,7 +2201,7 @@ def optimize_cyclic_three_shifts(
     drone_lmd_value: float = 0.0,
     allow_immortal_cc_reuse: bool = True,
     max_regimes: int | None = None,
-    eval_cache: dict[tuple[Any, ...], TeamCandidate] | None = None,
+    eval_cache: dict[tuple[Any, ...], Any] | None = None,
     max_workers: int | None = None,
 ) -> FullCyclicEvaluation:
     """Optimize a 3-period cyclic full-base schedule (e.g. 3x12h or 3x8h) with exact 20-slot Dorm cap."""
@@ -2226,7 +2226,13 @@ def optimize_cyclic_three_shifts(
     if eval_cache is None:
         eval_cache = {}
     regimes_a = generate_stage2_regimes(owned_ops, effective_config, max_regimes=max_regimes)
-    scored_regimes: list[tuple[float, CCPowerRegime]] = []
+    phase1_items: list[
+        tuple[
+            CCPowerRegime,
+            dict[str, list[TeamCandidate]],
+            dict[str, dict[frozenset[str], Stage2TeamExtras]],
+        ]
+    ] = []
     for reg in regimes_a:
         teams_fast = {
             tpl.key: generate_room_teams_full(
@@ -2258,6 +2264,16 @@ def optimize_cyclic_three_shifts(
             )
             for tpl in templates
         }
+        phase1_items.append((reg, teams_fast, extras_fast))
+
+    def _score_phase1_item(
+        item: tuple[
+            CCPowerRegime,
+            dict[str, list[TeamCandidate]],
+            dict[str, dict[frozenset[str], Stage2TeamExtras]],
+        ],
+    ) -> tuple[float, CCPowerRegime]:
+        reg, teams_fast, extras_fast = item
         solved = _solve_milp_model_stage2(
             templates,
             teams_fast,
@@ -2280,7 +2296,14 @@ def optimize_cyclic_three_shifts(
         full_a = _pack_cyclic_period_assignment(reg, prod_a, set(), owned_ops, effective_config)
         ev_fast = evaluate_full_shift(full_a, effective_config, duration_hours=shift_hours, cap_window_hours=shift_hours)
         sc = _single_shift_score(ev_fast, effective_config, drone_lmd_value)
-        scored_regimes.append((sc, reg))
+        return (sc, reg)
+
+    p1_workers = _resolve_worker_count(max_workers, len(phase1_items))
+    if p1_workers > 1:
+        with ThreadPoolExecutor(max_workers=p1_workers) as pool:
+            scored_regimes = list(pool.map(_score_phase1_item, phase1_items))
+    else:
+        scored_regimes = [_score_phase1_item(it) for it in phase1_items]
 
     demand = _owned_token_demand(owned_ops)
     facs_cfg = effective_config["facilities"]
@@ -2308,6 +2331,7 @@ def optimize_cyclic_three_shifts(
                 break
 
     # Cache team generation, extras, and per-op drains per unique (tokens, reserved_ids, elite_facs, sui_facs)
+    # plus per-template lossless caches keyed strictly on the room/product's relevant token fields.
     team_cache: dict[
         tuple[BaseTokens, frozenset[str], int, int],
         tuple[
@@ -2316,6 +2340,8 @@ def optimize_cyclic_three_shifts(
             dict[str, dict[frozenset[str], tuple[float, ...]]],
         ],
     ] = {}
+    extras_tpl_cache: dict[tuple[Any, ...], dict[frozenset[str], Stage2TeamExtras]] = {}
+    drains_tpl_cache: dict[tuple[Any, ...], dict[frozenset[str], tuple[float, ...]]] = {}
 
     def _get_period_data(reg: CCPowerRegime) -> tuple[
         dict[str, list[TeamCandidate]],
@@ -2343,30 +2369,44 @@ def optimize_cyclic_three_shifts(
             )
             for tpl in templates
         }
-        extras = {
-            tpl.key: _compute_stage2_team_extras(
-                teams[tpl.key],
-                tpl.representative,
-                reg.tokens,
-                effective_config,
-                duration_hours=shift_hours,
-                regime_elite_facs=reg.regime_elite_facs,
-                regime_sui_facs=reg.regime_sui_facs,
-                cap_window_hours=shift_hours,
+        extras: dict[str, dict[frozenset[str], Stage2TeamExtras]] = {}
+        drains: dict[str, dict[frozenset[str], tuple[float, ...]]] = {}
+        for tpl in templates:
+            rt = tpl.representative["room_type"]
+            prod = tpl.representative.get("product", "LMD")
+            t_sub_key = (
+                tpl.key,
+                _room_token_cache_key(rt, reg.tokens, prod),
+                reg.regime_elite_facs if rt == "TRADING" else 0,
+                reg.regime_sui_facs if rt == "TRADING" else 0,
+                tuple(tc.op_ids for tc in teams[tpl.key]),
             )
-            for tpl in templates
-        }
-        drains = {
-            tpl.key: _compute_team_op_drains(
-                teams[tpl.key],
-                tpl.representative,
-                reg.tokens,
-                effective_config,
-                regime_elite_facs=reg.regime_elite_facs,
-                regime_sui_facs=reg.regime_sui_facs,
-            )
-            for tpl in templates
-        }
+            ex_cached = extras_tpl_cache.get(t_sub_key)
+            if ex_cached is None:
+                ex_cached = _compute_stage2_team_extras(
+                    teams[tpl.key],
+                    tpl.representative,
+                    reg.tokens,
+                    effective_config,
+                    duration_hours=shift_hours,
+                    regime_elite_facs=reg.regime_elite_facs,
+                    regime_sui_facs=reg.regime_sui_facs,
+                    cap_window_hours=shift_hours,
+                )
+                extras_tpl_cache[t_sub_key] = ex_cached
+            dr_cached = drains_tpl_cache.get(t_sub_key)
+            if dr_cached is None:
+                dr_cached = _compute_team_op_drains(
+                    teams[tpl.key],
+                    tpl.representative,
+                    reg.tokens,
+                    effective_config,
+                    regime_elite_facs=reg.regime_elite_facs,
+                    regime_sui_facs=reg.regime_sui_facs,
+                )
+                drains_tpl_cache[t_sub_key] = dr_cached
+            extras[tpl.key] = ex_cached
+            drains[tpl.key] = dr_cached
         val = (teams, extras, drains)
         team_cache[ckey] = val  # type: ignore[index]
         return val
@@ -2378,44 +2418,61 @@ def optimize_cyclic_three_shifts(
     best_eval: FullCyclicEvaluation | None = None
     office_def_cfg = facs_cfg.get("office")
     rec_def_cfg = facs_cfg.get("reception")
-    single_period_score_cache: dict[tuple[BaseTokens, frozenset[str], int, int], float] = {}
+    single_period_score_cache: dict[tuple[Any, ...], float] = {}
 
-    def _score_single_period_fast(reg_t: CCPowerRegime) -> float:
-        ckey = (reg_t.tokens, reg_t.reserved_ids, reg_t.regime_elite_facs, reg_t.regime_sui_facs)
-        cached_sc = single_period_score_cache.get(ckey)
-        if cached_sc is not None:
-            return cached_sc
-        tm = {
-            tpl.key: generate_room_teams_full(
-                owned_ops,
-                tpl.representative,
-                reg_t.tokens,
-                effective_config,
-                syn_flags,
-                excluded_ids=reg_t.reserved_ids,
-                duration_hours=shift_hours,
-                max_teams=60,
-                max_candidates=28,
-                regime_elite_facs=reg_t.regime_elite_facs,
-                regime_sui_facs=reg_t.regime_sui_facs,
-                cap_window_hours=shift_hours,
-                eval_cache=eval_cache,
-            )
-            for tpl in templates
-        }
-        ex = {
-            tpl.key: _compute_stage2_team_extras(
-                tm[tpl.key],
-                tpl.representative,
-                reg_t.tokens,
-                effective_config,
-                duration_hours=shift_hours,
-                regime_elite_facs=reg_t.regime_elite_facs,
-                regime_sui_facs=reg_t.regime_sui_facs,
-                cap_window_hours=shift_hours,
-            )
-            for tpl in templates
-        }
+    def _build_fast_period_key(
+        reg_t: CCPowerRegime,
+        tm: dict[str, list[TeamCandidate]],
+    ) -> tuple[Any, ...]:
+        return (
+            tuple(
+                (
+                    tpl.key,
+                    _room_token_cache_key(
+                        tpl.representative["room_type"],
+                        reg_t.tokens,
+                        tpl.representative.get("product", "LMD"),
+                    ),
+                    tuple(tc.op_ids for tc in tm[tpl.key]),
+                )
+                for tpl in templates
+            ),
+            round(reg_t.drone_rate_per_hour, 4),
+            round(reg_t.tokens.drone_speed_bonus_pct, 2),
+            reg_t.regime_elite_facs,
+            reg_t.regime_sui_facs,
+            reg_t.tokens.blacksteel_in_base,
+            reg_t.tokens.rhine_in_base,
+            reg_t.tokens.durin_in_base,
+            reg_t.tokens.sui_non_dorm,
+            reg_t.tokens.abyssal_non_dorm,
+            reg_t.tokens.abyssal_in_facs,
+            reg_t.tokens.gladiia_cc_rate,
+            reg_t.tokens.dorm_operators_count,
+            frozenset(op.char_id for ops in reg_t.power_assignments.values() for op in ops),
+            frozenset(op.char_id for ops in reg_t.dorm_token_ops.values() for op in ops),
+            frozenset(
+                op.name
+                for op in (
+                    *reg_t.cc_ops,
+                    *(o for ops in reg_t.power_assignments.values() for o in ops),
+                    *reg_t.office_ops,
+                    *reg_t.reception_ops,
+                )
+                if op.name in ("Ines", "W", "Ulpianus", "Vigil", "Gummy")
+            ),
+            None if len(owned_ops) >= prod_slots + len(reg_t.reserved_ids) + 2 else reg_t.reserved_ids,
+        )
+
+    def _eval_fast_period_task(
+        item: tuple[
+            tuple[Any, ...],
+            CCPowerRegime,
+            dict[str, list[TeamCandidate]],
+            dict[str, dict[frozenset[str], Stage2TeamExtras]],
+        ],
+    ) -> tuple[tuple[Any, ...], float]:
+        ckey, reg_t, tm, ex = item
         solved_fast = _solve_milp_model_stage2(
             templates,
             tm,
@@ -2437,7 +2494,104 @@ def optimize_cyclic_three_shifts(
         prod_fast = _fill_partial_rooms(prod_fast, facilities_ordered, owned_ops, used_fast)
         full_fast = _pack_cyclic_period_assignment(reg_t, prod_fast, set(), owned_ops, effective_config)
         ev_t = evaluate_full_shift(full_fast, effective_config, duration_hours=shift_hours, cap_window_hours=shift_hours)
-        sc_t = _single_shift_score(ev_t, effective_config, drone_lmd_value)
+        return (ckey, _single_shift_score(ev_t, effective_config, drone_lmd_value))
+
+    def _prewarm_single_period_scores(regs_to_score: list[CCPowerRegime]) -> None:
+        pending: dict[
+            tuple[Any, ...],
+            tuple[
+                tuple[Any, ...],
+                CCPowerRegime,
+                dict[str, list[TeamCandidate]],
+                dict[str, dict[frozenset[str], Stage2TeamExtras]],
+            ],
+        ] = {}
+        for reg_t in regs_to_score:
+            tm = {
+                tpl.key: generate_room_teams_full(
+                    owned_ops,
+                    tpl.representative,
+                    reg_t.tokens,
+                    effective_config,
+                    syn_flags,
+                    excluded_ids=reg_t.reserved_ids,
+                    duration_hours=shift_hours,
+                    max_teams=60,
+                    max_candidates=28,
+                    regime_elite_facs=reg_t.regime_elite_facs,
+                    regime_sui_facs=reg_t.regime_sui_facs,
+                    cap_window_hours=shift_hours,
+                    eval_cache=eval_cache,
+                )
+                for tpl in templates
+            }
+            ckey = _build_fast_period_key(reg_t, tm)
+            if ckey in single_period_score_cache or ckey in pending:
+                continue
+            ex = {
+                tpl.key: _compute_stage2_team_extras(
+                    tm[tpl.key],
+                    tpl.representative,
+                    reg_t.tokens,
+                    effective_config,
+                    duration_hours=shift_hours,
+                    regime_elite_facs=reg_t.regime_elite_facs,
+                    regime_sui_facs=reg_t.regime_sui_facs,
+                    cap_window_hours=shift_hours,
+                )
+                for tpl in templates
+            }
+            pending[ckey] = (ckey, reg_t, tm, ex)
+        if not pending:
+            return
+        items = list(pending.values())
+        fw = _resolve_worker_count(max_workers, len(items))
+        if fw > 1:
+            with ThreadPoolExecutor(max_workers=fw) as pool:
+                for ckey, sc_t in pool.map(_eval_fast_period_task, items):
+                    single_period_score_cache[ckey] = sc_t
+        else:
+            for item in items:
+                ckey, sc_t = _eval_fast_period_task(item)
+                single_period_score_cache[ckey] = sc_t
+
+    def _score_single_period_fast(reg_t: CCPowerRegime) -> float:
+        tm = {
+            tpl.key: generate_room_teams_full(
+                owned_ops,
+                tpl.representative,
+                reg_t.tokens,
+                effective_config,
+                syn_flags,
+                excluded_ids=reg_t.reserved_ids,
+                duration_hours=shift_hours,
+                max_teams=60,
+                max_candidates=28,
+                regime_elite_facs=reg_t.regime_elite_facs,
+                regime_sui_facs=reg_t.regime_sui_facs,
+                cap_window_hours=shift_hours,
+                eval_cache=eval_cache,
+            )
+            for tpl in templates
+        }
+        ckey = _build_fast_period_key(reg_t, tm)
+        cached_sc = single_period_score_cache.get(ckey)
+        if cached_sc is not None:
+            return cached_sc
+        ex = {
+            tpl.key: _compute_stage2_team_extras(
+                tm[tpl.key],
+                tpl.representative,
+                reg_t.tokens,
+                effective_config,
+                duration_hours=shift_hours,
+                regime_elite_facs=reg_t.regime_elite_facs,
+                regime_sui_facs=reg_t.regime_sui_facs,
+                cap_window_hours=shift_hours,
+            )
+            for tpl in templates
+        }
+        _ck, sc_t = _eval_fast_period_task((ckey, reg_t, tm, ex))
         single_period_score_cache[ckey] = sc_t
         return sc_t
 
@@ -2558,6 +2712,9 @@ def optimize_cyclic_three_shifts(
 
             if len(feasible_entries) > k_keep:
                 if winning_cc_pairs is None:
+                    _prewarm_single_period_scores(
+                        [r for entry in feasible_entries for r in (entry[0][1], entry[0][2])]
+                    )
                     scored_entries = [
                         (_score_single_period_fast(entry[0][1]) + _score_single_period_fast(entry[0][2]), entry)
                         for entry in feasible_entries

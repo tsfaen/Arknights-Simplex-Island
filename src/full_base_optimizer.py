@@ -46,8 +46,13 @@ from src.skills import (
     FACTORY_CAPACITY_MODS,
     HOUEI_HUNTING_SQUAD_NAMES,
     KNIGHT_OPERATOR_NAMES,
+    METALWORK_BUFF_IDS,
     OPERATION_PLATFORM_NAMES,
     PINUS_SYLVESTRIS_BUFF_IDS,
+    RHINE_TECH_BUFF_IDS,
+    ROOM_DRAIN_MODS,
+    SELF_DRAIN_MODS,
+    STANDARDIZATION_BUFF_IDS,
     TRADING_ORDER_LIMIT_MODS,
     TRADING_TIME_VARYING_BUFF_IDS,
     BaseContext,
@@ -1040,7 +1045,7 @@ def _skill_structure_synergy_bonus(
             elif bid in ("trade_ord_wt&cost[010]", "trade_ord_wt&cost[011]", "trade_ord_wt&cost[012]"):
                 bonus += 45.0
             elif bid.startswith("trade_ord_wt&cost"):
-                bonus += 28.0
+                bonus += 33.0
             elif bid.startswith("trade_ord_spd_variable"):
                 bonus += 50.0
             elif bid == "trade_ord_spd&share[002]":
@@ -1053,6 +1058,16 @@ def _skill_structure_synergy_bonus(
                 bonus += 15.0 * max(0, slots - 1)
             elif bid in ("trade_ord_spd&tag[010]", "trade_ord_spd&tag[020]"):
                 bonus += 20.0
+            elif bid == "trade_ord_par&per[001]":
+                bonus += 10.0
+            elif bid == "trade_ord_par&per[000]":
+                bonus += 5.0
+            elif bid in ("trade_ord_spd_ext[001]", "trade_ord_spd_ext[021]"):
+                bonus += 10.0
+            elif bid in ("trade_ord_spd_ext[000]", "trade_ord_spd_ext[020]"):
+                bonus += 5.0
+            elif bid == "trade_cost[000]":
+                bonus += 5.0
             elif bid.startswith("trade_ord_spd&cost_P"):
                 bonus += 65.0
             elif bid.startswith((
@@ -1108,6 +1123,8 @@ def _estimate_op_candidate_potential(
     config: dict[str, Any] | None,
     partner_reqs: RosterPartnerRequirements,
     duration_hours: float = 24.0,
+    eval_cache: dict[tuple[Any, ...], Any] | None = None,
+    pot_base_key: tuple[Any, ...] | None = None,
 ) -> float:
     """Rank special candidates by exact solo evaluator output + skill-structure synergy potential."""
     room_type = facility["room_type"]
@@ -1116,20 +1133,31 @@ def _estimate_op_candidate_potential(
     tokens = clean_ctx.tokens if clean_ctx is not None else BaseTokens(full_base_active=True)
 
     if clean_ctx is not None and config is not None:
-        local_ctx = _build_local_team_context(facility, (op,), clean_ctx)
-        if room_type == "TRADING":
-            tp_cfg = config["economics"]["trading_post_base"][str(int(facility["level"]))]
-            order_probs = {int(k): float(v) for k, v in tp_cfg["order_probs"].items()}
-            base_hours = {int(k): float(v) for k, v in tp_cfg["base_hours"].items()}
-            lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
-            exp_lmd = sum(p * bars * lmd_per_gold for bars, p in order_probs.items())
-            exp_hr = sum(p * base_hours[bars] for bars, p in order_probs.items())
-            base_lmd_hr = (exp_lmd / exp_hr) if exp_hr > 0 else 1.0
-            ev = evaluate_trading_post(facility, (op,), local_ctx, config, duration_hours=duration_hours)
-            solo_pct = ((ev.lmd_per_hour / base_lmd_hr) - 1.0) * 100.0
+        solo_key = (
+            ("OP_SOLO", pot_base_key, op.char_id)
+            if (eval_cache is not None and pot_base_key is not None)
+            else None
+        )
+        cached_solo = eval_cache.get(solo_key) if (eval_cache is not None and solo_key is not None) else None
+        if cached_solo is not None:
+            solo_pct = float(cached_solo)
         else:
-            ev = evaluate_factory(facility, (op,), local_ctx, config, duration_hours=duration_hours)
-            solo_pct = ev.efficiency_pct
+            local_ctx = _build_local_team_context(facility, (op,), clean_ctx)
+            if room_type == "TRADING":
+                tp_cfg = config["economics"]["trading_post_base"][str(int(facility["level"]))]
+                order_probs = {int(k): float(v) for k, v in tp_cfg["order_probs"].items()}
+                base_hours = {int(k): float(v) for k, v in tp_cfg["base_hours"].items()}
+                lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
+                exp_lmd = sum(p * bars * lmd_per_gold for bars, p in order_probs.items())
+                exp_hr = sum(p * base_hours[bars] for bars, p in order_probs.items())
+                base_lmd_hr = (exp_lmd / exp_hr) if exp_hr > 0 else 1.0
+                ev = evaluate_trading_post(facility, (op,), local_ctx, config, duration_hours=duration_hours)
+                solo_pct = ((ev.lmd_per_hour / base_lmd_hr) - 1.0) * 100.0
+            else:
+                ev = evaluate_factory(facility, (op,), local_ctx, config, duration_hours=duration_hours)
+                solo_pct = ev.efficiency_pct
+            if eval_cache is not None and solo_key is not None:
+                eval_cache[solo_key] = solo_pct
     else:
         solo_pct = _solo_eff_estimate(op, room_type, product, tokens)
 
@@ -1165,29 +1193,132 @@ def _solo_eff_estimate(
     return eff
 
 
+_EQUIV_PLAIN_TRADING_PREFIXES: tuple[str, ...] = (
+    "trade_ord_spd[",
+    "trade_ord_spd&limit[",
+    "trade_ord_spd&cost[",
+)
+_EQUIV_PLAIN_FACTORY_PREFIXES: tuple[str, ...] = (
+    "manu_prod_spd[",
+    "manu_formula_spd[",
+    "manu_prod_spd&limit[",
+    "manu_prod_limit&cost[",
+    "manu_prod_spd&limit&cost[",
+    "manu_formula_limit[",
+)
+_EQUIV_UNIQUE_GROUPS: frozenset[str] = frozenset({
+    "elite",
+    "sui",
+    "glasgow",
+    "pinus",
+    "blacksteel",
+    "rhine",
+    "abyssal",
+})
+_EQUIV_UNIQUE_NATIONS: frozenset[str] = frozenset({"kjerag", "laterano", "siracusa"})
+_EQUIV_UNIQUE_TEAMS: frozenset[str] = frozenset({"student", "reserve1"})
+
+
+def _plain_functional_equiv_key(
+    op: OwnedOperator,
+    room_type: str,
+    product: str,
+    partner_reqs: RosterPartnerRequirements,
+    tokens: BaseTokens,
+) -> tuple[Any, ...] | None:
+    """Return an exact functional equivalence signature for plain additive operators, or None if unique."""
+    if partner_reqs.matches_operator(op, room_type, product):
+        return None
+    if operator_matches_active_cc_token(op, room_type, tokens):
+        return None
+    if (
+        op.name in DURIN_OPERATOR_NAMES
+        or op.name in KNIGHT_OPERATOR_NAMES
+        or op.name in HOUEI_HUNTING_SQUAD_NAMES
+        or op.group_id in _EQUIV_UNIQUE_GROUPS
+        or op.nation_id in _EQUIV_UNIQUE_NATIONS
+        or op.team_id in _EQUIV_UNIQUE_TEAMS
+    ):
+        return None
+
+    if room_type == "TRADING":
+        skills = op.trading_skills
+        prefixes = _EQUIV_PLAIN_TRADING_PREFIXES
+    else:
+        skills = tuple(sk for sk in op.factory_skills if skill_applies_to_product(sk.targets, product))
+        prefixes = _EQUIV_PLAIN_FACTORY_PREFIXES
+    if not skills:
+        return None
+
+    eff_sum = 0.0
+    limit_mod = 0
+    cap_mod = 0
+    self_drain = 0.0
+    room_drain = 0.0
+    std_cnt = 0
+    rhine_cnt = 0
+    pinus_cnt = 0
+    metal_cnt = 0
+    for sk in skills:
+        bid = sk.buff_id
+        if not bid.startswith(prefixes):
+            return None
+        eff_sum += sk.base_efficiency
+        limit_mod += TRADING_ORDER_LIMIT_MODS.get(bid, 0)
+        cap_mod += FACTORY_CAPACITY_MODS.get(bid, 0)
+        self_drain += SELF_DRAIN_MODS.get(bid, 0.0)
+        room_drain += ROOM_DRAIN_MODS.get(bid, 0.0)
+        if bid in STANDARDIZATION_BUFF_IDS:
+            std_cnt += 1
+        if bid in RHINE_TECH_BUFF_IDS:
+            rhine_cnt += 1
+        if bid in PINUS_SYLVESTRIS_BUFF_IDS:
+            pinus_cnt += 1
+        if bid in METALWORK_BUFF_IDS:
+            metal_cnt += 1
+
+    return (
+        round(eff_sum, 2),
+        limit_mod,
+        cap_mod,
+        round(self_drain, 3),
+        round(room_drain, 3),
+        std_cnt,
+        rhine_cnt,
+        pinus_cnt,
+        metal_cnt,
+    )
+
+
 def select_candidates_for_facility_full(
     owned_ops: list[OwnedOperator],
     facility: dict[str, Any],
     tokens: BaseTokens,
     partner_reqs: RosterPartnerRequirements,
     excluded_ids: frozenset[str] = frozenset(),
-    max_candidates: int = 40,
+    max_candidates: int = 50,
     config: dict[str, Any] | None = None,
     duration_hours: float = 24.0,
     regime_elite_facs: int = 0,
     regime_sui_facs: int = 0,
+    eval_cache: dict[tuple[Any, ...], Any] | None = None,
 ) -> list[OwnedOperator]:
     """Select synergy/token-boosted operators plus top scalar operators, excluding CC/Power ops."""
     room_type = facility["room_type"]
     product = facility.get("product", "LMD")
     slots = int(facility["max_operators"])
-    # Slightly wider pool for 1- or 2-slot rooms (C(n,1) and C(n,2) are cheap)
-    eff_cap = max_candidates if slots >= 3 else max(max_candidates, 46)
+    eff_cap = max_candidates
+    other_room = "MANUFACTURE" if room_type == "TRADING" else "TRADING"
     clean_ctx = (
         _clean_full_base_context(
             config, tokens, regime_elite_facs=regime_elite_facs, regime_sui_facs=regime_sui_facs
         )
         if config is not None
+        else None
+    )
+    pot_base_key = (
+        _room_eval_base_key(facility, clean_ctx, config, duration_hours, None)
+        if (eval_cache is not None and clean_ctx is not None and config is not None)
         else None
     )
 
@@ -1226,42 +1357,72 @@ def select_candidates_for_facility_full(
     # Rank specials and pure scalars on the same effective-% scale so strong synergy ops
     # and strong pure scalars both survive without zero-skill triggers displacing real producers.
     innate_bonus = 1.0 if clean_ctx is not None and config is not None else 0.0
-    scored_pool: list[tuple[float, int, OwnedOperator]] = []
+    scored_pool: list[tuple[float, int, bool, OwnedOperator]] = []
     for op in specials:
         pot = _estimate_op_candidate_potential(
-            op, facility, clean_ctx, config, partner_reqs, duration_hours=duration_hours
+            op,
+            facility,
+            clean_ctx,
+            config,
+            partner_reqs,
+            duration_hours=duration_hours,
+            eval_cache=eval_cache,
+            pot_base_key=pot_base_key,
         )
-        scored_pool.append((pot, 1, op))
+        scored_pool.append((pot, 1, bool(op.skills_for_room(other_room)), op))
     single_scalars.sort(key=lambda x: (-x[0], -x[1].rarity, x[1].name))
     universal_scalars.sort(key=lambda x: (-x[0], -x[1].rarity, x[1].name))
     for eff_sum, op in single_scalars:
-        scored_pool.append((eff_sum + innate_bonus, 0, op))
+        scored_pool.append((eff_sum + innate_bonus, 0, bool(op.skills_for_room(other_room)), op))
     for eff_sum, op in universal_scalars:
-        scored_pool.append((eff_sum + innate_bonus, 0, op))
+        scored_pool.append((eff_sum + innate_bonus, 0, bool(op.skills_for_room(other_room)), op))
 
-    scored_pool.sort(key=lambda item: (-item[0], -item[1], -item[2].rarity, item[2].name))
+    scored_pool.sort(key=lambda item: (-item[0], -item[1], item[2], -item[3].rarity, item[3].name))
 
+    # Two-pass overflow-aware equivalence-class capping: preserve up to max(2, slots) copies
+    # of identical plain operators first, then backfill remaining slots from deferred copies.
+    k_class = max(2, slots)
+    class_counts: dict[tuple[Any, ...], int] = {}
+    deferred: list[OwnedOperator] = []
     chosen: list[OwnedOperator] = []
     seen: set[str] = set()
-    for _, _, op in scored_pool:
+    for _, _, _, op in scored_pool:
         if len(chosen) >= eff_cap:
             break
-        if op.char_id not in seen:
-            chosen.append(op)
-            seen.add(op.char_id)
+        if op.char_id in seen:
+            continue
+        eq_key = _plain_functional_equiv_key(op, room_type, product, partner_reqs, tokens)
+        if eq_key is not None and class_counts.get(eq_key, 0) >= k_class:
+            deferred.append(op)
+            continue
+        chosen.append(op)
+        seen.add(op.char_id)
+        if eq_key is not None:
+            class_counts[eq_key] = class_counts.get(eq_key, 0) + 1
 
-    # Always ensure at least 2 fillers are available for Automation/small rosters;
-    # prefer operators with no skills in the opposite production room so they don't starve cross-room specialists.
-    other_room = "MANUFACTURE" if room_type == "TRADING" else "TRADING"
-    fillers.sort(key=lambda o: (bool(o.skills_for_room(other_room)), o.name))
-    filler_added = 0
-    for op in fillers:
-        if filler_added >= 2 and len(chosen) >= min(len(owned_ops) - len(excluded_ids), eff_cap):
-            break
-        if op.char_id not in seen:
-            chosen.append(op)
-            seen.add(op.char_id)
-            filler_added += 1
+    if len(chosen) < eff_cap and deferred:
+        for op in deferred:
+            if len(chosen) >= eff_cap:
+                break
+            if op.char_id not in seen:
+                chosen.append(op)
+                seen.add(op.char_id)
+
+    # Ensure 2 zero-skill fillers whenever Automation is present in a Factory, or fill up to eff_cap on small rosters.
+    needs_auto_fillers = (room_type == "MANUFACTURE") and any(
+        sk.buff_id.startswith("manu_prod_spd&power") for op in chosen for sk in op.factory_skills
+    )
+    target_min = min(len(owned_ops) - len(excluded_ids), eff_cap)
+    if needs_auto_fillers or len(chosen) < target_min:
+        fillers.sort(key=lambda o: (bool(o.skills_for_room(other_room)), o.name))
+        filler_added = 0
+        for op in fillers:
+            if (not needs_auto_fillers or filler_added >= 2) and len(chosen) >= target_min:
+                break
+            if op.char_id not in seen:
+                chosen.append(op)
+                seen.add(op.char_id)
+                filler_added += 1
 
     return chosen
 
@@ -1273,7 +1434,174 @@ def _fast_update_tokens(tok: BaseTokens, **updates: Any) -> BaseTokens:
     return BaseTokens(**d)
 
 
-def _room_token_cache_key(room_type: str, tok: BaseTokens) -> tuple[Any, ...]:
+def _fast_update_ctx(ctx: BaseContext, **updates: Any) -> BaseContext:
+    """Create an updated BaseContext copy without dataclasses.replace() reflection overhead."""
+    d = ctx.__dict__.copy()
+    d.update(updates)
+    return BaseContext(**d)
+
+
+_BIT_DRAIN_EXACT: int = 1 << 16
+
+
+def _op_token_mask(op: OwnedOperator, room_type: str, product: str) -> int:
+    """Exact bitmask of operator-gated BaseTokens/BaseContext fields read for this operator."""
+    m = 0
+    if room_type == "TRADING":
+        if op.nation_id == "kjerag":
+            m |= 1 << 2
+        if op.group_id == "glasgow":
+            m |= 1 << 3
+        if op.nation_id == "siracusa":
+            m |= 1 << 4
+        if op.name == "Hoederer":
+            m |= 1 << 5
+        for sk in op.trading_skills:
+            bid = sk.buff_id
+            if bid == "trade_ord_spd&tag[010]":
+                m |= 1 << 0
+            elif bid == "trade_ord_spd&tag[020]":
+                m |= 1 << 1
+            elif bid in ("trade_ord_spd&dorm&lv[000]", "trade_ord_spd&dorm&lv[010]"):
+                m |= 1 << 6
+            elif bid in ("trade_ord_spd&meet[000]", "trade_ord_spd&meet[010]"):
+                m |= 1 << 7
+            elif bid in ("trade_ord_spd_bd[000]", "trade_ord_spd_bd[010]", "trade_ord_spd_bd_n1[000]"):
+                m |= 1 << 8
+            elif bid == "trade_ord_spd_bd_n2[000]":
+                m |= (1 << 9) | _BIT_DRAIN_EXACT
+            elif bid in ("trade_cost&bd2[000]", "trade_cost&bd2[001]"):
+                m |= 1 << 9
+            elif bid == "trade_ord_spd&limit&bd[000]":
+                m |= 1 << 10
+            elif bid == "trade_ord_spd_bd[100]":
+                m |= 1 << 11
+            elif bid == "trade_ord_line_durin[010]":
+                m |= 1 << 12
+        return m
+
+    is_gold = product == "F_GOLD"
+    if op.group_id == "pinus":
+        m |= 1 << 0
+    if op.name in KNIGHT_OPERATOR_NAMES:
+        m |= 1 << 1
+    if op.group_id == "blacksteel" and not is_alter_operator(op.char_id):
+        m |= 1 << 2
+    if op.group_id == "abyssal" and not is_alter_operator(op.char_id):
+        m |= 1 << 3
+    if op.name == "Wild Mane":
+        m |= 1 << 15
+    for sk in op.factory_skills:
+        bid = sk.buff_id
+        if bid.startswith("manu_prod_spd&power"):
+            m |= 1 << 4
+        elif is_gold and bid in ("manu_token_prod_spd[000]", "manu_token_prod_spd[010]"):
+            m |= 1 << 5
+        elif is_gold and bid == "manu_formula_spd&cost_bd[000]":
+            m |= 1 << 2
+        elif bid == "manu_formula_spd&dorm&lv[000]":
+            m |= 1 << 6
+        elif bid in ("manu_prod_spd_bd[000]", "manu_prod_spd_bd[010]", "manu_prod_spd_bd_n1[000]"):
+            m |= 1 << 7
+        elif bid in ("manu_prod_spd_bd[200]", "manu_prod_spd_bd[201]", "manu_prod_spd_bd[300]"):
+            m |= 1 << 8
+        elif bid in ("manu_prod_spd_bd[100]", "manu_prod_spd_bd[110]"):
+            m |= 1 << 9
+        elif is_gold and bid == "manu_formula_spd&cost_bd[100]":
+            m |= 1 << 10
+        elif bid == "manu_prod_spd_train&lv[000]":
+            m |= 1 << 11
+        elif bid == "manu_prod_spd&limit&bd[000]":
+            m |= 1 << 12
+        elif bid == "manu_prod_bd[000]":
+            m |= 1 << 13
+        elif bid == "manu_prod_spd_bd[400]":
+            m |= 1 << 14
+        elif bid == "manu_prod_spd_reduce[000]":
+            m |= _BIT_DRAIN_EXACT
+    return m
+
+
+def _masked_combo_base_key(
+    mask: int,
+    room_type: str,
+    product: str,
+    univ_key: tuple[Any, ...],
+    clean_ctx: BaseContext,
+    tok: BaseTokens,
+    g_drain: float,
+) -> tuple[Any, ...]:
+    """Project clean_ctx/BaseTokens down to only the fields activated by mask."""
+    if mask == 0:
+        return univ_key
+    extra: list[Any] = [mask]
+    if room_type == "TRADING":
+        if mask & (1 << 0):
+            extra.append(clean_ctx.num_elite_facilities)
+        if mask & (1 << 1):
+            extra.append(clean_ctx.num_sui_facilities)
+        if mask & (1 << 2):
+            extra.append((tok.cc_kjerag_tp_eff, tok.cc_kjerag_tp_limit, tok.cc_kjerag_3op_tp_eff))
+        if mask & (1 << 3):
+            extra.append(tok.cc_glasgow_tp_eff)
+        if mask & (1 << 4):
+            extra.append(tok.cc_siracusa_tp_eff)
+        if mask & (1 << 5):
+            extra.append(tok.cc_hoederer_tp_limit)
+        if mask & (1 << 6):
+            extra.append(tok.total_dorm_levels)
+        if mask & (1 << 7):
+            extra.append(tok.reception_level)
+        if mask & (1 << 8):
+            extra.append((tok.perception_info, tok.soundless_resonance, tok.dorm_operators_count, tok.token_segments))
+        if mask & (1 << 9):
+            extra.append((tok.worldly_plight, tok.dorm_operators_count, tok.has_chongyue_solitary, tok.token_segments))
+        if mask & (1 << 10):
+            extra.append(tok.felvine)
+        if mask & (1 << 11):
+            extra.append(tok.monster_meal)
+        if mask & (1 << 12):
+            extra.append(tok.durin_in_base)
+    else:
+        is_gold = product == "F_GOLD"
+        if mask & (1 << 0):
+            extra.append(tok.cc_pinus_gold_eff if is_gold else tok.cc_pinus_exp_eff)
+        if mask & (1 << 1):
+            extra.append(tok.cc_knight_fac_eff)
+        if mask & (1 << 2):
+            extra.append((tok.cc_blacksteel_fac_eff, tok.blacksteel_in_base if is_gold else 0))
+        if mask & (1 << 3):
+            extra.append((tok.gladiia_cc_rate, tok.abyssal_in_facs if tok.gladiia_cc_rate > 0.0 else 0))
+        if mask & (1 << 4):
+            extra.append(tok.effective_power_plants)
+        if mask & (1 << 5):
+            extra.append(tok.power_operation_platforms)
+        if mask & (1 << 6):
+            extra.append(tok.total_dorm_levels)
+        if mask & (1 << 7):
+            extra.append((tok.perception_info, tok.dorm_operators_count, tok.token_segments))
+        if mask & (1 << 8):
+            extra.append((tok.worldly_plight, tok.token_segments))
+        if mask & (1 << 9):
+            extra.append(tok.total_building_levels)
+        if mask & (1 << 10):
+            extra.append(tok.rhine_in_base)
+        if mask & (1 << 11):
+            extra.append(tok.training_level)
+        if mask & (1 << 12):
+            extra.append(tok.felvine)
+        if mask & (1 << 13):
+            extra.append(tok.ursus_beverage)
+        if mask & (1 << 14):
+            extra.append(tok.monster_meal)
+        if mask & (1 << 15):
+            extra.append(tok.wild_mane_fac_eff)
+    if mask & _BIT_DRAIN_EXACT:
+        extra.append(round(g_drain, 6))
+    return univ_key + tuple(extra)
+
+
+def _room_token_cache_key(room_type: str, tok: BaseTokens, product: str = "") -> tuple[Any, ...]:
     """Exact subset of BaseTokens fields read by room evaluators and _build_local_team_context."""
     if room_type == "TRADING":
         return (
@@ -1287,22 +1615,41 @@ def _room_token_cache_key(room_type: str, tok: BaseTokens) -> tuple[Any, ...]:
             tok.cc_hoederer_tp_limit,
             tok.cc_innate_drain_mod,
             tok.cc_other_room_drain_mod,
-            tok.cc_support_room_drain_mod,
             tok.has_chongyue_solitary,
             tok.perception_info,
             tok.soundless_resonance,
             tok.worldly_plight,
             tok.felvine,
             tok.monster_meal,
-            tok.blacksteel_in_base,
-            tok.rhine_in_base,
             tok.durin_in_base,
-            tok.sui_non_dorm,
-            tok.abyssal_in_facs,
             tok.total_dorm_levels,
             tok.dorm_operators_count,
             tok.reception_level,
-            tok.ebenholz_converts_pi,
+            tok.token_segments,
+        )
+    if product == "F_EXP":
+        return (
+            tok.full_base_active,
+            tok.cc_global_fac_eff,
+            tok.cc_blacksteel_fac_eff,
+            tok.cc_pinus_exp_eff,
+            tok.cc_knight_fac_eff,
+            tok.cc_innate_drain_mod,
+            tok.cc_other_room_drain_mod,
+            tok.has_chongyue_solitary,
+            tok.wild_mane_fac_eff,
+            tok.gladiia_cc_rate,
+            tok.abyssal_in_facs if tok.gladiia_cc_rate > 0.0 else 0,
+            tok.effective_power_plants,
+            tok.perception_info,
+            tok.worldly_plight,
+            tok.felvine,
+            tok.ursus_beverage,
+            tok.monster_meal,
+            tok.total_dorm_levels,
+            tok.dorm_operators_count,
+            tok.training_level,
+            tok.total_building_levels,
             tok.token_segments,
         )
     return (
@@ -1310,15 +1657,15 @@ def _room_token_cache_key(room_type: str, tok: BaseTokens) -> tuple[Any, ...]:
         tok.cc_global_fac_eff,
         tok.cc_global_gold_eff,
         tok.cc_blacksteel_fac_eff,
-        tok.cc_pinus_exp_eff,
         tok.cc_pinus_gold_eff,
+        tok.cc_pinus_exp_eff if product == "" else 0.0,
         tok.cc_knight_fac_eff,
         tok.cc_innate_drain_mod,
         tok.cc_other_room_drain_mod,
-        tok.cc_support_room_drain_mod,
         tok.has_chongyue_solitary,
         tok.wild_mane_fac_eff,
         tok.gladiia_cc_rate,
+        tok.abyssal_in_facs if tok.gladiia_cc_rate > 0.0 else 0,
         tok.effective_power_plants,
         tok.power_operation_platforms,
         tok.perception_info,
@@ -1328,15 +1675,58 @@ def _room_token_cache_key(room_type: str, tok: BaseTokens) -> tuple[Any, ...]:
         tok.monster_meal,
         tok.blacksteel_in_base,
         tok.rhine_in_base,
-        tok.durin_in_base,
-        tok.sui_non_dorm,
-        tok.abyssal_in_facs,
         tok.total_dorm_levels,
         tok.dorm_operators_count,
         tok.training_level,
         tok.total_building_levels,
-        tok.ebenholz_converts_pi,
         tok.token_segments,
+    )
+
+
+def _room_eval_base_key(
+    facility: dict[str, Any],
+    clean_ctx: BaseContext,
+    config: dict[str, Any],
+    duration_hours: float,
+    cap_window_hours: float | None,
+) -> tuple[Any, ...]:
+    """Exact room-evaluation cache key containing only inputs actually read by that room type/product."""
+    room_type = facility["room_type"]
+    weights = config["economics"]["weights"]
+    lmd_per_gold = round(float(config["economics"]["lmd_per_gold_bar"]), 6)
+    if room_type == "TRADING":
+        return (
+            "TRADING",
+            int(facility["level"]),
+            "LMD",
+            int(facility["max_operators"]),
+            int(facility.get("order_limit", 0)),
+            clean_ctx.num_gold_factories,
+            clean_ctx.num_recipe_types,
+            clean_ctx.num_elite_facilities,
+            clean_ctx.num_sui_facilities,
+            clean_ctx.total_gold_production_lines,
+            clean_ctx.avg_orders_queued,
+            _room_token_cache_key("TRADING", clean_ctx.tokens, "LMD"),
+            duration_hours,
+            cap_window_hours,
+            round(float(weights["trading_lmd"]), 6),
+            lmd_per_gold,
+        )
+    product = str(facility.get("product", "F_GOLD"))
+    w_key = "factory_gold_lmd_equiv" if product == "F_GOLD" else "factory_exp"
+    return (
+        "MANUFACTURE",
+        int(facility["level"]),
+        product,
+        int(facility["max_operators"]),
+        int(facility.get("output_capacity", 0)),
+        clean_ctx.num_trading_posts,
+        _room_token_cache_key("MANUFACTURE", clean_ctx.tokens, product),
+        duration_hours,
+        cap_window_hours,
+        round(float(weights[w_key]), 6),
+        lmd_per_gold if product == "F_GOLD" else 0.0,
     )
 
 
@@ -1372,43 +1762,56 @@ def _build_local_team_context(
     room_type = facility["room_type"]
     combo_names = frozenset(op.name for op in combo)
     tok = base_ctx.tokens
-    combo_elite_facs = base_ctx.num_elite_facilities + (1 if any(op.group_id == "elite" for op in combo) else 0)
-    combo_sui_facs = base_ctx.num_sui_facilities + (1 if any(op.group_id == "sui" for op in combo) else 0)
-    combo_houei_tp = (
-        sum(1 for op in combo if op.name in HOUEI_HUNTING_SQUAD_NAMES)
-        if room_type == "TRADING"
-        else 0
-    )
-
-    combo_bs = sum(1 for op in combo if op.group_id == "blacksteel" and not is_alter_operator(op.char_id))
-    combo_rhine = sum(1 for op in combo if op.group_id == "rhine" and not is_alter_operator(op.char_id))
-    combo_durin = sum(1 for op in combo if op.name in DURIN_OPERATOR_NAMES)
-    combo_sui = sum(1 for op in combo if op.group_id == "sui")
-    combo_ah_fac = (
-        sum(1 for op in combo if op.group_id == "abyssal" and not is_alter_operator(op.char_id))
-        if room_type == "MANUFACTURE"
-        else 0
-    )
-
+    combo_bs = 0
+    combo_rhine = 0
+    combo_durin = 0
+    combo_ah_fac = 0
     local_pi = tok.perception_info
     local_wp = tok.worldly_plight
     local_ebenholz = tok.ebenholz_converts_pi
-    if tok.dorm_operators_count > 0:
-        if room_type == "MANUFACTURE":
-            if any(sk.buff_id == "manu_prod_spd_bd_n1[000]" for op in combo for sk in op.factory_skills):
-                local_pi += tok.dorm_operators_count
-        elif room_type == "TRADING":
-            if any(sk.buff_id == "trade_ord_spd_bd_n1[000]" for op in combo for sk in op.trading_skills):
+
+    if room_type == "TRADING":
+        combo_elite_facs = base_ctx.num_elite_facilities + (1 if any(op.group_id == "elite" for op in combo) else 0)
+        combo_sui_facs = base_ctx.num_sui_facilities + (1 if any(op.group_id == "sui" for op in combo) else 0)
+        combo_houei_tp = sum(1 for op in combo if op.name in HOUEI_HUNTING_SQUAD_NAMES)
+        has_durin_line = False
+        has_eben_tp = False
+        has_nothing_tp = False
+        for op in combo:
+            for sk in op.trading_skills:
+                bid = sk.buff_id
+                if bid == "trade_ord_line_durin[010]":
+                    has_durin_line = True
+                elif bid == "trade_ord_spd_bd_n1[000]":
+                    has_eben_tp = True
+                elif bid == "trade_ord_spd_bd_n2[000]":
+                    has_nothing_tp = True
+        if has_durin_line:
+            combo_durin = sum(1 for op in combo if op.name in DURIN_OPERATOR_NAMES)
+        if tok.dorm_operators_count > 0:
+            if has_eben_tp:
                 local_pi += tok.dorm_operators_count
                 local_ebenholz = True
-            if any(sk.buff_id == "trade_ord_spd_bd_n2[000]" for op in combo for sk in op.trading_skills):
+            if has_nothing_tp:
                 local_wp += tok.dorm_operators_count
+    else:
+        combo_elite_facs = 0
+        combo_sui_facs = 0
+        combo_houei_tp = 0
+        if facility.get("product") == "F_GOLD":
+            combo_bs = sum(1 for op in combo if op.group_id == "blacksteel" and not is_alter_operator(op.char_id))
+            combo_rhine = sum(1 for op in combo if op.group_id == "rhine" and not is_alter_operator(op.char_id))
+        if tok.gladiia_cc_rate > 0.0:
+            combo_ah_fac = sum(1 for op in combo if op.group_id == "abyssal" and not is_alter_operator(op.char_id))
+        if tok.dorm_operators_count > 0 and any(
+            sk.buff_id == "manu_prod_spd_bd_n1[000]" for op in combo for sk in op.factory_skills
+        ):
+            local_pi += tok.dorm_operators_count
 
     if (
         combo_bs > 0
         or combo_rhine > 0
         or combo_durin > 0
-        or combo_sui > 0
         or combo_ah_fac > 0
         or local_pi != tok.perception_info
         or local_wp != tok.worldly_plight
@@ -1442,7 +1845,6 @@ def _build_local_team_context(
             blacksteel_in_base=tok.blacksteel_in_base + combo_bs,
             rhine_in_base=tok.rhine_in_base + combo_rhine,
             durin_in_base=tok.durin_in_base + combo_durin,
-            sui_non_dorm=tok.sui_non_dorm + combo_sui,
             abyssal_in_facs=tok.abyssal_in_facs + combo_ah_fac,
             perception_info=local_pi,
             worldly_plight=local_wp,
@@ -1458,15 +1860,15 @@ def _build_local_team_context(
         # Kirara (trade_ord_line_gold) counts only actual Gold Factories, not Pozëmka's Durin lines
         actual_gold_factories = base_ctx.num_gold_factories
         durin_gold_lines = 0
-        for op in combo:
-            if any(sk.buff_id == "trade_ord_line_durin[010]" for sk in op.trading_skills):
-                durin_gold_lines += min(4, local_tok.durin_in_base)
         extra_local_gold = 0
         for op in combo:
             for sk in op.trading_skills:
-                if sk.buff_id == "trade_ord_line_gold[000]":
+                bid = sk.buff_id
+                if bid == "trade_ord_line_durin[010]":
+                    durin_gold_lines += min(4, local_tok.durin_in_base)
+                elif bid == "trade_ord_line_gold[000]":
                     extra_local_gold += (actual_gold_factories // 4) * 2
-                elif sk.buff_id == "trade_ord_line_gold[010]":
+                elif bid == "trade_ord_line_gold[010]":
                     extra_local_gold += (actual_gold_factories // 2) * 2
         local_gold_lines = base_ctx.total_gold_production_lines + durin_gold_lines + extra_local_gold
 
@@ -1549,7 +1951,7 @@ def _evaluate_team_candidate_full(
             and skill_ids & {"trade_ord_spd&gold[000]", "trade_ord_spd&gold[010]", "trade_ord_spd&gold[100]"}
         ):
             def _gold_line_delta(extra_lines: int) -> tuple[float, float]:
-                ctx_gl = replace(local_ctx, total_gold_production_lines=local_ctx.total_gold_production_lines + extra_lines)
+                ctx_gl = _fast_update_ctx(local_ctx, total_gold_production_lines=local_ctx.total_gold_production_lines + extra_lines)
                 ev_gl = evaluate_trading_post(
                     facility, combo, ctx_gl, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
                 )
@@ -1564,7 +1966,7 @@ def _evaluate_team_candidate_full(
                 gold_line_4_delta_lmd, gold_line_4_delta_gold = _gold_line_delta(4)
 
         def _partner_delta(partner_set: frozenset[str]) -> tuple[float, float]:
-            ctx_p = replace(local_ctx, stationed_names=local_ctx.stationed_names | partner_set)
+            ctx_p = _fast_update_ctx(local_ctx, stationed_names=local_ctx.stationed_names | partner_set)
             ev_p = evaluate_trading_post(
                 facility, combo, ctx_p, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
             )
@@ -1584,12 +1986,15 @@ def _evaluate_team_candidate_full(
     elif facility.get("product") == "F_EXP":
         skill_ids = {sk.buff_id for op in combo for sk in op.factory_skills}
         if "manu_formula_spd_P[000]" in skill_ids:
-            ctx_g = replace(local_ctx, trading_post_names=frozenset({"Gummy"}))
+            ctx_g = _fast_update_ctx(local_ctx, trading_post_names=frozenset({"Gummy"}))
             ev_g = evaluate_factory(
                 facility, combo, ctx_g, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
             )
             zima_gummy_delta_exp = _clean_delta(ev_g.exp_per_hour - ev.exp_per_hour)
 
+    other_room_skill_count = sum(
+        1 for o in combo if (o.factory_skills if room_type == "TRADING" else o.trading_skills)
+    )
     return TeamCandidate(
         operators=combo,
         op_ids=frozenset(op.char_id for op in combo),
@@ -1622,6 +2027,7 @@ def _evaluate_team_candidate_full(
         vigil_delta_gold_cons=vigil_delta_gold,
         drone_lmd_per_drone=ev.drone_lmd_per_drone,
         drone_gold_per_drone=ev.drone_gold_per_drone,
+        other_room_skill_count=other_room_skill_count,
     )
 
 
@@ -1638,7 +2044,7 @@ def generate_room_teams_full(
     regime_sui_facs: int = 0,
     max_candidates: int | None = None,
     cap_window_hours: float | None = None,
-    eval_cache: dict[tuple[Any, ...], TeamCandidate] | None = None,
+    eval_cache: dict[tuple[Any, ...], Any] | None = None,
 ) -> list[TeamCandidate]:
     """Generate candidate teams for one room template under fixed CC/Power BaseTokens."""
     cand_kwargs: dict[str, Any] = {
@@ -1647,6 +2053,7 @@ def generate_room_teams_full(
         "duration_hours": duration_hours,
         "regime_elite_facs": regime_elite_facs,
         "regime_sui_facs": regime_sui_facs,
+        "eval_cache": eval_cache,
     }
     if max_candidates is not None:
         cand_kwargs["max_candidates"] = max_candidates
@@ -1674,6 +2081,8 @@ def generate_room_teams_full(
             )
         ]
 
+    # Sort once by char_id so combinations() tuples are already canonical for eval_cache keys
+    candidates = sorted(candidates, key=lambda op: op.char_id)
     clean_ctx = _clean_full_base_context(
         config, tokens, regime_elite_facs=regime_elite_facs, regime_sui_facs=regime_sui_facs
     )
@@ -1686,138 +2095,426 @@ def generate_room_teams_full(
         if (facility["room_type"] == "TRADING" and team_size > 1)
         else []
     )
+    rt_key: tuple[Any, ...] | None = None
     if eval_cache is not None:
+        cand_ids = tuple(op.char_id for op in candidates)
         room_type = facility["room_type"]
-        base_key = (
-            room_type,
-            int(facility["level"]),
-            facility.get("product", "LMD"),
-            int(facility["max_operators"]),
-            int(facility.get("order_limit", 0)),
-            int(facility.get("output_capacity", 0)),
-            clean_ctx.num_trading_posts,
-            clean_ctx.num_gold_factories,
-            clean_ctx.num_recipe_types,
-            clean_ctx.num_elite_facilities,
-            clean_ctx.num_sui_facilities,
-            clean_ctx.total_gold_production_lines,
-            clean_ctx.avg_orders_queued,
-            _room_token_cache_key(room_type, tokens),
-            duration_hours,
-            cap_window_hours,
+        product = str(facility.get("product", "LMD" if room_type == "TRADING" else "F_GOLD"))
+        weights = config["economics"]["weights"]
+        lmd_per_gold = round(float(config["economics"]["lmd_per_gold_bar"]), 6)
+        if room_type == "TRADING":
+            univ_key: tuple[Any, ...] = (
+                "U_TRADING",
+                int(facility["level"]),
+                "LMD",
+                int(facility["max_operators"]),
+                int(facility.get("order_limit", 0)),
+                clean_ctx.num_gold_factories,
+                clean_ctx.num_recipe_types,
+                clean_ctx.total_gold_production_lines,
+                clean_ctx.avg_orders_queued,
+                tokens.full_base_active,
+                tokens.cc_global_tp_eff,
+                duration_hours,
+                cap_window_hours,
+                round(float(weights["trading_lmd"]), 6),
+                lmd_per_gold,
+            )
+        else:
+            w_key = "factory_gold_lmd_equiv" if product == "F_GOLD" else "factory_exp"
+            univ_key = (
+                "U_MANUFACTURE",
+                int(facility["level"]),
+                product,
+                int(facility["max_operators"]),
+                int(facility.get("output_capacity", 0)),
+                clean_ctx.num_trading_posts,
+                tokens.full_base_active,
+                tokens.cc_global_fac_eff,
+                tokens.cc_global_gold_eff if product == "F_GOLD" else 0.0,
+                duration_hours,
+                cap_window_hours,
+                round(float(weights[w_key]), 6),
+                lmd_per_gold if product == "F_GOLD" else 0.0,
+            )
+
+        op_masks = [_op_token_mask(op, room_type, product) for op in candidates]
+        all_mask = 0
+        for om in op_masks:
+            all_mask |= om
+        g_drain = (
+            (tokens.cc_innate_drain_mod + tokens.cc_other_room_drain_mod)
+            if tokens.full_base_active
+            else 0.0
         )
-        scored = []
-        for combo in combinations(candidates, team_size):
-            ckey = (base_key, tuple(sorted(op.char_id for op in combo)))
-            tc = eval_cache.get(ckey)
-            if tc is None:
-                tc = _evaluate_team_candidate_full(
-                    facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
-                )
-                eval_cache[ckey] = tc
-            scored.append(tc)
-        for combo in solo_pepe_combos:
-            ckey = (base_key, (combo[0].char_id,))
-            tc = eval_cache.get(ckey)
-            if tc is None:
-                tc = _evaluate_team_candidate_full(
-                    facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
-                )
-                eval_cache[ckey] = tc
-            scored.append(tc)
+        rt_mask = all_mask | _BIT_DRAIN_EXACT
+        rt_base_key = _masked_combo_base_key(rt_mask, room_type, product, univ_key, clean_ctx, tokens, g_drain)
+        rt_key = ("ROOM_TEAMS", rt_base_key, cand_ids, max_teams)
+        cached_teams = eval_cache.get(rt_key)
+        if cached_teams is not None:
+            return list(cached_teams)
+
+        has_g_drain = abs(g_drain) > 1e-9
+        min_drain = float(config["morale"].get("min_drain_per_hour", 0.05))
+        clean_ctx_g0 = (
+            _fast_update_ctx(
+                clean_ctx,
+                tokens=_fast_update_tokens(tokens, cc_innate_drain_mod=0.0, cc_other_room_drain_mod=0.0),
+            )
+            if has_g_drain
+            else clean_ctx
+        )
+        mask_to_bkey: dict[int, tuple[Any, ...]] = {}
+        drain_shift_cache: dict[float, float] = {}
+        eval_get = eval_cache.get
+        ds_get = drain_shift_cache.get
+        m_get = mask_to_bkey.get
+
+        scored_pairs: list[tuple[TeamCandidate, float]] = []
+        sp_append = scored_pairs.append
+        n_cands = len(candidates)
+        if team_size == 3:
+            for i in range(n_cands):
+                mi = op_masks[i]
+                cidi = cand_ids[i]
+                for j in range(i + 1, n_cands):
+                    mij = mi | op_masks[j]
+                    cidj = cand_ids[j]
+                    for k in range(j + 1, n_cands):
+                        m = mij | op_masks[k]
+                        mbk = m_get(m)
+                        if mbk is None:
+                            mbk = _masked_combo_base_key(m, room_type, product, univ_key, clean_ctx, tokens, g_drain)
+                            mask_to_bkey[m] = mbk
+                        ckey = (mbk, (cidi, cidj, cand_ids[k]))
+                        tc = eval_get(ckey)
+                        if m & _BIT_DRAIN_EXACT:
+                            if tc is None:
+                                tc = _evaluate_team_candidate_full(
+                                    facility,
+                                    (candidates[i], candidates[j], candidates[k]),
+                                    clean_ctx,
+                                    config,
+                                    duration_hours,
+                                    cap_window_hours=cap_window_hours,
+                                )
+                                eval_cache[ckey] = tc
+                            sp_append((tc, tc.max_drain))
+                        else:
+                            if tc is None:
+                                tc = _evaluate_team_candidate_full(
+                                    facility,
+                                    (candidates[i], candidates[j], candidates[k]),
+                                    clean_ctx_g0,
+                                    config,
+                                    duration_hours,
+                                    cap_window_hours=cap_window_hours,
+                                )
+                                eval_cache[ckey] = tc
+                            if not has_g_drain:
+                                sp_append((tc, tc.max_drain))
+                            else:
+                                td = tc.max_drain
+                                if td > min_drain + 1e-9 or g_drain <= 0.0:
+                                    ed = ds_get(td)
+                                    if ed is None:
+                                        ed = round(max(min_drain, td + g_drain), 6)
+                                        drain_shift_cache[td] = ed
+                                    sp_append((tc, ed))
+                                else:
+                                    tc_ex = _evaluate_team_candidate_full(
+                                        facility,
+                                        (candidates[i], candidates[j], candidates[k]),
+                                        clean_ctx,
+                                        config,
+                                        duration_hours,
+                                        cap_window_hours=cap_window_hours,
+                                    )
+                                    sp_append((tc_ex, tc_ex.max_drain))
+        elif team_size == 2:
+            for i in range(n_cands):
+                mi = op_masks[i]
+                cidi = cand_ids[i]
+                for j in range(i + 1, n_cands):
+                    m = mi | op_masks[j]
+                    mbk = m_get(m)
+                    if mbk is None:
+                        mbk = _masked_combo_base_key(m, room_type, product, univ_key, clean_ctx, tokens, g_drain)
+                        mask_to_bkey[m] = mbk
+                    ckey = (mbk, (cidi, cand_ids[j]))
+                    tc = eval_get(ckey)
+                    if m & _BIT_DRAIN_EXACT:
+                        if tc is None:
+                            tc = _evaluate_team_candidate_full(
+                                facility,
+                                (candidates[i], candidates[j]),
+                                clean_ctx,
+                                config,
+                                duration_hours,
+                                cap_window_hours=cap_window_hours,
+                            )
+                            eval_cache[ckey] = tc
+                        sp_append((tc, tc.max_drain))
+                    else:
+                        if tc is None:
+                            tc = _evaluate_team_candidate_full(
+                                facility,
+                                (candidates[i], candidates[j]),
+                                clean_ctx_g0,
+                                config,
+                                duration_hours,
+                                cap_window_hours=cap_window_hours,
+                            )
+                            eval_cache[ckey] = tc
+                        if not has_g_drain:
+                            sp_append((tc, tc.max_drain))
+                        else:
+                            td = tc.max_drain
+                            if td > min_drain + 1e-9 or g_drain <= 0.0:
+                                ed = ds_get(td)
+                                if ed is None:
+                                    ed = round(max(min_drain, td + g_drain), 6)
+                                    drain_shift_cache[td] = ed
+                                sp_append((tc, ed))
+                            else:
+                                tc_ex = _evaluate_team_candidate_full(
+                                    facility,
+                                    (candidates[i], candidates[j]),
+                                    clean_ctx,
+                                    config,
+                                    duration_hours,
+                                    cap_window_hours=cap_window_hours,
+                                )
+                                sp_append((tc_ex, tc_ex.max_drain))
+        elif team_size == 1:
+            for i in range(n_cands):
+                m = op_masks[i]
+                mbk = m_get(m)
+                if mbk is None:
+                    mbk = _masked_combo_base_key(m, room_type, product, univ_key, clean_ctx, tokens, g_drain)
+                    mask_to_bkey[m] = mbk
+                ckey = (mbk, (cand_ids[i],))
+                tc = eval_get(ckey)
+                if m & _BIT_DRAIN_EXACT:
+                    if tc is None:
+                        tc = _evaluate_team_candidate_full(
+                            facility, (candidates[i],), clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+                        )
+                        eval_cache[ckey] = tc
+                    sp_append((tc, tc.max_drain))
+                else:
+                    if tc is None:
+                        tc = _evaluate_team_candidate_full(
+                            facility, (candidates[i],), clean_ctx_g0, config, duration_hours, cap_window_hours=cap_window_hours
+                        )
+                        eval_cache[ckey] = tc
+                    if not has_g_drain:
+                        sp_append((tc, tc.max_drain))
+                    else:
+                        td = tc.max_drain
+                        if td > min_drain + 1e-9 or g_drain <= 0.0:
+                            ed = ds_get(td)
+                            if ed is None:
+                                ed = round(max(min_drain, td + g_drain), 6)
+                                drain_shift_cache[td] = ed
+                            sp_append((tc, ed))
+                        else:
+                            tc_ex = _evaluate_team_candidate_full(
+                                facility, (candidates[i],), clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+                            )
+                            sp_append((tc_ex, tc_ex.max_drain))
+        else:
+            for idx_tup in combinations(range(n_cands), team_size):
+                m = 0
+                for idx_i in idx_tup:
+                    m |= op_masks[idx_i]
+                mbk = m_get(m)
+                if mbk is None:
+                    mbk = _masked_combo_base_key(m, room_type, product, univ_key, clean_ctx, tokens, g_drain)
+                    mask_to_bkey[m] = mbk
+                ckey = (mbk, tuple(cand_ids[idx_i] for idx_i in idx_tup))
+                tc = eval_get(ckey)
+                if m & _BIT_DRAIN_EXACT:
+                    if tc is None:
+                        tc = _evaluate_team_candidate_full(
+                            facility,
+                            tuple(candidates[idx_i] for idx_i in idx_tup),
+                            clean_ctx,
+                            config,
+                            duration_hours,
+                            cap_window_hours=cap_window_hours,
+                        )
+                        eval_cache[ckey] = tc
+                    sp_append((tc, tc.max_drain))
+                else:
+                    if tc is None:
+                        tc = _evaluate_team_candidate_full(
+                            facility,
+                            tuple(candidates[idx_i] for idx_i in idx_tup),
+                            clean_ctx_g0,
+                            config,
+                            duration_hours,
+                            cap_window_hours=cap_window_hours,
+                        )
+                        eval_cache[ckey] = tc
+                    if not has_g_drain:
+                        sp_append((tc, tc.max_drain))
+                    else:
+                        td = tc.max_drain
+                        if td > min_drain + 1e-9 or g_drain <= 0.0:
+                            ed = ds_get(td)
+                            if ed is None:
+                                ed = round(max(min_drain, td + g_drain), 6)
+                                drain_shift_cache[td] = ed
+                            sp_append((tc, ed))
+                        else:
+                            tc_ex = _evaluate_team_candidate_full(
+                                facility,
+                                tuple(candidates[idx_i] for idx_i in idx_tup),
+                                clean_ctx,
+                                config,
+                                duration_hours,
+                                cap_window_hours=cap_window_hours,
+                            )
+                            sp_append((tc_ex, tc_ex.max_drain))
+
+        if solo_pepe_combos:
+            cid_to_idx = {cid: i for i, cid in enumerate(cand_ids)}
+            for combo in solo_pepe_combos:
+                pi = cid_to_idx[combo[0].char_id]
+                m = op_masks[pi]
+                mbk = m_get(m)
+                if mbk is None:
+                    mbk = _masked_combo_base_key(m, room_type, product, univ_key, clean_ctx, tokens, g_drain)
+                    mask_to_bkey[m] = mbk
+                ckey = (mbk, (cand_ids[pi],))
+                tc = eval_get(ckey)
+                if m & _BIT_DRAIN_EXACT:
+                    if tc is None:
+                        tc = _evaluate_team_candidate_full(
+                            facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+                        )
+                        eval_cache[ckey] = tc
+                    sp_append((tc, tc.max_drain))
+                else:
+                    if tc is None:
+                        tc = _evaluate_team_candidate_full(
+                            facility, combo, clean_ctx_g0, config, duration_hours, cap_window_hours=cap_window_hours
+                        )
+                        eval_cache[ckey] = tc
+                    if not has_g_drain:
+                        sp_append((tc, tc.max_drain))
+                    else:
+                        td = tc.max_drain
+                        if td > min_drain + 1e-9 or g_drain <= 0.0:
+                            ed = ds_get(td)
+                            if ed is None:
+                                ed = round(max(min_drain, td + g_drain), 6)
+                                drain_shift_cache[td] = ed
+                            sp_append((tc, ed))
+                        else:
+                            tc_ex = _evaluate_team_candidate_full(
+                                facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+                            )
+                            sp_append((tc_ex, tc_ex.max_drain))
     else:
-        scored = [
-            _evaluate_team_candidate_full(
+        scored_pairs = []
+        for combo in combinations(candidates, team_size):
+            tc = _evaluate_team_candidate_full(
                 facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
             )
-            for combo in combinations(candidates, team_size)
-        ]
+            scored_pairs.append((tc, tc.max_drain))
         for combo in solo_pepe_combos:
-            scored.append(
-                _evaluate_team_candidate_full(
-                    facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
-                )
+            tc = _evaluate_team_candidate_full(
+                facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
             )
-    other_room = "MANUFACTURE" if facility["room_type"] == "TRADING" else "TRADING"
-    scored.sort(
-        key=lambda t: (
-            -t.primary_value,
-            t.max_drain,
-            sum(1 for o in t.operators if o.skills_for_room(other_room)),
+            scored_pairs.append((tc, tc.max_drain))
+    scored_pairs.sort(
+        key=lambda p: (
+            -p[0].primary_value,
+            p[1],
+            p[0].other_room_skill_count,
         )
     )
 
-    if len(scored) <= max_teams:
-        return scored
+    if len(scored_pairs) <= max_teams:
+        result = [tc if ed == tc.max_drain else tc.with_max_drain(ed) for tc, ed in scored_pairs]
+        if eval_cache is not None and rt_key is not None:
+            eval_cache[rt_key] = tuple(result)
+        return result
 
-    kept: dict[frozenset[str], TeamCandidate] = {}
+    kept: dict[frozenset[str], tuple[TeamCandidate, float]] = {}
 
-    def _add_with_quota(pool: list[TeamCandidate], limit: int, max_per_op: int) -> None:
+    def _add_with_quota(pool: list[tuple[TeamCandidate, float]], limit: int, max_per_op: int) -> None:
         op_counts: dict[str, int] = {}
         added = 0
-        for t in pool:
+        for p in pool:
+            t = p[0]
             if t.op_ids in kept:
                 continue
             if any(op_counts.get(cid, 0) >= max_per_op for cid in t.op_ids):
                 continue
-            kept[t.op_ids] = t
+            kept[t.op_ids] = p
             for cid in t.op_ids:
                 op_counts[cid] = op_counts.get(cid, 0) + 1
             added += 1
             if added >= limit:
                 break
 
-    _add_with_quota(scored, limit=100, max_per_op=20)
+    _add_with_quota(scored_pairs, limit=100, max_per_op=20)
 
-    by_drain: dict[float, list[TeamCandidate]] = {}
-    for t in scored:
-        by_drain.setdefault(round(t.max_drain, 2), []).append(t)
+    by_drain: dict[float, list[tuple[TeamCandidate, float]]] = {}
+    for p in scored_pairs:
+        by_drain.setdefault(round(p[1], 2), []).append(p)
     for bucket_teams in by_drain.values():
         _add_with_quota(bucket_teams, limit=8, max_per_op=4)
 
     if facility.get("product") == "F_GOLD":
-        by_gold = sorted(scored, key=lambda t: (-t.gold_prod_per_hour, t.max_drain))
+        by_gold = sorted(scored_pairs, key=lambda p: (-p[0].gold_prod_per_hour, p[1]))
         _add_with_quota(by_gold, limit=15, max_per_op=6)
     elif facility["room_type"] == "TRADING":
         lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
         zero_gold = sorted(
-            (t for t in scored if t.gold_cons_per_hour <= 1e-9 and t.lmd_per_hour > 1e-9),
-            key=lambda t: (len(t.operators), t.max_drain, -t.lmd_per_hour),
+            (p for p in scored_pairs if p[0].gold_cons_per_hour <= 1e-9 and p[0].lmd_per_hour > 1e-9),
+            key=lambda p: (len(p[0].operators), p[1], -p[0].lmd_per_hour),
         )
         _add_with_quota(zero_gold, limit=6, max_per_op=4)
 
         by_premium = sorted(
             (
-                t
-                for t in scored
-                if t.gold_cons_per_hour > 1e-9 and (t.lmd_per_hour - lmd_per_gold * t.gold_cons_per_hour) > 1e-6
+                p
+                for p in scored_pairs
+                if p[0].gold_cons_per_hour > 1e-9 and (p[0].lmd_per_hour - lmd_per_gold * p[0].gold_cons_per_hour) > 1e-6
             ),
-            key=lambda t: (
-                -(t.lmd_per_hour - lmd_per_gold * t.gold_cons_per_hour),
-                -t.lmd_per_hour,
-                t.max_drain,
+            key=lambda p: (
+                -(p[0].lmd_per_hour - lmd_per_gold * p[0].gold_cons_per_hour),
+                -p[0].lmd_per_hour,
+                p[1],
             ),
         )
         _add_with_quota(by_premium, limit=20, max_per_op=6)
 
         by_ratio = sorted(
             (
-                t
-                for t in scored
-                if t.gold_cons_per_hour > 1e-9 and (t.lmd_per_hour / t.gold_cons_per_hour) > lmd_per_gold + 1.0
+                p
+                for p in scored_pairs
+                if p[0].gold_cons_per_hour > 1e-9 and (p[0].lmd_per_hour / p[0].gold_cons_per_hour) > lmd_per_gold + 1.0
             ),
-            key=lambda t: (-round(t.lmd_per_hour / t.gold_cons_per_hour, 1), -t.lmd_per_hour, t.max_drain),
+            key=lambda p: (-round(p[0].lmd_per_hour / p[0].gold_cons_per_hour, 1), -p[0].lmd_per_hour, p[1]),
         )
         _add_with_quota(by_ratio, limit=10, max_per_op=4)
 
-    cross_teams = [t for t in scored if t.has_cross_room_feature]
+    cross_teams = [p for p in scored_pairs if p[0].has_cross_room_feature]
     _add_with_quota(cross_teams, limit=12, max_per_op=5)
 
-    tv_teams = [t for t in scored if t.has_time_varying]
+    tv_teams = [p for p in scored_pairs if p[0].has_time_varying]
     _add_with_quota(tv_teams, limit=8, max_per_op=4)
 
-    result = list(kept.values())
-    result.sort(key=lambda t: (-t.primary_value, t.max_drain))
+    kept_pairs = list(kept.values())
+    kept_pairs.sort(key=lambda p: (-p[0].primary_value, p[1]))
+    result = [tc if ed == tc.max_drain else tc.with_max_drain(ed) for tc, ed in kept_pairs]
+    if eval_cache is not None and rt_key is not None:
+        eval_cache[rt_key] = tuple(result)
     return result
 
 
@@ -3971,7 +4668,7 @@ def _solve_milp_model_stage2(
                 rlist_a.append((t, v))
                 for cid in t.op_ids:
                     op_usage.setdefault(cid, []).append(v)
-            solver.Add(sum(v for _, v in rlist_a) == req)
+            solver.Add(solver.Sum([v for _, v in rlist_a]) == req)
             vars_a[k] = rlist_a
 
         if solve_b:
@@ -3984,7 +4681,7 @@ def _solve_milp_model_stage2(
                 rlist_b.append((t, v))
                 for cid in t.op_ids:
                     op_usage.setdefault(cid, []).append(v)
-            solver.Add(sum(v for _, v in rlist_b) == req)
+            solver.Add(solver.Sum([v for _, v in rlist_b]) == req)
             vars_b[k] = rlist_b
 
     if solve_a:
@@ -3998,7 +4695,7 @@ def _solve_milp_model_stage2(
 
     for usage_vars in op_usage.values():
         if len(usage_vars) > 1:
-            solver.Add(sum(usage_vars) <= 1)
+            solver.Add(solver.Sum(usage_vars) <= 1)
 
     gold_acc = BalancedGoldAccumulator(lmd_per_gold)
     gold_prod_terms: list[Any] = []
@@ -4132,12 +4829,12 @@ def _solve_milp_model_stage2(
     for tpl in templates:
         k = tpl.key
         if k in vars_a:
-            chosen_a = [t for t, v in vars_a[k] if v.solution_value() > 0.5]
+            chosen_a = [t for t, v in vars_a[k] if solver.value(v) > 0.5]
             chosen_a.sort(key=lambda t: (-t.primary_value, t.max_drain))
             for fid, tc in zip(tpl.facility_ids, chosen_a):
                 out_a[fid] = tc.operators
         if k in vars_b:
-            chosen_b = [t for t, v in vars_b[k] if v.solution_value() > 0.5]
+            chosen_b = [t for t, v in vars_b[k] if solver.value(v) > 0.5]
             chosen_b.sort(key=lambda t: (-t.primary_value, t.max_drain))
             for fid, tc in zip(tpl.facility_ids, chosen_b):
                 out_b[fid] = tc.operators
@@ -4147,16 +4844,16 @@ def _solve_milp_model_stage2(
         (pwr_vars_b, off_vars_b, rec_vars_b, free_power_slots_b, sup_b),
     ):
         if fp_slots and pv:
-            chosen_p = [pc for pc, vp in pv if vp.solution_value() > 0.5]
+            chosen_p = [pc for pc, vp in pv if solver.value(vp) > 0.5]
             chosen_p.sort(key=lambda pc: (-pc.drone_delta, pc.drain_per_hour, pc.op.name))
             for pid, pc in zip(fp_slots, chosen_p):
                 sup_out[pid] = (pc.op,)
         if office_def and ov:
-            chosen_o = [oc for oc, vo in ov if vo.solution_value() > 0.5]
+            chosen_o = [oc for oc, vo in ov if solver.value(vo) > 0.5]
             if chosen_o:
                 sup_out[office_def["id"]] = (chosen_o[0].op,)
         if rec_def and rv:
-            chosen_r = [rc for rc, vr in rv if vr.solution_value() > 0.5]
+            chosen_r = [rc for rc, vr in rv if solver.value(vr) > 0.5]
             if chosen_r:
                 sup_out[rec_def["id"]] = chosen_r[0].ops
 

@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import datetime
 from itertools import combinations
+import math
 from typing import Any
 
 from ortools.linear_solver import pywraplp
+
+try:
+    from ortools.math_opt.python import mathopt
+    _HAS_MATH_OPT = True
+except ImportError:
+    mathopt = None
+    _HAS_MATH_OPT = False
 
 from src.evaluator import (
     EXCESS_TP_LMD_TIEBREAK,
@@ -157,6 +166,14 @@ class TeamCandidate:
     vigil_delta_gold_cons: float = 0.0
     drone_lmd_per_drone: float = 0.0
     drone_gold_per_drone: float = 0.0
+    other_room_skill_count: int = 0
+
+    def with_max_drain(self, max_drain: float) -> TeamCandidate:
+        obj = object.__new__(TeamCandidate)
+        d = self.__dict__.copy()
+        d["max_drain"] = max_drain
+        obj.__dict__.update(d)
+        return obj
 
     @property
     def adds_two_gold_lines(self) -> bool:
@@ -696,7 +713,12 @@ class BalancedGoldAccumulator:
         prem_used_terms: list[Any] = []
         prem_gold_terms: list[Any] = []
         for idx, (var, g_c, p_c) in enumerate(self.premium_streams):
-            ub = var.ub() if hasattr(var, "ub") else 1.0
+            if hasattr(var, "upper_bound"):
+                ub = float(var.upper_bound)
+            elif hasattr(var, "ub"):
+                ub = float(var.ub())
+            else:
+                ub = 1.0
             u = solver.NumVar(0.0, ub, f"prem_u_{idx}")
             solver.Add(u <= var)
             prem_gold_terms.append(g_c * u)
@@ -717,7 +739,7 @@ class BalancedGoldAccumulator:
 
 
 def _add_shift_cross_room_terms(
-    solver: pywraplp.Solver,
+    solver: Any,
     shift_tag: str,
     room_vars: dict[str, list[tuple[TeamCandidate, Any]]],
     tpl_by_key: dict[str, RoomTemplate],
@@ -735,7 +757,7 @@ def _add_shift_cross_room_terms(
         if not matching_vars:
             return None
         v = solver.BoolVar(f"{shift_tag}_pres_{name}")
-        solver.Add(sum(matching_vars) >= v)
+        solver.Add(solver.Sum(matching_vars) >= v)
         for mv in matching_vars:
             solver.Add(v >= mv)
         return v
@@ -1196,12 +1218,130 @@ def _add_standalone_faction_terms(
     return lmd_terms, gold_cons_terms
 
 
-def _create_milp_solver() -> pywraplp.Solver:
+class _ObjectiveProxy:
+    def __init__(self, value: float) -> None:
+        self._value = value
+
+    def Value(self) -> float:
+        return self._value
+
+
+class _MathOptMilpSolver:
+    """Thread-safe OR-Tools MathOpt wrapper using HiGHS (parallel=off) with automatic GSCIP fallback."""
+
+    def __init__(self, relative_gap_tolerance: float = 0.0) -> None:
+        self._model = mathopt.Model(name="simplex_island_milp")
+        self._rel_gap = float(relative_gap_tolerance)
+        self._time_limit_ms = 30000
+        self._infeasible_const = False
+        self._var_values: dict[Any, float] = {}
+        self._obj_value = 0.0
+        self.last_backend = ""
+
+    def infinity(self) -> float:
+        return math.inf
+
+    def BoolVar(self, name: str) -> Any:
+        return self._model.add_binary_variable(name=name)
+
+    def IntVar(self, lb: float, ub: float, name: str) -> Any:
+        return self._model.add_integer_variable(lb=float(lb), ub=float(ub), name=name)
+
+    def NumVar(self, lb: float, ub: float, name: str) -> Any:
+        return self._model.add_variable(lb=float(lb), ub=float(ub), name=name)
+
+    def Sum(self, exprs: Any) -> Any:
+        items = list(exprs)
+        if not items:
+            return 0.0
+        return mathopt.fast_sum(items)
+
+    def Add(self, constraint: Any) -> Any:
+        if isinstance(constraint, bool):
+            if not constraint:
+                self._infeasible_const = True
+            return None
+        return self._model.add_linear_constraint(constraint)
+
+    def Maximize(self, expr: Any) -> None:
+        self._model.maximize(expr)
+
+    def SetTimeLimit(self, time_limit_ms: int) -> None:
+        self._time_limit_ms = max(1, int(time_limit_ms))
+
+    def value(self, var: Any) -> float:
+        return float(self._var_values.get(var, 0.0))
+
+    def Objective(self) -> _ObjectiveProxy:
+        return _ObjectiveProxy(self._obj_value)
+
+    def Solve(self) -> int:
+        if self._infeasible_const:
+            self.last_backend = "CONST"
+            return pywraplp.Solver.INFEASIBLE
+
+        tlim = datetime.timedelta(milliseconds=self._time_limit_ms)
+        # 1) Primary backend: HiGHS with parallel='off' for thread-safety in ThreadPoolExecutor
+        try:
+            params_h = mathopt.SolveParameters(
+                time_limit=tlim,
+                relative_gap_tolerance=self._rel_gap,
+            )
+            params_h.highs.string_options["parallel"] = "off"
+            res = mathopt.solve(self._model, mathopt.SolverType.HIGHS, params=params_h)
+            if res.termination.reason == mathopt.TerminationReason.INFEASIBLE:
+                self.last_backend = "HIGHS"
+                return pywraplp.Solver.INFEASIBLE
+            if res.has_primal_feasible_solution():
+                self._var_values = res.variable_values()
+                self._obj_value = float(res.objective_value())
+                self.last_backend = "HIGHS"
+                if res.termination.reason == mathopt.TerminationReason.OPTIMAL:
+                    return pywraplp.Solver.OPTIMAL
+                return pywraplp.Solver.FEASIBLE
+        except Exception:
+            pass
+
+        # 2) Automatic fallback: GSCIP (handles rare HiGHS 1.12 Repair LP / kError edge cases)
+        params_s = mathopt.SolveParameters(
+            time_limit=tlim,
+            relative_gap_tolerance=self._rel_gap,
+        )
+        res = mathopt.solve(self._model, mathopt.SolverType.GSCIP, params=params_s)
+        self.last_backend = "GSCIP"
+        if res.has_primal_feasible_solution():
+            self._var_values = res.variable_values()
+            self._obj_value = float(res.objective_value())
+            if res.termination.reason == mathopt.TerminationReason.OPTIMAL:
+                return pywraplp.Solver.OPTIMAL
+            return pywraplp.Solver.FEASIBLE
+        if res.termination.reason == mathopt.TerminationReason.INFEASIBLE:
+            return pywraplp.Solver.INFEASIBLE
+        return pywraplp.Solver.ABNORMAL
+
+
+class _PywraplpMilpAdapter:
+    """Fallback adapter around pywraplp.Solver when ortools.math_opt is unavailable."""
+
+    def __init__(self, solver: pywraplp.Solver, backend: str) -> None:
+        self._solver = solver
+        self.last_backend = backend
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._solver, name)
+
+    def value(self, var: Any) -> float:
+        return float(var.solution_value())
+
+
+def _create_milp_solver(relative_gap_tolerance: float = 0.0) -> Any:
+    if _HAS_MATH_OPT:
+        return _MathOptMilpSolver(relative_gap_tolerance=relative_gap_tolerance)
     for name in ("SCIP", "CBC", "HIGHS"):
         solver = pywraplp.Solver.CreateSolver(name)
         if solver is not None:
-            return solver
-    raise RuntimeError("No OR-Tools MILP solver backend (SCIP, CBC, HIGHS) is available.")
+            return _PywraplpMilpAdapter(solver, name)
+    raise RuntimeError("No OR-Tools MILP solver backend (math_opt, SCIP, CBC, HIGHS) is available.")
 
 
 def _solve_milp_model(
@@ -1248,7 +1388,7 @@ def _solve_milp_model(
                 rlist_a.append((t, v))
                 for cid in t.op_ids:
                     op_usage.setdefault(cid, []).append(v)
-            solver.Add(sum(v for _, v in rlist_a) == req)
+            solver.Add(solver.Sum([v for _, v in rlist_a]) == req)
             vars_a[k] = rlist_a
 
         if solve_b:
@@ -1261,12 +1401,12 @@ def _solve_milp_model(
                 rlist_b.append((t, v))
                 for cid in t.op_ids:
                     op_usage.setdefault(cid, []).append(v)
-            solver.Add(sum(v for _, v in rlist_b) == req)
+            solver.Add(solver.Sum([v for _, v in rlist_b]) == req)
             vars_b[k] = rlist_b
 
     for usage_vars in op_usage.values():
         if len(usage_vars) > 1:
-            solver.Add(sum(usage_vars) <= 1)
+            solver.Add(solver.Sum(usage_vars) <= 1)
 
     gold_acc = BalancedGoldAccumulator(lmd_per_gold)
     gold_prod_terms: list[Any] = []
@@ -1325,12 +1465,12 @@ def _solve_milp_model(
     for tpl in templates:
         k = tpl.key
         if k in vars_a:
-            chosen_a = [t for t, v in vars_a[k] if v.solution_value() > 0.5]
+            chosen_a = [t for t, v in vars_a[k] if solver.value(v) > 0.5]
             chosen_a.sort(key=lambda t: (-t.primary_value, t.max_drain))
             for fid, tc in zip(tpl.facility_ids, chosen_a):
                 out_a[fid] = tc.operators
         if k in vars_b:
-            chosen_b = [t for t, v in vars_b[k] if v.solution_value() > 0.5]
+            chosen_b = [t for t, v in vars_b[k] if solver.value(v) > 0.5]
             chosen_b.sort(key=lambda t: (-t.primary_value, t.max_drain))
             for fid, tc in zip(tpl.facility_ids, chosen_b):
                 out_b[fid] = tc.operators

@@ -222,7 +222,12 @@ def compute_room_drains(
     ignore_others_by_idx: list[bool] = [False] * n
 
     for idx, op in enumerate(operators):
-        for sk in op.skills_for_room(room_type):
+        room_skills = (
+            op.trading_skills
+            if room_type == "TRADING"
+            else (op.factory_skills if room_type == "MANUFACTURE" else op.skills_for_room(room_type))
+        )
+        for sk in room_skills:
             if room_type == "MANUFACTURE" and not skill_applies_to_product(sk.targets, product):
                 continue
             bid = sk.buff_id

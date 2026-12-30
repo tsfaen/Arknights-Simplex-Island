@@ -379,7 +379,7 @@ class BaseOptimizerTests(unittest.TestCase):
             "Purestream", "Gravel", "Vermeil", "Beanstalk", "Cuora",
             "Perfumer", "Steward", "Vanilla", "Jessica", "Vigna", "Noir Corne",
         ]
-        fillers = ["12F", "Yato", "Durin", "Rangers", "Lancet-2", "Castle-3"]
+        fillers = ["12F", "Lava", "Durin", "Rangers", "Lancet-2", "Castle-3"]
         roster = [
             _make_op(self.db, n, elite=2, level=30)
             for n in tp_ops + fac_ops + fillers
@@ -523,6 +523,65 @@ class BaseOptimizerTests(unittest.TestCase):
         fillers = [_make_op(self.db, "12F", elite=0, level=30), _make_op(self.db, "Yato", elite=0, level=30)]
         filled = _fill_partial_rooms({"tp_1": (pepe,)}, [tp], fillers, {pepe.char_id})
         self.assertEqual(filled["tp_1"], (pepe,))
+
+    def test_math_opt_solver_highs_threading_bool_and_gscip_fallback(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        from ortools.linear_solver import pywraplp
+        from ortools.math_opt.python import mathopt
+
+        from src.optimizer import _create_milp_solver
+
+        # 1) Primary HiGHS backend + constant True/False constraint guards
+        s = _create_milp_solver()
+        x = s.BoolVar("x")
+        y = s.NumVar(0.0, 5.0, "y")
+        s.Add(True)
+        s.Add(s.Sum([x, y]) <= 3.5)
+        s.Maximize(2.0 * x + y)
+        self.assertEqual(s.Solve(), pywraplp.Solver.OPTIMAL)
+        self.assertEqual(s.last_backend, "HIGHS")
+        self.assertAlmostEqual(s.Objective().Value(), 4.5, places=5)
+        self.assertAlmostEqual(s.value(x), 1.0, places=5)
+        self.assertAlmostEqual(s.value(y), 2.5, places=5)
+
+        s_inf = _create_milp_solver()
+        s_inf.BoolVar("z")
+        s_inf.Add(False)
+        self.assertEqual(s_inf.Solve(), pywraplp.Solver.INFEASIBLE)
+
+        # 2) Thread safety across parallel workers (parallel='off' on HiGHS)
+        def _worker(cap: int) -> float:
+            sw = _create_milp_solver()
+            vs = [sw.BoolVar(f"v{i}") for i in range(25)]
+            sw.Add(sw.Sum(vs) <= cap)
+            sw.Maximize(sw.Sum([(i + 1.0) * v for i, v in enumerate(vs)]))
+            self.assertEqual(sw.Solve(), pywraplp.Solver.OPTIMAL)
+            self.assertEqual(sw.last_backend, "HIGHS")
+            return sw.Objective().Value()
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            vals = list(ex.map(_worker, [3, 5, 7, 9]))
+        self.assertEqual(vals, [25 + 24 + 23, sum(range(21, 26)), sum(range(19, 26)), sum(range(17, 26))])
+
+        # 3) Automatic fallback to GSCIP when HiGHS raises
+        real_solve = mathopt.solve
+
+        def _fail_highs(model, solver_type, params=None):
+            if solver_type == mathopt.SolverType.HIGHS:
+                raise RuntimeError("Simulated HiGHS kError")
+            return real_solve(model, solver_type, params=params)
+
+        with mock.patch("src.optimizer.mathopt.solve", side_effect=_fail_highs):
+            sf = _create_milp_solver()
+            xv = sf.BoolVar("x")
+            yv = sf.NumVar(0.0, 5.0, "y")
+            sf.Add(xv + yv <= 3.5)
+            sf.Maximize(2.0 * xv + yv)
+            self.assertEqual(sf.Solve(), pywraplp.Solver.OPTIMAL)
+            self.assertEqual(sf.last_backend, "GSCIP")
+            self.assertAlmostEqual(sf.Objective().Value(), 4.5, places=5)
 
 
 if __name__ == "__main__":
