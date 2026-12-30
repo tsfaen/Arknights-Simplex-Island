@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from convert_krooster import convert_krooster_to_csv
-from src.cyclic_optimizer import optimize_cyclic_three_shifts
+from src.cyclic_optimizer import CYCLIC_SCHEDULES, optimize_cyclic_shifts, parse_cyclic_schedule
 from src.evaluator import (
     FullCyclicEvaluation,
     FullShiftEvaluation,
@@ -391,7 +391,7 @@ def _serialize_any_eval(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Simplex Island — Exact full-base and cyclic 3-shift RIIC optimizer."
+        description="Simplex Island — Exact full-base and cyclic multi-shift RIIC optimizer."
     )
     parser.add_argument("--roster", type=Path, help="Path to owned operators roster (.csv or .json).")
     parser.add_argument(
@@ -409,9 +409,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--schedule",
-        choices=("2shift", "3x12h", "3x8h"),
+        choices=("2shift", *CYCLIC_SCHEDULES.keys()),
         default=None,
-        help="Shift schedule: '3x12h' (cyclic 36h, default for full_base), '3x8h' (cyclic 24h), or '2shift' (default for tp_factory).",
+        help="Shift schedule: '3x12h' (cyclic 36h, default for full_base), '3x8h' (24h), '4x6h' (24h), '4x8h' (32h), '4x12h' (48h), or '2shift' (default for tp_factory).",
     )
     parser.add_argument(
         "--preset",
@@ -480,7 +480,7 @@ def main(argv: list[str] | None = None) -> int:
         args.schedule = "3x12h" if args.scope == "full_base" else "2shift"
 
     if args.scope == "tp_factory" and args.schedule != "2shift":
-        parser.error("Cyclic schedules ('3x12h', '3x8h') require --scope full_base.")
+        parser.error("Cyclic schedules ('3x12h', '3x8h', '4x6h', '4x8h', '4x12h') require --scope full_base.")
 
     if args.explore_lv2_tp_variants and not args.auto_factory_split:
         parser.error("--explore-lv2-tp-variants requires --auto-factory-split.")
@@ -641,7 +641,7 @@ def main(argv: list[str] | None = None) -> int:
         dorm_status = (
             "OK"
             if ev.dorm_capacity_feasible
-            else "OVERFLOW — use --schedule 3x12h or 3x8h for 20-slot sustainability"
+            else "OVERFLOW — use --schedule 3x12h, 3x8h, 4x6h, 4x8h, or 4x12h for 20-slot sustainability"
         )
         print(
             f"  Shift B duration : {ev.shift_b_hours:.2f} hr (dorm recovery @ {config['morale']['dorm_recovery_per_hour']}/hr) "
@@ -666,14 +666,19 @@ def main(argv: list[str] | None = None) -> int:
         _print_full_shift_table(f"Shift A (Run for {ev.shift_a_hours:.2f} hr)", ev.shift_a, config)
         _print_full_shift_table(f"Shift B (Run for {ev.shift_b_hours:.2f} hr)", ev.shift_b, config)
     else:
-        shift_hours = 12.0 if args.schedule == "3x12h" else 8.0
+        num_shifts, shift_hours = parse_cyclic_schedule(args.schedule)
         if split_res is None:
-            ev = optimize_cyclic_three_shifts(
-                owned_ops, config, shift_hours=shift_hours, focus=args.focus, drone_lmd_value=drone_val
+            ev = optimize_cyclic_shifts(
+                owned_ops,
+                config,
+                shift_hours=shift_hours,
+                num_shifts=num_shifts,
+                focus=args.focus,
+                drone_lmd_value=drone_val,
             )
         pwr = config["power"]
         print(
-            f"\n=== {format_layout_summary(config)} Cyclic 3×{int(shift_hours)}h Summary "
+            f"\n=== {format_layout_summary(config)} Cyclic {ev.num_shifts}×{int(ev.shift_hours)}h Summary "
             f"(Power {pwr['power_used']}/{pwr['power_supply']}, focus={args.focus}{drone_tag}{split_tag}) ==="
         )
         if split_res is not None:

@@ -3,7 +3,7 @@
 Allows entering a public Krooster profile URL (or username / local CSV/JSON file),
 defaulting to a 2-5-2 Max Right base layout with custom facility configuration
 (Trading Posts, Factories, Power Plants, Dormitories, and right-side rooms),
-running either Full Base (2-Shift, 3x12h, or 3x8h cyclic) or TP+Factory-only MILP
+running either Full Base (2-Shift, 3x12h, 3x8h, 4x6h, 4x8h, or 4x12h cyclic) or TP+Factory-only MILP
 optimization, and viewing KPI metrics, per-shift station tables, and a copyable report.
 """
 
@@ -27,7 +27,7 @@ from optimize_base import (
     _ordered_full_facilities,
     _serialize_any_eval,
 )
-from src.cyclic_optimizer import optimize_cyclic_three_shifts
+from src.cyclic_optimizer import optimize_cyclic_shifts, parse_cyclic_schedule
 from src.evaluator import (
     FullCyclicEvaluation,
     FullShiftEvaluation,
@@ -111,6 +111,9 @@ def normalize_krooster_input(raw: str) -> tuple[str, bool]:
 SCHEDULE_CHOICES: tuple[tuple[str, str, str], ...] = (
     ("Full Base — 3×12h Cyclic (Default)", "full_base", "3x12h"),
     ("Full Base — 3×8h Cyclic (24h)", "full_base", "3x8h"),
+    ("Full Base — 4×6h Cyclic (24h)", "full_base", "4x6h"),
+    ("Full Base — 4×8h Cyclic (32h)", "full_base", "4x8h"),
+    ("Full Base — 4×12h Cyclic (48h)", "full_base", "4x12h"),
     ("Full Base — 2-Shift Rotation", "full_base", "2shift"),
     ("TP + Factory Only — 2-Shift", "tp_factory", "2shift"),
 )
@@ -1164,7 +1167,7 @@ class OptimizerApp(tk.Tk):
         self.shift_tabs: list[ttk.Frame] = []
         self.shift_headers: list[tk.StringVar] = []
         self.shift_trees: list[ttk.Treeview] = []
-        for default_title in ("  Shift 1  ", "  Shift 2  ", "  Shift 3  "):
+        for default_title in ("  Shift 1  ", "  Shift 2  ", "  Shift 3  ", "  Shift 4  "):
             tab = ttk.Frame(self.notebook, style="Dark.TFrame", padding=(6, 8))
             hdr_var = tk.StringVar(value=f"{default_title.strip()} — Run optimization to populate.")
             ttk.Label(tab, textvariable=hdr_var, style="Section.TLabel").pack(anchor="w", pady=(0, 6))
@@ -1174,6 +1177,7 @@ class OptimizerApp(tk.Tk):
             self.shift_tabs.append(tab)
             self.shift_headers.append(hdr_var)
             self.shift_trees.append(tree)
+        self.notebook.hide(self.shift_tabs[3])
 
         report_tab = ttk.Frame(self.notebook, style="Dark.TFrame", padding=(6, 8))
         self.notebook.add(report_tab, text="  Full Text Report  ")
@@ -1680,10 +1684,17 @@ class OptimizerApp(tk.Tk):
                         source, len(owned_ops), ev, config, mode, focus=focus, drone_lmd_value=drone_val
                     )
                 else:
-                    shift_hours = 12.0 if schedule == "3x12h" else 8.0
-                    self._result_queue.put(("status", f"Solving Full Base (3×{int(shift_hours)}h cyclic)..."))
-                    ev = optimize_cyclic_three_shifts(
-                        owned_ops, config, shift_hours=shift_hours, focus=focus, drone_lmd_value=drone_val
+                    num_shifts, shift_hours = parse_cyclic_schedule(schedule)
+                    self._result_queue.put(
+                        ("status", f"Solving Full Base ({num_shifts}×{int(shift_hours)}h cyclic)...")
+                    )
+                    ev = optimize_cyclic_shifts(
+                        owned_ops,
+                        config,
+                        shift_hours=shift_hours,
+                        num_shifts=num_shifts,
+                        focus=focus,
+                        drone_lmd_value=drone_val,
                     )
                     report = build_cyclic_text_report(
                         source, len(owned_ops), ev, config, focus=focus, drone_lmd_value=drone_val
@@ -1811,9 +1822,12 @@ class OptimizerApp(tk.Tk):
                     f"Min morale seen: {ev.min_morale_seen:.2f}/24.0"
                 )
 
-            self.notebook.add(self.shift_tabs[2], text="  Shift 3  ")
+            for idx in range(len(self.shift_tabs)):
+                if idx < ev.num_shifts:
+                    self.notebook.tab(self.shift_tabs[idx], state="normal", text=f"  Shift {idx + 1}  ")
+                else:
+                    self.notebook.hide(self.shift_tabs[idx])
             for idx, sh in enumerate(ev.shifts):
-                self.notebook.tab(self.shift_tabs[idx], text=f"  Shift {idx + 1}  ")
                 self.shift_headers[idx].set(
                     f"Shift {idx + 1} ({ev.shift_hours:.0f} hr | {sh.instant_value_per_hour:,.1f} value/hr)  —  {_token_line(sh)}"
                 )
@@ -1860,6 +1874,7 @@ class OptimizerApp(tk.Tk):
                 self.bottleneck_var.set(f"Shift A Fatigue Bottleneck(s):  {b_str}")
 
             self.notebook.hide(self.shift_tabs[2])
+            self.notebook.hide(self.shift_tabs[3])
             self.notebook.tab(self.shift_tabs[0], text="  Shift A  ")
             self.notebook.tab(self.shift_tabs[1], text="  Shift B  ")
 
@@ -2054,7 +2069,7 @@ def main() -> None:
         # Ensure full-base, cyclic optimizer, split optimizer, and profile store modules are bundled and importable
         if (
             optimize_two_shifts_stage2 is None
-            or optimize_cyclic_three_shifts is None
+            or optimize_cyclic_shifts is None
             or optimize_with_auto_factory_split is None
             or ProfileStore is None
         ):

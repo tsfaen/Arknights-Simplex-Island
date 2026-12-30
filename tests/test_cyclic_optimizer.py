@@ -1247,6 +1247,204 @@ class CyclicOptimizerTests(unittest.TestCase):
         self.assertEqual(off_names[1], ("Mulberry",))
         self.assertEqual(off_names[2], ("Whisperain",))
 
+    def test_4shift_exact_per_shift_morale_allows_alternating_wrwr_and_rejects_wwrr(self) -> None:
+        from src.cyclic_optimizer import (
+            _is_support_op_morale_feasible,
+            _solve_cyclic_milp_model,
+        )
+        from src.full_base_optimizer import _clean_full_base_context, _evaluate_team_candidate_full
+
+        # Direct recurrence checks on 4x12h (burn=13.2/shift, dorm_gain=24.0, max_morale=24.0)
+        self.assertTrue(_is_support_op_morale_feasible([13.2, None, 13.2, None], 24.0, 24.0))
+        self.assertFalse(_is_support_op_morale_feasible([13.2, 13.2, None, None], 24.0, 24.0))
+
+        cfg_4x12 = build_full_base_config(
+            self.base_config,
+            tp_levels=[],
+            gold_levels=[],
+            exp_levels=[3],
+            power_levels=[],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        cfg_4x12["morale"]["dorm_recovery_per_hour"] = 2.0
+        fac = cfg_4x12["facilities"]["factories"][0]
+        templates = _group_room_templates([fac])
+        reg = _evaluate_stage2_regime("m4", (), {}, (), (), [], 0, cfg_4x12)
+        ctx = _clean_full_base_context(cfg_4x12, reg.tokens)
+        op_hi = _make_op(self.db, "Vermeil", elite=1)
+        f1, f2, f3 = (_make_op(self.db, n, elite=0) for n in ("12F", "Yato", "Noir Corne"))
+        tc_hi = _evaluate_team_candidate_full(fac, (op_hi, f1, f2), ctx, cfg_4x12, 12.0)
+        tc_lo = _evaluate_team_candidate_full(fac, (f1, f2, f3), ctx, cfg_4x12, 12.0)
+
+        # Case 1: alternating W,R,W,R (S0 & S2) allows op_hi to work BOTH shifts (26.4 total burn > 24.0!)
+        sol_alt = _solve_cyclic_milp_model(
+            shift_hours=12.0,
+            templates=templates,
+            teams_by_t=[
+                {templates[0].key: [tc_hi]},
+                {templates[0].key: [tc_lo]},
+                {templates[0].key: [tc_hi]},
+                {templates[0].key: [tc_lo]},
+            ],
+            extras_by_t=[{} for _ in range(4)],
+            op_drains_by_t=[
+                {templates[0].key: {tc_hi.op_ids: (1.10, 0.0, 0.0)}},
+                {templates[0].key: {tc_lo.op_ids: (0.0, 0.0, 0.0)}},
+                {templates[0].key: {tc_hi.op_ids: (1.10, 0.0, 0.0)}},
+                {templates[0].key: {tc_lo.op_ids: (0.0, 0.0, 0.0)}},
+            ],
+            support_drains_by_t=[{} for _ in range(4)],
+            dorm_free_cap_by_t=[20, 20, 20, 20],
+            config=cfg_4x12,
+            regimes_by_t=[reg, reg, reg, reg],
+        )
+        self.assertIsNotNone(sol_alt)
+        self.assertIn(op_hi.char_id, {o.char_id for o in sol_alt[0][0][fac["id"]]})
+        self.assertIn(op_hi.char_id, {o.char_id for o in sol_alt[0][2][fac["id"]]})
+
+        # Case 2: consecutive W,W,R,R (S0 & S1) with 1.10/hr drain MUST be rejected
+        sol_con = _solve_cyclic_milp_model(
+            shift_hours=12.0,
+            templates=templates,
+            teams_by_t=[
+                {templates[0].key: [tc_hi]},
+                {templates[0].key: [tc_hi]},
+                {templates[0].key: [tc_lo]},
+                {templates[0].key: [tc_lo]},
+            ],
+            extras_by_t=[{} for _ in range(4)],
+            op_drains_by_t=[
+                {templates[0].key: {tc_hi.op_ids: (1.10, 0.0, 0.0)}},
+                {templates[0].key: {tc_hi.op_ids: (1.10, 0.0, 0.0)}},
+                {templates[0].key: {tc_lo.op_ids: (0.0, 0.0, 0.0)}},
+                {templates[0].key: {tc_lo.op_ids: (0.0, 0.0, 0.0)}},
+            ],
+            support_drains_by_t=[{} for _ in range(4)],
+            dorm_free_cap_by_t=[20, 20, 20, 20],
+            config=cfg_4x12,
+            regimes_by_t=[reg, reg, reg, reg],
+        )
+        self.assertIsNone(sol_con)
+
+    def test_4x6h_lv5_dorms_achieves_75pct_uptime_and_10cycle_feasible(self) -> None:
+        from src.cyclic_optimizer import (
+            _compute_support_steady_start_morale,
+            _pack_cyclic_period_assignment,
+            _solve_cyclic_milp_model,
+        )
+        from src.evaluator import compute_room_drains, evaluate_full_cyclic_schedule
+        from src.full_base_optimizer import _clean_full_base_context, _evaluate_team_candidate_full
+
+        starts = _compute_support_steady_start_morale([4.5, 4.5, 4.5, None], 21.0, 24.0)
+        self.assertIsNotNone(starts)
+        self.assertAlmostEqual(starts[0], 24.0)
+        self.assertAlmostEqual(starts[1], 19.5)
+        self.assertAlmostEqual(starts[2], 15.0)
+        self.assertAlmostEqual(starts[3], 10.5)
+
+        cfg_4x6 = build_full_base_config(
+            self.base_config,
+            tp_levels=[],
+            gold_levels=[],
+            exp_levels=[3],
+            power_levels=[],
+            dorm_levels=[5, 5, 5, 5],
+        )
+        cfg_4x6["morale"]["dorm_recovery_per_hour"] = 3.5
+        fac = cfg_4x6["facilities"]["factories"][0]
+        templates = _group_room_templates([fac])
+        reg = _evaluate_stage2_regime("m4_6h", (), {}, (), (), [], 0, cfg_4x6)
+        ctx = _clean_full_base_context(cfg_4x6, reg.tokens)
+        op_star = _make_op(self.db, "Vermeil", elite=1)
+        f1, f2, f3, f4, f5 = (
+            _make_op(self.db, n, elite=0)
+            for n in ("12F", "Yato", "Noir Corne", "Durin", "Rangers")
+        )
+        tc_star = _evaluate_team_candidate_full(fac, (op_star, f1, f2), ctx, cfg_4x6, 6.0)
+        tc_fill = _evaluate_team_candidate_full(fac, (f3, f4, f5), ctx, cfg_4x6, 6.0)
+        d_star, _ = compute_room_drains("MANUFACTURE", tc_star.operators, "F_EXP", cfg_4x6, base_ctx=ctx)
+        d_fill, _ = compute_room_drains("MANUFACTURE", tc_fill.operators, "F_EXP", cfg_4x6, base_ctx=ctx)
+
+        # Ensure tc_star strictly beats tc_fill and all ops can run 3/4 shifts (16.2 <= 21.0)
+        self.assertGreater(tc_star.exp_per_hour, tc_fill.exp_per_hour)
+        sol = _solve_cyclic_milp_model(
+            shift_hours=6.0,
+            templates=templates,
+            teams_by_t=[{templates[0].key: [tc_star, tc_fill]} for _ in range(4)],
+            extras_by_t=[{} for _ in range(4)],
+            op_drains_by_t=[
+                {
+                    templates[0].key: {
+                        tc_star.op_ids: d_star,
+                        tc_fill.op_ids: d_fill,
+                    }
+                }
+                for _ in range(4)
+            ],
+            support_drains_by_t=[{} for _ in range(4)],
+            dorm_free_cap_by_t=[20, 20, 20, 20],
+            config=cfg_4x6,
+            regimes_by_t=[reg, reg, reg, reg],
+        )
+        self.assertIsNotNone(sol)
+        prod_assigns, rest_by_t, sup_assigns = sol
+        worked_star = sum(
+            1 for t in range(4) if op_star.char_id in {o.char_id for o in prod_assigns[t][fac["id"]]}
+        )
+        self.assertEqual(worked_star, 3)
+
+        full_shifts = [
+            _pack_cyclic_period_assignment(
+                reg,
+                prod_assigns[t],
+                rest_by_t[t],
+                [op_star, f1, f2, f3, f4, f5],
+                cfg_4x6,
+                extra_support=sup_assigns[t],
+            )
+            for t in range(4)
+        ]
+        ev = evaluate_full_cyclic_schedule(full_shifts, shift_hours=6.0, config=cfg_4x6, sim_cycles=10)
+        self.assertEqual(ev.num_shifts, 4)
+        self.assertTrue(ev.steady_state_feasible, f"Violations: {ev.morale_violations}")
+
+    def test_4shift_milp_cache_key_preserves_directed_cyclic_order(self) -> None:
+        from src.cyclic_optimizer import _build_cyclic_milp_cache_key
+
+        cfg_4 = build_full_base_config(
+            self.base_config,
+            tp_levels=[],
+            gold_levels=[],
+            exp_levels=[3],
+            power_levels=[],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        fac = cfg_4["facilities"]["factories"][0]
+        templates = _group_room_templates([fac])
+        reg = _evaluate_stage2_regime("ck4", (), {}, (), (), [], 0, cfg_4)
+        quad = (reg, reg, reg, reg)
+        teams_by_t = [{templates[0].key: []} for _ in range(4)]
+        empty_4: list[list[Any]] = [[] for _ in range(4)]
+
+        sd_alt = [{"op_x": 1.10}, {}, {"op_x": 1.10}, {}]
+        sd_rot = [{}, {"op_x": 1.10}, {}, {"op_x": 1.10}]
+        sd_con = [{"op_x": 1.10}, {"op_x": 1.10}, {}, {}]
+
+        k_alt, _, _, _ = _build_cyclic_milp_cache_key(
+            quad, templates, teams_by_t, empty_4, empty_4, empty_4, empty_4,
+            sd_alt, [20, 20, 20, 20], 12.0, 24.0, 24.0,
+        )
+        k_rot, _, _, _ = _build_cyclic_milp_cache_key(
+            quad, templates, teams_by_t, empty_4, empty_4, empty_4, empty_4,
+            sd_rot, [20, 20, 20, 20], 12.0, 24.0, 24.0,
+        )
+        k_con, _, _, _ = _build_cyclic_milp_cache_key(
+            quad, templates, teams_by_t, empty_4, empty_4, empty_4, empty_4,
+            sd_con, [20, 20, 20, 20], 12.0, 24.0, 24.0,
+        )
+        self.assertEqual(k_alt, k_rot)
+        self.assertNotEqual(k_alt, k_con)
+
 
 if __name__ == "__main__":
     unittest.main()

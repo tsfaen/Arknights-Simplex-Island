@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import os
 from typing import Any
 
-from src.cyclic_optimizer import optimize_cyclic_three_shifts
+from src.cyclic_optimizer import CYCLIC_SCHEDULES, optimize_cyclic_shifts, parse_cyclic_schedule
 from src.evaluator import (
     FullCyclicEvaluation,
     FullShiftEvaluation,
@@ -415,7 +415,7 @@ def optimize_with_auto_factory_split(
     if len(candidates) <= limit:
         finalists = list(candidates)
     else:
-        screen_shift_hours = 8.0 if schedule == "3x8h" else 12.0
+        screen_shift_hours = CYCLIC_SCHEDULES[schedule][1] if schedule in CYCLIC_SCHEDULES else 12.0
         screen_regimes: list[CCPowerRegime] = []
         if scope == "full_base":
             if progress_cb is not None:
@@ -582,11 +582,12 @@ def optimize_with_auto_factory_split(
                 eval_cache=local_cache,
             )
         else:
-            shift_hours = 12.0 if schedule == "3x12h" else 8.0
-            ev = optimize_cyclic_three_shifts(
+            num_shifts, shift_hours = parse_cyclic_schedule(schedule)
+            ev = optimize_cyclic_shifts(
                 owned_ops,
                 cand_cfg,
                 shift_hours=shift_hours,
+                num_shifts=num_shifts,
                 focus=focus,
                 drone_lmd_value=drone_val,
                 eval_cache=local_cache,

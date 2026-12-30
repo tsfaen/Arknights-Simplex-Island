@@ -1,4 +1,4 @@
-"""Cyclic 3-shift full-base MILP optimizer with 20-slot Dormitory cap and 10-cycle verification."""
+"""Cyclic multi-shift full-base MILP optimizer with 20-slot Dormitory cap and 10-cycle verification."""
 
 from __future__ import annotations
 
@@ -113,6 +113,61 @@ _POWER_TENURE_BUFF_IDS: frozenset[str] = frozenset({
 })
 
 
+CYCLIC_SCHEDULES: dict[str, tuple[int, float]] = {
+    "3x12h": (3, 12.0),
+    "3x8h": (3, 8.0),
+    "4x6h": (4, 6.0),
+    "4x8h": (4, 8.0),
+    "4x12h": (4, 12.0),
+}
+
+
+def parse_cyclic_schedule(schedule: str) -> tuple[int, float]:
+    """Return (num_shifts, shift_hours) for a cyclic schedule name."""
+    if schedule not in CYCLIC_SCHEDULES:
+        raise ValueError(f"Unsupported cyclic schedule: {schedule!r}")
+    return CYCLIC_SCHEDULES[schedule]
+
+
+def _compute_support_steady_start_morale(
+    shift_burns: list[float | None],
+    dorm_gain: float,
+    max_morale: float,
+    num_cycles: int = 10,
+) -> list[float] | None:
+    """Simulate a fixed operator's cyclic morale trajectory (None = resting in Dorm).
+
+    Returns the steady-state starting morale before each shift if feasible across
+    num_cycles with zero depletion and no net downward drift; otherwise returns None.
+    """
+    n = len(shift_burns)
+    rest_count = sum(1 for b in shift_burns if b is None)
+    total_burn = sum(b for b in shift_burns if b is not None and b > 0.0)
+    if total_burn > 1e-9 and total_burn > rest_count * dorm_gain + 1e-6:
+        return None
+    m = max_morale
+    starts = [max_morale] * n
+    for _c in range(num_cycles):
+        for t in range(n):
+            b = shift_burns[t]
+            starts[t] = m
+            if b is None:
+                m = min(max_morale, m + dorm_gain)
+            else:
+                m -= b
+                if m < -1e-6:
+                    return None
+    return starts
+
+
+def _is_support_op_morale_feasible(
+    shift_burns: list[float | None],
+    dorm_gain: float,
+    max_morale: float,
+) -> bool:
+    return _compute_support_steady_start_morale(shift_burns, dorm_gain, max_morale) is not None
+
+
 def _op_continuity_weight(op: OwnedOperator, room_type: str) -> int:
     if room_type == "MANUFACTURE":
         if any(sk.buff_id in _FACTORY_TENURE_BUFF_IDS for sk in op.factory_skills):
@@ -173,6 +228,17 @@ def _align_cyclic_room_teams(
                 if sc > best_sc:
                     best_sc = sc
                     best_perms = [id_perm, p1, p2]
+    elif num_shifts == 4 and m <= 3:
+        best_sc = -1
+        for p1 in all_perms:
+            s01 = _pair_score(0, id_perm, 1, p1)
+            for p2 in all_perms:
+                s012 = s01 + _pair_score(1, p1, 2, p2)
+                for p3 in all_perms:
+                    sc = s012 + _pair_score(2, p2, 3, p3) + _pair_score(3, p3, 0, id_perm)
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_perms = [id_perm, p1, p2, p3]
     else:
         for t in range(1, num_shifts):
             prev_p = best_perms[t - 1]
@@ -514,9 +580,101 @@ def _ensure_single_office_alt(
     return off
 
 
+def _pick_staggered_power_n(
+    pool: list[OwnedOperator],
+    power_list: list[dict[str, Any]],
+    pa_main: dict[str, tuple[OwnedOperator, ...]],
+    exclude_by_t: list[set[str]],
+    is_immortal_cc: bool,
+    max_work: int = 2,
+) -> tuple[dict[str, tuple[OwnedOperator, ...]], ...]:
+    """Rotate Power Plant operators across N >= 4 periods respecting per-op shift limits."""
+    num_shifts = len(exclude_by_t)
+    num_pp = len(power_list)
+    if num_pp == 0:
+        return tuple({} for _ in range(num_shifts))
+
+    def _to_map(ops: list[OwnedOperator]) -> dict[str, tuple[OwnedOperator, ...]]:
+        return {
+            p_def["id"]: ((ops[i],) if i < len(ops) else ())
+            for i, p_def in enumerate(power_list)
+        }
+
+    def _ranked_drone(excl: set[str], no_bots: bool = False) -> list[OwnedOperator]:
+        return sorted(
+            (
+                op
+                for op in pool
+                if op.char_id not in excl and (not no_bots or op.name not in OPERATION_PLATFORM_NAMES)
+            ),
+            key=lambda o: (-_op_drone_score(o), _has_tf_skill(o), -o.rarity, o.name),
+        )
+
+    union_excl: set[str] = set().union(*exclude_by_t) if exclude_by_t else set()
+    main_ops = [op for p_def in power_list for op in pa_main.get(p_def["id"], ())]
+    eff_max_work = max(1, min(max_work, num_shifts - 1))
+
+    if is_immortal_cc:
+        needed = max(num_pp, int(math.ceil(num_pp * num_shifts / eff_max_work)))
+        drone_pool = _ranked_drone(union_excl)
+        if len(drone_pool) < num_pp:
+            drone_pool = _ranked_drone(set())
+        if len(drone_pool) >= needed and num_pp >= 1:
+            ring = drone_pool[:needed]
+            return tuple(
+                _to_map([ring[(t * num_pp + i) % needed] for i in range(num_pp)])
+                for t in range(num_shifts)
+            )
+        base_ops = drone_pool[:num_pp]
+        return tuple(
+            _to_map(base_ops if t < eff_max_work else []) for t in range(num_shifts)
+        )
+
+    use_cnt: dict[str, int] = {}
+    out_maps: list[dict[str, tuple[OwnedOperator, ...]]] = []
+    lancet = next((op for op in main_ops if op.name == "Lancet-2"), None)
+    greyy = next((op for op in pool if op.name == "Greyy the Lightningbearer"), None)
+    non_bot_pool = _ranked_drone(union_excl, no_bots=True)
+    if len(non_bot_pool) < num_pp * 2:
+        non_bot_pool = _ranked_drone(set(), no_bots=True)
+
+    for t in range(num_shifts):
+        picked: list[OwnedOperator] = []
+        used_t: set[str] = set()
+        if (
+            lancet is not None
+            and lancet.char_id not in exclude_by_t[t]
+            and use_cnt.get(lancet.char_id, 0) < eff_max_work
+        ):
+            picked.append(lancet)
+            used_t.add(lancet.char_id)
+            use_cnt[lancet.char_id] = use_cnt.get(lancet.char_id, 0) + 1
+        elif (
+            greyy is not None
+            and greyy.char_id not in exclude_by_t[t]
+            and use_cnt.get(greyy.char_id, 0) < eff_max_work
+        ):
+            picked.append(greyy)
+            used_t.add(greyy.char_id)
+            use_cnt[greyy.char_id] = use_cnt.get(greyy.char_id, 0) + 1
+
+        for cand in non_bot_pool:
+            if len(picked) >= num_pp:
+                break
+            if cand.char_id in exclude_by_t[t] or cand.char_id in used_t:
+                continue
+            if use_cnt.get(cand.char_id, 0) >= eff_max_work:
+                continue
+            picked.append(cand)
+            used_t.add(cand.char_id)
+            use_cnt[cand.char_id] = use_cnt.get(cand.char_id, 0) + 1
+        out_maps.append(_to_map(picked[:num_pp]))
+    return tuple(out_maps)
+
+
 def _backfill_cyclic_free_support(
     full_shifts: list[dict[str, tuple[OwnedOperator, ...]]],
-    triple: tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime],
+    triple: tuple[CCPowerRegime, ...],
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     *,
@@ -783,7 +941,7 @@ def _backfill_cyclic_cc(
     *,
     shift_hours: float,
     drone_lmd_value: float,
-    triple: tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime] | None = None,
+    triple: tuple[CCPowerRegime, ...] | None = None,
     extra_pinned_by_t: list[set[str]] | None = None,
 ) -> list[dict[str, tuple[OwnedOperator, ...]]]:
     """Backfill open Control Center slots with spare ops if strictly improving & 10-cycle safe."""
@@ -1011,17 +1169,18 @@ def _is_eunectes_power_bot(op: OwnedOperator) -> bool:
     )
 
 
-def _build_cyclic_support_triples(
+def _build_cyclic_support_schedules(
     reg_main: CCPowerRegime,
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     shift_hours: float,
+    num_shifts: int = 3,
     allow_immortal_cc_reuse: bool = True,
     max_dorm_holders: int | None = None,
     max_alt_variants: int | None = 2,
     flex_cc: bool = False,
-) -> list[tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime]]:
-    """Build 3-period support triples with atomic CC cores, synced Eunectes/Lancet-2, and rotated Office tokens."""
+) -> list[tuple[CCPowerRegime, ...]]:
+    """Build N-period support schedules with atomic CC cores, synced Eunectes/Lancet-2, and rotated Office tokens."""
     facs = config["facilities"]
     cc_def = facs.get("control_center")
     power_list = facs.get("power_plants", [])
@@ -1039,6 +1198,15 @@ def _build_cyclic_support_triples(
         + rec_slots
     )
     assumed_dorm_count = min(total_dorm_slots, max(0, len(owned_ops) - total_working_slots))
+
+    max_morale = float(config["morale"]["max_morale"])
+    dorm_rec = float(config["morale"]["dorm_recovery_per_hour"])
+    dorm_gain = dorm_rec * shift_hours
+    can_3_of_4 = (num_shifts >= 4) and (
+        3.0 * 0.75 * shift_hours <= min(max_morale, dorm_gain) + 1e-6
+    )
+    max_cc_work = 3 if can_3_of_4 else 2
+    max_off_work = max_cc_work
 
     demand = _owned_token_demand(owned_ops)
     all_dorm_holders = _discover_dorm_token_ops(owned_ops, demand=demand)
@@ -1078,25 +1246,23 @@ def _build_cyclic_support_triples(
         if op.char_id not in active_dorm_ids
     )
     core_main_ids = {op.char_id for op in core_main}
-    cc_triples: list[tuple[tuple[OwnedOperator, ...], tuple[OwnedOperator, ...], tuple[OwnedOperator, ...]]] = []
+    cc_schedules: list[tuple[tuple[OwnedOperator, ...], ...]] = []
 
-    def _complete_non_flex_triple(
-        c0_raw: tuple[OwnedOperator, ...],
-        c1_raw: tuple[OwnedOperator, ...],
-        c2_raw: tuple[OwnedOperator, ...],
-        fixed_flags: tuple[bool, bool, bool],
-    ) -> tuple[tuple[OwnedOperator, ...], tuple[OwnedOperator, ...], tuple[OwnedOperator, ...]]:
+    def _complete_non_flex_schedule(
+        raw_by_t: tuple[tuple[OwnedOperator, ...], ...],
+        fixed_flags: tuple[bool, ...],
+    ) -> tuple[tuple[OwnedOperator, ...], ...]:
         if flex_cc or cc_slots <= 0:
-            return (c0_raw, c1_raw, c2_raw)
-        out = [c0_raw, c1_raw, c2_raw]
+            return raw_by_t
+        out = list(raw_by_t)
         use_cnt: dict[str, int] = {}
         for c_t in out:
             for op in c_t:
                 use_cnt[op.char_id] = use_cnt.get(op.char_id, 0) + 1
-        for t in range(3):
+        for t in range(num_shifts):
             if fixed_flags[t] or len(out[t]) >= cc_slots:
                 continue
-            forb = set(active_dorm_ids) | {cid for cid, cnt in use_cnt.items() if cnt >= 2}
+            forb = set(active_dorm_ids) | {cid for cid, cnt in use_cnt.items() if cnt >= max_cc_work}
             # Allow ops already in out[t] so _complete_cc_with_globals keeps the core intact
             forb -= {op.char_id for op in out[t]}
             completed = _complete_cc_with_globals(
@@ -1107,10 +1273,10 @@ def _build_cyclic_support_triples(
             for op in completed:
                 if op.char_id not in old_ids:
                     use_cnt[op.char_id] = use_cnt.get(op.char_id, 0) + 1
-        return (out[0], out[1], out[2])
+        return tuple(out)
 
     if is_immortal:
-        cc_triples.append((cc_main, cc_main, cc_main))
+        cc_schedules.append(tuple(cc_main for _ in range(num_shifts)))
     else:
         cc_b_forbidden = core_main_ids | active_dorm_ids
         alt_regs = generate_stage2_regimes(
@@ -1148,26 +1314,21 @@ def _build_cyclic_support_triples(
                 if r_key < p_key:
                     best_by_cc_sig[cc_sig] = r
         alt_regs_dedup = sorted(best_by_cc_sig.values(), key=_alt_cc_rank)
-        seen_cc_sigs: set[tuple[frozenset[str], frozenset[str], frozenset[str]]] = set()
+        seen_cc_sigs: set[tuple[frozenset[str], ...]] = set()
 
-        def _emit_cc_triple(
-            c0_raw: tuple[OwnedOperator, ...],
-            c1_raw: tuple[OwnedOperator, ...],
-            c2_raw: tuple[OwnedOperator, ...],
-            fixed_flags: tuple[bool, bool, bool],
+        def _emit_cc_schedule(
+            raw_by_t: tuple[tuple[OwnedOperator, ...], ...],
+            fixed_flags: tuple[bool, ...],
         ) -> None:
-            c0, c1, c2 = _complete_non_flex_triple(c0_raw, c1_raw, c2_raw, fixed_flags)
-            sig = (
-                frozenset(o.char_id for o in c0),
-                frozenset(o.char_id for o in c1),
-                frozenset(o.char_id for o in c2),
-            )
+            completed = _complete_non_flex_schedule(raw_by_t, fixed_flags)
+            sig = tuple(frozenset(o.char_id for o in c_t) for c_t in completed)
             if sig not in seen_cc_sigs:
                 seen_cc_sigs.add(sig)
-                cc_triples.append((c0, c1, c2))
+                cc_schedules.append(completed)
 
+        main_needs_alt = (2.0 * reg_main.cc_max_drain * shift_hours) > (max_morale + 1e-6)
         for alt_r in alt_regs_dedup:
-            if max_alt_variants is not None and len(cc_triples) >= max(1, max_alt_variants):
+            if max_alt_variants is not None and len(cc_schedules) >= max(1, max_alt_variants):
                 break
             alt_fixed = _is_fixed_cc_regime(alt_r, allow_immortal_cc_reuse=allow_immortal_cc_reuse)
             alt_core = tuple(
@@ -1177,24 +1338,88 @@ def _build_cyclic_support_triples(
                 and op.char_id not in core_main_ids
                 and (has_lancet_owned or not _is_eunectes_power_bot(op))
             )
-            # Pattern A: Overlapping dual-shift alt (when both main & alt cores fit together on Shift 1)
-            if (
-                not main_fixed
-                and not alt_fixed
-                and len(alt_core) > 0
-                and len(core_main) + len(alt_core) <= cc_slots
-            ):
-                _emit_cc_triple(core_main, core_main + alt_core, alt_core, (False, False, False))
-                if max_alt_variants is not None and len(cc_triples) >= max(1, max_alt_variants):
-                    break
-            # Pattern B: Non-overlapping (main on S0+S1, alt on S2)
-            _emit_cc_triple(core_main, core_main, alt_core, (main_fixed, main_fixed, alt_fixed))
+            if num_shifts == 3:
+                # Pattern A: Overlapping dual-shift alt (when both main & alt cores fit together on Shift 1)
+                if (
+                    not main_fixed
+                    and not alt_fixed
+                    and len(alt_core) > 0
+                    and len(core_main) + len(alt_core) <= cc_slots
+                ):
+                    _emit_cc_schedule((core_main, core_main + alt_core, alt_core), (False, False, False))
+                    if max_alt_variants is not None and len(cc_schedules) >= max(1, max_alt_variants):
+                        break
+                # Pattern B: Non-overlapping (main on S0+S1, alt on S2)
+                _emit_cc_schedule((core_main, core_main, alt_core), (main_fixed, main_fixed, alt_fixed))
+            elif can_3_of_4:
+                # 75% CC uptime (3 of 4 shifts): Pattern A overlaps on shift 2; Pattern B gives main S0..S2
+                if (
+                    not main_fixed
+                    and not alt_fixed
+                    and len(alt_core) > 0
+                    and len(core_main) + len(alt_core) <= cc_slots
+                ):
+                    raw_a = tuple(
+                        (core_main if t < 2 else (core_main + alt_core if t == 2 else alt_core))
+                        for t in range(num_shifts)
+                    )
+                    _emit_cc_schedule(raw_a, tuple(False for _ in range(num_shifts)))
+                    if max_alt_variants is not None and len(cc_schedules) >= max(1, max_alt_variants):
+                        break
+                raw_b = tuple(
+                    (core_main if t < num_shifts - 1 else alt_core)
+                    for t in range(num_shifts)
+                )
+                fix_b = tuple(
+                    (main_fixed if t < num_shifts - 1 else alt_fixed)
+                    for t in range(num_shifts)
+                )
+                _emit_cc_schedule(raw_b, fix_b)
+            else:
+                alt_needs_alt = (2.0 * alt_r.cc_max_drain * shift_hours) > (max_morale + 1e-6)
+                if main_needs_alt or alt_needs_alt:
+                    # Alternating (W,R,W,R) for high-drain CC cores (e.g. 4x12h)
+                    raw_alt = tuple(
+                        (core_main if (t % 2 == 0) else alt_core)
+                        for t in range(num_shifts)
+                    )
+                    fix_alt = tuple(
+                        (main_fixed if (t % 2 == 0) else alt_fixed)
+                        for t in range(num_shifts)
+                    )
+                    _emit_cc_schedule(raw_alt, fix_alt)
+                else:
+                    # Consecutive blocks (main on first half, alt on second half)
+                    half = num_shifts // 2
+                    raw_con = tuple(
+                        (core_main if t < half else alt_core)
+                        for t in range(num_shifts)
+                    )
+                    fix_con = tuple(
+                        (main_fixed if t < half else alt_fixed)
+                        for t in range(num_shifts)
+                    )
+                    _emit_cc_schedule(raw_con, fix_con)
 
-        if not cc_triples:
-            _emit_cc_triple(core_main, core_main, (), (main_fixed, main_fixed, False))
-
-    max_morale = float(config["morale"]["max_morale"])
-    dorm_rec = float(config["morale"]["dorm_recovery_per_hour"])
+        if not cc_schedules:
+            if num_shifts == 3:
+                _emit_cc_schedule((core_main, core_main, ()), (main_fixed, main_fixed, False))
+            elif can_3_of_4:
+                _emit_cc_schedule(
+                    tuple((core_main if t < num_shifts - 1 else ()) for t in range(num_shifts)),
+                    tuple((main_fixed if t < num_shifts - 1 else False) for t in range(num_shifts)),
+                )
+            elif main_needs_alt:
+                _emit_cc_schedule(
+                    tuple((core_main if (t % 2 == 0) else ()) for t in range(num_shifts)),
+                    tuple((main_fixed if (t % 2 == 0) else False) for t in range(num_shifts)),
+                )
+            else:
+                half = num_shifts // 2
+                _emit_cc_schedule(
+                    tuple((core_main if t < half else ()) for t in range(num_shifts)),
+                    tuple((main_fixed if t < half else False) for t in range(num_shifts)),
+                )
 
     def _has_pudding_in_cc(cc_ops: tuple[OwnedOperator, ...]) -> bool:
         return any(
@@ -1314,16 +1539,15 @@ def _build_cyclic_support_triples(
                         kept_bots.append(bot)
         return out
 
-    triples_out: list[tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime]] = []
-    for v_idx, (cc_0, cc_1, cc_2) in enumerate(cc_triples):
-        cc_by_t = (cc_0, cc_1, cc_2)
+    schedules_out: list[tuple[CCPowerRegime, ...]] = []
+    for v_idx, cc_by_t in enumerate(cc_schedules):
         cc_ids_by_t = tuple({op.char_id for op in cc_t} for cc_t in cc_by_t)
 
-        # Unlocked per-shift Office token rotation matching each shift's CC archetype (<= 2 shifts/op)
-        off_by_t: list[tuple[OwnedOperator, ...]] = [(), (), ()]
+        # Unlocked per-shift Office token rotation matching each shift's CC archetype (<= max_off_work shifts/op)
+        off_by_t: list[tuple[OwnedOperator, ...]] = [() for _ in range(num_shifts)]
         if office_def and office_token_ops and not reg_main.is_clean_baseline:
             off_used: dict[str, int] = {}
-            for t in range(3):
+            for t in range(num_shifts):
                 has_sui_t = any(
                     parse_control_skill(sk).special_tag in _SUI_CC_TAGS
                     for op in cc_by_t[t]
@@ -1331,7 +1555,11 @@ def _build_cyclic_support_triples(
                 )
                 if has_sui_t and "mulberry_wp" in office_token_ops:
                     prim_tag = "mulberry_wp"
-                elif t in (0, 1) and reg_main.has_office_tag("bassline_sr") and "bassline_sr" in office_token_ops:
+                elif (
+                    t < num_shifts - 1
+                    and reg_main.has_office_tag("bassline_sr")
+                    and "bassline_sr" in office_token_ops
+                ):
                     prim_tag = "bassline_sr"
                 elif "whisperain_pi" in office_token_ops:
                     prim_tag = "whisperain_pi"
@@ -1349,55 +1577,62 @@ def _build_cyclic_support_triples(
                         order.append(fb_tag)
                 for tag in order:
                     cand_off = office_token_ops[tag]
-                    if off_used.get(cand_off.char_id, 0) >= 2:
+                    if off_used.get(cand_off.char_id, 0) >= max_off_work:
                         continue
                     if cand_off.char_id in cc_ids_by_t[t]:
                         continue
                     off_by_t[t] = (cand_off,)
                     off_used[cand_off.char_id] = off_used.get(cand_off.char_id, 0) + 1
                     break
-        off_0, off_1, off_2 = off_by_t
-        off_0_ids = {op.char_id for op in off_0}
-        off_1_ids = {op.char_id for op in off_1}
-        off_2_ids = {op.char_id for op in off_2}
+        off_ids_by_t = [{op.char_id for op in off_t} for off_t in off_by_t]
 
         # Reception: solved directly inside MILP (zero hardcoded Laios/Iana preference)
-        rec_0: tuple[OwnedOperator, ...] = ()
-        rec_1: tuple[OwnedOperator, ...] = ()
-        rec_2: tuple[OwnedOperator, ...] = ()
+        rec_by_t: list[tuple[OwnedOperator, ...]] = [() for _ in range(num_shifts)]
 
-        # Power: strictly sync Lancet-2 <-> Eunectes across all 3 shifts (max 2 shifts for Lancet-2)
-        p_excl_0 = cc_ids_by_t[0] | off_0_ids
-        p_excl_1 = cc_ids_by_t[1] | off_1_ids
-        p_excl_2 = cc_ids_by_t[2] | off_2_ids
-        raw_pa_0, raw_pa_1, raw_pa_2 = _pick_staggered_power(
-            work_pool, power_list, reg_main.power_assignments, p_excl_0, p_excl_1, p_excl_2, is_immortal
-        )
+        # Power: strictly sync Lancet-2 <-> Eunectes across all shifts (max max_cc_work shifts for Lancet-2)
+        p_excl_by_t = [cc_ids_by_t[t] | off_ids_by_t[t] for t in range(num_shifts)]
+        if num_shifts == 3:
+            raw_pa_by_t = _pick_staggered_power(
+                work_pool,
+                power_list,
+                reg_main.power_assignments,
+                p_excl_by_t[0],
+                p_excl_by_t[1],
+                p_excl_by_t[2],
+                is_immortal,
+            )
+        else:
+            raw_pa_by_t = _pick_staggered_power_n(
+                work_pool,
+                power_list,
+                reg_main.power_assignments,
+                p_excl_by_t,
+                is_immortal,
+                max_work=max_cc_work,
+            )
         lancet_used = 0
         pa_list: list[dict[str, tuple[OwnedOperator, ...]]] = []
-        for t, (raw_pa_t, cc_t, off_t) in enumerate(
-            ((raw_pa_0, cc_0, off_0), (raw_pa_1, cc_1, off_1), (raw_pa_2, cc_2, off_2))
-        ):
+        for t in range(num_shifts):
+            raw_pa_t = raw_pa_by_t[t]
+            cc_t = cc_by_t[t]
+            off_t = off_by_t[t]
             has_eun_t = any(_is_eunectes_power_bot(op) for op in cc_t)
-            allow_l = has_eun_t and (lancet_used < 2)
+            allow_l = has_eun_t and (lancet_used < max_cc_work)
             pa_t = _keep_token_power_only(raw_pa_t, cc_t, off_t, allow_lancet_t=allow_l)
             if any(op.name == "Lancet-2" for ops in pa_t.values() for op in ops):
                 lancet_used += 1
             pa_list.append(pa_t)
-        pa_0, pa_1, pa_2 = pa_list
 
         tag_suffix = "" if v_idx == 0 else f"_v{v_idx}"
         regs: list[CCPowerRegime] = []
-        for t, (cc_t, pa_t, off_t, rec_t) in enumerate(
-            ((cc_0, pa_0, off_0, rec_0), (cc_1, pa_1, off_1, rec_1), (cc_2, pa_2, off_2, rec_2))
-        ):
+        for t in range(num_shifts):
             regs.append(
                 _evaluate_stage2_regime(
                     f"{reg_main.name}{tag_suffix}_c{t}",
-                    cc_t,
-                    pa_t,
-                    off_t,
-                    rec_t,
+                    cc_by_t[t],
+                    pa_list[t],
+                    off_by_t[t],
+                    rec_by_t[t],
                     active_dorm,
                     assumed_dorm_count,
                     config,
@@ -1410,7 +1645,7 @@ def _build_cyclic_support_triples(
             and cc_def is not None
             and (not _is_fixed_cc_regime(regs[t], allow_immortal_cc_reuse=allow_immortal_cc_reuse))
             and len(regs[t].cc_ops) < cc_slots
-            for t in range(3)
+            for t in range(num_shifts)
         ]
 
         # Check whether any fixed support op burns too much morale for its assigned periods
@@ -1419,21 +1654,45 @@ def _build_cyclic_support_triples(
             _compute_regime_support_drains(
                 regs[t], config, shift_hours, effective_cc_count=(cc_slots if is_flex_by_t[t] else None)
             )
-            for t in range(3)
+            for t in range(num_shifts)
         ]
         all_sids = {cid for sd in s_drains for cid in sd}
-        overloaded_by_t: list[set[str]] = [set(), set(), set()]
+        overloaded_by_t: list[set[str]] = [set() for _ in range(num_shifts)]
         for cid in all_sids:
-            worked_t = [t for t in range(3) if cid in s_drains[t]]
-            total_burn = sum(shift_hours * s_drains[t][cid] for t in worked_t)
-            rest_periods = 3 - len(worked_t)
-            if total_burn > max_morale + 1e-6 or total_burn > rest_periods * dorm_rec * shift_hours + 1e-6:
-                if len(worked_t) >= 2:
-                    overloaded_by_t[worked_t[-1]].add(cid)
-                elif worked_t:
-                    overloaded_by_t[worked_t[0]].add(cid)
+            if num_shifts == 3:
+                worked_t = [t for t in range(3) if cid in s_drains[t]]
+                total_burn = sum(shift_hours * s_drains[t][cid] for t in worked_t)
+                rest_periods = 3 - len(worked_t)
+                if total_burn > max_morale + 1e-6 or total_burn > rest_periods * dorm_gain + 1e-6:
+                    if len(worked_t) >= 2:
+                        overloaded_by_t[worked_t[-1]].add(cid)
+                    elif worked_t:
+                        overloaded_by_t[worked_t[0]].add(cid)
+            else:
+                shift_burns: list[float | None] = [
+                    (shift_hours * s_drains[t][cid] if cid in s_drains[t] else None)
+                    for t in range(num_shifts)
+                ]
+                while not _is_support_op_morale_feasible(shift_burns, dorm_gain, max_morale):
+                    worked_t = [t for t in range(num_shifts) if shift_burns[t] is not None]
+                    if not worked_t:
+                        break
+                    worked_set = set(worked_t)
+                    drop_t = worked_t[-1]
+                    best_run_len = -1
+                    for tw in worked_t:
+                        run_len = 1
+                        cur = tw
+                        while ((cur - 1) % num_shifts) in worked_set and run_len < num_shifts:
+                            run_len += 1
+                            cur = (cur - 1) % num_shifts
+                        if run_len > best_run_len:
+                            best_run_len = run_len
+                            drop_t = tw
+                    overloaded_by_t[drop_t].add(cid)
+                    shift_burns[drop_t] = None
 
-        for t in range(3):
+        for t in range(num_shifts):
             drop_ids = overloaded_by_t[t]
             if not drop_ids:
                 continue
@@ -1481,7 +1740,7 @@ def _build_cyclic_support_triples(
                 has_lancet_t = any(
                     op.name == "Lancet-2" for ops in new_pa.values() for op in ops
                 )
-                max_one_shift_drain = min(max_morale, 2.0 * dorm_rec * shift_hours) / shift_hours
+                max_one_shift_drain = min(max_morale, (num_shifts - 1) * dorm_gain) / shift_hours
                 forbidden_pad = (
                     active_dorm_ids
                     | drop_ids
@@ -1500,15 +1759,15 @@ def _build_cyclic_support_triples(
                         continue
                     worked_other_cc = sum(
                         1
-                        for t2 in range(3)
+                        for t2 in range(num_shifts)
                         if t2 != t and op.char_id in {o.char_id for o in regs[t2].cc_ops}
                     )
-                    if worked_other_cc >= 2:
+                    if worked_other_cc >= max_cc_work:
                         continue
                     worked_other_all = sum(
-                        1 for t2 in range(3) if t2 != t and op.char_id in s_drains[t2]
+                        1 for t2 in range(num_shifts) if t2 != t and op.char_id in s_drains[t2]
                     )
-                    if worked_other_all >= 2:
+                    if worked_other_all >= max_cc_work:
                         continue
                     est_val = _estimate_cc_extra_value(list(new_cc), op, config, power_ops=new_pa)
                     pad_scored.append((-est_val, -_cc_sec_bonus(op), worked_other_all, op.name, op))
@@ -1533,15 +1792,24 @@ def _build_cyclic_support_triples(
                     cand_d = sd_try.get(cand.char_id, 0.0)
                     if cand_d > max_one_shift_drain + 1e-6:
                         continue
-                    trial_sd = [sd_try if i == t else s_drains[i] for i in range(3)]
+                    trial_sd = [sd_try if i == t else s_drains[i] for i in range(num_shifts)]
                     morale_ok = True
                     for cid_chk in {cid for sd in trial_sd for cid in sd}:
-                        wt = [i for i in range(3) if cid_chk in trial_sd[i]]
-                        burn = sum(shift_hours * trial_sd[i][cid_chk] for i in wt)
-                        rest_p = 3 - len(wt)
-                        if burn > max_morale + 1e-6 or burn > rest_p * dorm_rec * shift_hours + 1e-6:
-                            morale_ok = False
-                            break
+                        if num_shifts == 3:
+                            wt = [i for i in range(3) if cid_chk in trial_sd[i]]
+                            burn = sum(shift_hours * trial_sd[i][cid_chk] for i in wt)
+                            rest_p = 3 - len(wt)
+                            if burn > max_morale + 1e-6 or burn > rest_p * dorm_gain + 1e-6:
+                                morale_ok = False
+                                break
+                        else:
+                            s_burns_chk: list[float | None] = [
+                                (shift_hours * trial_sd[i][cid_chk] if cid_chk in trial_sd[i] else None)
+                                for i in range(num_shifts)
+                            ]
+                            if not _is_support_op_morale_feasible(s_burns_chk, dorm_gain, max_morale):
+                                morale_ok = False
+                                break
                     if not morale_ok:
                         continue
                     new_cc = trial_cc
@@ -1550,38 +1818,98 @@ def _build_cyclic_support_triples(
                     forbidden_pad.add(cand.char_id)
 
         # Pass-2 carry-over morale for consecutive support shifts (e.g., Dusk/Ling 12-morale threshold)
-        for t in range(3):
-            prev_t = (t - 1) % 3
-            start_m_t: dict[str, float] = {}
-            for cid in s_drains[t]:
-                if cid in s_drains[prev_t]:
-                    d_prev = s_drains[prev_t][cid]
-                    if d_prev > 1e-9:
-                        start_m_t[cid] = max(0.0, max_morale - shift_hours * d_prev)
-            if start_m_t:
-                rt = regs[t]
-                regs[t] = _evaluate_stage2_regime(
-                    rt.name,
-                    rt.cc_ops,
-                    rt.power_assignments,
-                    rt.office_ops,
-                    rt.reception_ops,
-                    active_dorm,
-                    assumed_dorm_count,
-                    config,
-                    duration_hours=shift_hours,
-                    op_start_morale=start_m_t,
-                )
-            if is_flex_by_t[t] and cc_def is not None:
-                # Match full cc_slots innate drain so team generation & op_drains match final packed CC
-                regs[t] = replace(
-                    regs[t],
-                    tokens=replace(regs[t].tokens, cc_innate_drain_mod=-0.05 * cc_slots),
-                )
+        if num_shifts == 3:
+            for t in range(3):
+                prev_t = (t - 1) % 3
+                start_m_t: dict[str, float] = {}
+                for cid in s_drains[t]:
+                    if cid in s_drains[prev_t]:
+                        d_prev = s_drains[prev_t][cid]
+                        if d_prev > 1e-9:
+                            start_m_t[cid] = max(0.0, max_morale - shift_hours * d_prev)
+                if start_m_t:
+                    rt = regs[t]
+                    regs[t] = _evaluate_stage2_regime(
+                        rt.name,
+                        rt.cc_ops,
+                        rt.power_assignments,
+                        rt.office_ops,
+                        rt.reception_ops,
+                        active_dorm,
+                        assumed_dorm_count,
+                        config,
+                        duration_hours=shift_hours,
+                        op_start_morale=start_m_t,
+                    )
+                if is_flex_by_t[t] and cc_def is not None:
+                    # Match full cc_slots innate drain so team generation & op_drains match final packed CC
+                    regs[t] = replace(
+                        regs[t],
+                        tokens=replace(regs[t].tokens, cc_innate_drain_mod=-0.05 * cc_slots),
+                    )
+        else:
+            starts_by_cid: dict[str, list[float]] = {}
+            for cid in {cid for sd in s_drains for cid in sd}:
+                s_burns_c: list[float | None] = [
+                    (shift_hours * s_drains[i][cid] if cid in s_drains[i] else None)
+                    for i in range(num_shifts)
+                ]
+                st = _compute_support_steady_start_morale(s_burns_c, dorm_gain, max_morale)
+                if st is not None:
+                    starts_by_cid[cid] = st
+            for t in range(num_shifts):
+                start_m_t = {
+                    cid: starts_by_cid[cid][t]
+                    for cid in s_drains[t]
+                    if cid in starts_by_cid and starts_by_cid[cid][t] < max_morale - 1e-6
+                }
+                if start_m_t:
+                    rt = regs[t]
+                    regs[t] = _evaluate_stage2_regime(
+                        rt.name,
+                        rt.cc_ops,
+                        rt.power_assignments,
+                        rt.office_ops,
+                        rt.reception_ops,
+                        active_dorm,
+                        assumed_dorm_count,
+                        config,
+                        duration_hours=shift_hours,
+                        op_start_morale=start_m_t,
+                    )
+                if is_flex_by_t[t] and cc_def is not None:
+                    regs[t] = replace(
+                        regs[t],
+                        tokens=replace(regs[t].tokens, cc_innate_drain_mod=-0.05 * cc_slots),
+                    )
 
-        triples_out.append((regs[0], regs[1], regs[2]))
+        schedules_out.append(tuple(regs))
 
-    return triples_out
+    return schedules_out
+
+
+def _build_cyclic_support_triples(
+    reg_main: CCPowerRegime,
+    owned_ops: list[OwnedOperator],
+    config: dict[str, Any],
+    shift_hours: float,
+    allow_immortal_cc_reuse: bool = True,
+    max_dorm_holders: int | None = None,
+    max_alt_variants: int | None = 2,
+    flex_cc: bool = False,
+) -> list[tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime]]:
+    """Build 3-period support triples (backward-compatible wrapper around _build_cyclic_support_schedules)."""
+    return _build_cyclic_support_schedules(
+        reg_main,
+        owned_ops,
+        config,
+        shift_hours=shift_hours,
+        num_shifts=3,
+        allow_immortal_cc_reuse=allow_immortal_cc_reuse,
+        max_dorm_holders=max_dorm_holders,
+        max_alt_variants=max_alt_variants,
+        flex_cc=flex_cc,
+    )  # type: ignore[return-value]
 
 
 def _build_cyclic_support_triple(
@@ -2404,10 +2732,12 @@ def _solve_cyclic_milp_model(
     for cid in active_cids:
         total_burn_terms: list[Any] = []
         total_rec_terms: list[Any] = []
+        burn_by_t: dict[int, Any] = {}
         dyn_burn_by_t: dict[int, Any] = {}
         for t in range(num_shifts):
             is_fixed = cid in support_drains_by_t[t]
             meta_t = flex_cc_meta.get(t)
+            t_burn_terms: list[Any] = []
             if is_fixed:
                 d_fix = round(support_drains_by_t[t][cid] * shift_hours, 6)
                 is_core_cc_flex = meta_t is not None and cid in meta_t["core_cc_ids"]
@@ -2490,14 +2820,14 @@ def _solve_cyclic_milp_model(
                     g_burn_t = solver.NumVar(0.0, max_morale, f"g_burn_{t}")
                     if raw_g_terms:
                         solver.Add(g_burn_t >= solver.Sum(raw_g_terms))
-                    total_burn_terms.append(g_burn_t)
+                    t_burn_terms.append(g_burn_t)
                     dyn_burn_by_t[t] = g_burn_t
                 elif is_core_cc_flex and meta_t is not None:
                     op_obj = cid_op_map[cid]
                     if meta_t["has_ling_reset"] and op_obj.group_id == "sui":
                         const_b = round(shift_hours * max(0.0, meta_t["base_drain"]), 6)
                         if const_b > 0:
-                            total_burn_terms.append(const_b)
+                            t_burn_terms.append(const_b)
                     else:
                         self_expr: Any = meta_t["core_self_mod"].get(cid, 0.0)
                         if (
@@ -2511,22 +2841,22 @@ def _solve_cyclic_milp_model(
                             c_burn_t
                             >= shift_hours * (meta_t["base_drain"] + self_expr + meta_t["cc_all_expr"])
                         )
-                        total_burn_terms.append(c_burn_t)
+                        t_burn_terms.append(c_burn_t)
                         dyn_burn_by_t[t] = c_burn_t
                 elif d_fix > 0:
-                    total_burn_terms.append(d_fix)
+                    t_burn_terms.append(d_fix)
             else:
                 r_var = rest_vars[(cid, t)]
                 total_rec_terms.append(dorm_gain_per_period * r_var)
                 for d_coeff, xv in op_drain_terms.get((cid, t), []):
                     if d_coeff > 0:
-                        total_burn_terms.append(d_coeff * xv)
+                        t_burn_terms.append(d_coeff * xv)
                 if meta_t is not None and cid in meta_t["flex_by_cid"]:
                     fc, v_fc = meta_t["flex_by_cid"][cid]
                     if meta_t["has_ling_reset"] and fc.is_sui:
                         const_fb = round(shift_hours * max(0.0, meta_t["base_drain"]), 6)
                         if const_fb > 0:
-                            total_burn_terms.append(const_fb * v_fc)
+                            t_burn_terms.append(const_fb * v_fc)
                     else:
                         self_mod = fc.self_drain_mod - (meta_t["civilight_rec"] if fc.is_amiya else 0.0)
                         m_fb = shift_hours * max(0.0, meta_t["base_drain"] + self_mod + meta_t["max_cc_all"])
@@ -2536,13 +2866,28 @@ def _solve_cyclic_milp_model(
                             >= shift_hours * (meta_t["base_drain"] + self_mod + meta_t["cc_all_expr"])
                             - m_fb * (1.0 - v_fc)
                         )
-                        total_burn_terms.append(f_burn)
+                        t_burn_terms.append(f_burn)
                         dyn_burn_by_t[t] = f_burn
+            if t_burn_terms:
+                total_burn_terms.extend(t_burn_terms)
+                burn_by_t[t] = t_burn_terms[0] if len(t_burn_terms) == 1 else solver.Sum(t_burn_terms)
 
         if total_burn_terms:
             burn_expr = solver.Sum(total_burn_terms)
             if total_rec_terms:
                 solver.Add(burn_expr <= solver.Sum(total_rec_terms))
+                if num_shifts >= 4:
+                    # Exact per-shift cyclic morale state trajectory (0 extra binaries)
+                    m_vars = [
+                        solver.NumVar(0.0, max_morale, f"m_{cid}_{t}")
+                        for t in range(num_shifts)
+                    ]
+                    for t in range(num_shifts):
+                        b_t = burn_by_t.get(t, 0.0)
+                        if t in burn_by_t:
+                            solver.Add(m_vars[t] >= b_t)
+                        rec_t = 0.0 if (cid in support_drains_by_t[t]) else dorm_gain_per_period * rest_vars[(cid, t)]
+                        solver.Add(m_vars[(t + 1) % num_shifts] <= m_vars[t] - b_t + rec_t)
                 for t_w in range(num_shifts):
                     other_r = [
                         rest_vars[(cid, t2)]
@@ -2578,7 +2923,8 @@ def _solve_cyclic_milp_model(
                                 solver.Add(solver.Sum(pos_w) == 0)
             else:
                 solver.Add(burn_expr <= 0.0)
-            solver.Add(burn_expr <= max_morale)
+            if num_shifts <= 3:
+                solver.Add(burn_expr <= max_morale)
 
     for t in range(num_shifts):
         if dorm_usage_by_t[t]:
@@ -2923,17 +3269,20 @@ _LOCKED_CROSS_ROOM_NAMES: frozenset[str] = frozenset({"Ines", "W", "Ulpianus", "
 
 def _pure_support_rest_pattern(
     cid: str,
-    perm: tuple[int, int, int],
+    perm: tuple[int, ...],
     support_drains_by_t: list[dict[str, float]],
     shift_hours: float,
     max_morale: float,
     dorm_gain_per_period: float,
-) -> tuple[tuple[int, ...], int] | None:
-    """Return canonical (worked_indices, required_rest_periods) for a pure support operator, or None if 0-drain."""
+) -> tuple[tuple[int, ...], Any] | None:
+    """Return canonical rest signature for a pure support operator, or None if 0-drain."""
     total_burn = sum(support_drains_by_t[p].get(cid, 0.0) * shift_hours for p in perm)
     if total_burn <= 1e-9:
         return None
     worked_idx = tuple(idx for idx, p in enumerate(perm) if cid in support_drains_by_t[p])
+    if len(perm) >= 4:
+        drain_tuple = tuple(round(support_drains_by_t[p].get(cid, -1.0), 4) for p in perm)
+        return (worked_idx, drain_tuple)
     if total_burn > max_morale + 1e-6:
         req_rest = 99
     else:
@@ -2946,7 +3295,7 @@ def _pure_support_rest_pattern(
 
 
 def _build_cyclic_milp_cache_key(
-    triple: tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime],
+    triple: tuple[CCPowerRegime, ...],
     templates: list[RoomTemplate],
     teams_by_t: list[dict[str, list[TeamCandidate]]],
     free_power_by_t: list[list[SupportPowerCand]],
@@ -2961,11 +3310,17 @@ def _build_cyclic_milp_cache_key(
     free_cc_by_t: list[list[FlexCCCand]] | None = None,
     free_cc_slots_by_t: list[int] | None = None,
     dorm_token_holders: list[OwnedOperator] | None = None,
-) -> tuple[tuple[Any, ...], tuple[int, int, int], set[str], list[str]]:
-    """Build a canonical 6-permutation cache key for an exact 3-period cyclic MILP subproblem."""
+) -> tuple[tuple[Any, ...], tuple[int, ...], set[str], list[str]]:
+    """Build a canonical cache key for an exact N-period cyclic MILP subproblem.
+
+    For N == 3, canonicalizes across all 6 permutations (all preserve triangle adjacency).
+    For N >= 4, canonicalizes ONLY across the N directed cyclic rotations so non-adjacent
+    morale patterns (e.g. W,R,W,R vs W,W,R,R) never collide.
+    """
+    num_shifts = len(triple)
     all_var_cids: set[str] = set()
     dorm_holder_ids = {op.char_id for op in (dorm_token_holders or [])}
-    for t in range(3):
+    for t in range(num_shifts):
         for tpl in templates:
             for tc in teams_by_t[t][tpl.key]:
                 all_var_cids.update(tc.op_ids)
@@ -2994,7 +3349,7 @@ def _build_cyclic_milp_cache_key(
 
     flex_core_cids = {
         op.char_id
-        for t in range(3)
+        for t in range(num_shifts)
         if free_cc_slots_by_t and free_cc_slots_by_t[t] > 0
         for op in triple[t].cc_ops
     }
@@ -3014,7 +3369,7 @@ def _build_cyclic_milp_cache_key(
 
     period_fp: list[tuple[Any, ...]] = []
     dorm_holder_fp = tuple(sorted(dorm_holder_ids))
-    for t in range(3):
+    for t in range(num_shifts):
         reg_t = triple[t]
         locked_cross = tuple(sorted(_collect_locked_stationed_names(reg_t) & _LOCKED_CROSS_ROOM_NAMES))
         has_gladiia = any(
@@ -3100,14 +3455,19 @@ def _build_cyclic_milp_cache_key(
     pure_sup_cids = sorted(all_support_cids - shared_cids)
 
     best_key: tuple[Any, ...] | None = None
-    best_perm: tuple[int, int, int] = (0, 1, 2)
-    for perm in permutations((0, 1, 2)):
+    best_perm: tuple[int, ...] = tuple(range(num_shifts))
+    cand_perms: list[tuple[int, ...]] = (
+        list(permutations((0, 1, 2)))
+        if num_shifts == 3
+        else [tuple((t + k) % num_shifts for t in range(num_shifts)) for k in range(num_shifts)]
+    )
+    for perm in cand_perms:
         p_fps = tuple(period_fp[p] for p in perm)
         shared_sup_fp = tuple(
             (cid, tuple(round(support_drains_by_t[p].get(cid, -1.0), 4) for p in perm))
             for cid in shared_sup_cids
         )
-        pure_sup_patterns: list[tuple[tuple[int, ...], int]] = []
+        pure_sup_patterns: list[tuple[tuple[int, ...], Any]] = []
         for cid in pure_sup_cids:
             pat = _pure_support_rest_pattern(
                 cid, perm, support_drains_by_t, shift_hours, max_morale, dorm_gain_per_period
@@ -3132,10 +3492,11 @@ def _resolve_worker_count(max_workers: int | None, task_count: int) -> int:
     return max(1, min(8, avail, task_count))
 
 
-def optimize_cyclic_three_shifts(
+def optimize_cyclic_shifts(
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     shift_hours: float = 12.0,
+    num_shifts: int = 3,
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
     allow_immortal_cc_reuse: bool = True,
@@ -3143,9 +3504,11 @@ def optimize_cyclic_three_shifts(
     eval_cache: dict[tuple[Any, ...], Any] | None = None,
     max_workers: int | None = None,
 ) -> FullCyclicEvaluation:
-    """Optimize a 3-period cyclic full-base schedule (e.g. 3x12h or 3x8h) with exact 20-slot Dorm cap."""
+    """Optimize an N-period cyclic full-base schedule (e.g. 3x12h, 3x8h, 4x6h, 4x8h, 4x12h) with exact Dorm cap."""
     if shift_hours <= 0:
         raise ValueError("shift_hours must be > 0.")
+    if num_shifts < 2:
+        raise ValueError("num_shifts must be >= 2.")
 
     effective_config = apply_focus_weights(config, focus)
     weights = effective_config["economics"]["weights"]
@@ -3599,12 +3962,16 @@ def optimize_cyclic_three_shifts(
     seen_triple_sigs: set[tuple[Any, ...]] = set()
     max_morale_cfg = float(effective_config["morale"]["max_morale"])
     dorm_gain_per_period_cfg = dorm_rec * shift_hours
+    can_3_of_4 = (num_shifts >= 4) and (
+        3.0 * 0.75 * shift_hours <= min(max_morale_cfg, dorm_gain_per_period_cfg) + 1e-6
+    )
+    max_cc_work = 3 if can_3_of_4 else 2
     collected_entries: list[
         tuple[
-            tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime],
+            tuple[CCPowerRegime, ...],
             list[dict[str, float]],
             tuple[Any, ...],
-            tuple[int, int, int],
+            tuple[int, ...],
             list[str],
         ]
     ] = []
@@ -3612,10 +3979,10 @@ def optimize_cyclic_three_shifts(
     milp_cache: dict[
         tuple[Any, ...],
         tuple[
-            tuple[int, int, int],
+            tuple[int, ...],
             list[dict[str, tuple[OwnedOperator, ...]]],
             list[set[str]],
-            dict[tuple[tuple[int, ...], int], list[tuple[int, ...]]],
+            dict[tuple[tuple[int, ...], Any], list[tuple[int, ...]]],
             list[dict[str, tuple[OwnedOperator, ...]]],
         ]
         | None,
@@ -3624,11 +3991,12 @@ def optimize_cyclic_three_shifts(
     for reg_idx, reg_main in enumerate(shortlist):
         target_k = 2 if reg_idx < 2 else 1
         # Dynamic per-shift Dorm token holders eliminate the 3x holder_cap outer loop!
-        triples = _build_cyclic_support_triples(
+        triples = _build_cyclic_support_schedules(
             reg_main,
             owned_ops,
             effective_config,
             shift_hours=shift_hours,
+            num_shifts=num_shifts,
             allow_immortal_cc_reuse=allow_immortal_cc_reuse,
             max_dorm_holders=0,
             max_alt_variants=None,
@@ -3636,7 +4004,7 @@ def optimize_cyclic_three_shifts(
         )
         feasible_entries: list[
             tuple[
-                tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime],
+                tuple[CCPowerRegime, ...],
                 tuple[Any, ...],
                 list[dict[str, float]],
                 list[int],
@@ -3680,18 +4048,40 @@ def optimize_cyclic_three_shifts(
 
             # Fast pre-MILP Dorm-slot pigeonhole feasibility check (fixed support + prod only)
             all_sids = {cid for sd in support_drains_by_t for cid in sd}
-            forced_support_rest = [0, 0, 0]
+            forced_support_rest = [0] * num_shifts
             flex_support_rest = 0
+            sup_impossible = False
             for cid in all_sids:
-                worked_t = [t for t in range(3) if cid in support_drains_by_t[t]]
+                worked_t = [t for t in range(num_shifts) if cid in support_drains_by_t[t]]
                 total_burn = sum(shift_hours * support_drains_by_t[t][cid] for t in worked_t)
-                if len(worked_t) == 2 and total_burn > 1e-9:
-                    off_t = 3 - worked_t[0] - worked_t[1]
-                    forced_support_rest[off_t] += 1
-                elif len(worked_t) == 1 and total_burn > 1e-9:
-                    flex_support_rest += 1
+                if num_shifts == 3:
+                    if len(worked_t) == 2 and total_burn > 1e-9:
+                        off_t = 3 - worked_t[0] - worked_t[1]
+                        forced_support_rest[off_t] += 1
+                    elif len(worked_t) == 1 and total_burn > 1e-9:
+                        flex_support_rest += 1
+                elif total_burn > 1e-9:
+                    rest_t = [t for t in range(num_shifts) if t not in worked_t]
+                    if not rest_t:
+                        sup_impossible = True
+                        break
+                    req_rest = (
+                        int(math.ceil((total_burn - 1e-9) / dorm_gain_per_period_cfg))
+                        if dorm_gain_per_period_cfg > 1e-9
+                        else 99
+                    )
+                    if req_rest > len(rest_t):
+                        sup_impossible = True
+                        break
+                    if len(rest_t) == 1 or req_rest == len(rest_t):
+                        for rt_i in rest_t:
+                            forced_support_rest[rt_i] += 1
+                    else:
+                        flex_support_rest += req_rest
+            if sup_impossible:
+                continue
 
-            free_after_forced = [dorm_free_cap_by_t[t] - forced_support_rest[t] for t in range(3)]
+            free_after_forced = [dorm_free_cap_by_t[t] - forced_support_rest[t] for t in range(num_shifts)]
             if any(f < 0 for f in free_after_forced):
                 continue
             tp_max_slots = max(
@@ -3703,7 +4093,14 @@ def optimize_cyclic_three_shifts(
             )
             solo_tp_rest_savings = max(0, tp_max_slots - 1) if has_solo_tp_op else 0
             eff_prod_slots = min(prod_slots, len(owned_ops))
-            min_prod_rest_needed = max(0, int(math.ceil(1.5 * eff_prod_slots)) - solo_tp_rest_savings)
+            if num_shifts == 3:
+                min_prod_rest_needed = max(0, int(math.ceil(1.5 * eff_prod_slots)) - solo_tp_rest_savings)
+            else:
+                # Conservative lossless bound: at most (num_shifts - 1) shifts worked per production op
+                min_prod_rest_needed = max(
+                    0,
+                    int(math.ceil(eff_prod_slots * num_shifts / (num_shifts - 1))) - solo_tp_rest_savings,
+                )
             if (
                 eff_prod_slots > 0
                 and dorm_rec * shift_hours > 1e-9
@@ -3714,16 +4111,16 @@ def optimize_cyclic_three_shifts(
 
         if len(feasible_entries) > target_k:
             _prewarm_single_period_scores(
-                [r for entry in feasible_entries for r in (entry[0][1], entry[0][2])]
+                [r for entry in feasible_entries for r in entry[0][1:]]
             )
             scored_entries = [
-                (_score_single_period_fast(entry[0][1]) + _score_single_period_fast(entry[0][2]), entry)
+                (sum(_score_single_period_fast(r) for r in entry[0][1:]), entry)
                 for entry in feasible_entries
             ]
             scored_entries.sort(key=lambda x: -x[0])
             selected_entries: list[
                 tuple[
-                    tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime],
+                    tuple[CCPowerRegime, ...],
                     tuple[Any, ...],
                     list[dict[str, float]],
                     list[int],
@@ -3734,9 +4131,8 @@ def optimize_cyclic_three_shifts(
             for _sc_e, entry in scored_entries:
                 if len(selected_entries) >= target_k:
                     break
-                cc_pair_sig = (
-                    _cc_only_token_signature(_complete_for_preview(entry[0][1])),
-                    _cc_only_token_signature(_complete_for_preview(entry[0][2])),
+                cc_pair_sig = tuple(
+                    _cc_only_token_signature(_complete_for_preview(r)) for r in entry[0][1:]
                 )
                 if cc_pair_sig not in seen_alt_cc:
                     seen_alt_cc.add(cc_pair_sig)
@@ -3758,11 +4154,11 @@ def optimize_cyclic_three_shifts(
             seen_triple_sigs.add(tsig)
 
             triple_list = list(triple)
-            free_cc_by_t: list[list[FlexCCCand]] = [[], [], []]
-            free_cc_slots_by_t: list[int] = [0, 0, 0]
+            free_cc_by_t: list[list[FlexCCCand]] = [[] for _ in range(num_shifts)]
+            free_cc_slots_by_t: list[int] = [0] * num_shifts
             can_try_flex = cc_def_cfg is not None and len(owned_ops) >= total_working_slots
             if can_try_flex:
-                for t in range(3):
+                for t in range(num_shifts):
                     reg_t = triple_list[t]
                     if (
                         len(reg_t.cc_ops) < cc_slots_cfg
@@ -3773,22 +4169,22 @@ def optimize_cyclic_three_shifts(
                         free_cc_slots_by_t[t] = free_slots
                         free_cc_by_t[t] = fc_list
 
-            # Exact pigeonhole check: Flex CC equality needs enough operator-shifts (<= 2 shifts/op)
+            # Exact pigeonhole check: Flex CC equality needs enough operator-shifts (<= max_cc_work shifts/op)
             flex_union_ids = {fc.op.char_id for lst in free_cc_by_t for fc in lst}
             flex_feasible = (
                 can_try_flex
-                and all(len(free_cc_by_t[t]) >= free_cc_slots_by_t[t] for t in range(3))
-                and (2 * len(flex_union_ids) >= sum(free_cc_slots_by_t))
+                and all(len(free_cc_by_t[t]) >= free_cc_slots_by_t[t] for t in range(num_shifts))
+                and (max_cc_work * len(flex_union_ids) >= sum(free_cc_slots_by_t))
             )
             if not flex_feasible and cc_def_cfg is not None:
-                # Tiny-roster fallback: stagger non-flex CC completion across shifts (<= 2 shifts/op)
-                free_cc_by_t = [[], [], []]
-                free_cc_slots_by_t = [0, 0, 0]
+                # Tiny-roster fallback: stagger non-flex CC completion across shifts (<= max_cc_work shifts/op)
+                free_cc_by_t = [[] for _ in range(num_shifts)]
+                free_cc_slots_by_t = [0] * num_shifts
                 cc_use_cnt: dict[str, int] = {}
                 for reg_t in triple_list:
                     for o in reg_t.cc_ops:
                         cc_use_cnt[o.char_id] = cc_use_cnt.get(o.char_id, 0) + 1
-                for t in range(3):
+                for t in range(num_shifts):
                     reg_t = triple_list[t]
                     if (
                         len(reg_t.cc_ops) >= cc_slots_cfg
@@ -3801,7 +4197,7 @@ def optimize_cyclic_three_shifts(
                         | {o.char_id for o in reg_t.office_ops}
                         | {o.char_id for o in reg_t.reception_ops}
                         | {o.char_id for ops in reg_t.dorm_token_ops.values() for o in ops}
-                        | {cid for cid, cnt in cc_use_cnt.items() if cnt >= 2 and cid not in old_ids}
+                        | {cid for cid, cnt in cc_use_cnt.items() if cnt >= max_cc_work and cid not in old_ids}
                     )
                     comp_cc = _complete_cc_with_globals(
                         list(reg_t.cc_ops), owned_ops, cc_slots_cfg, forb, effective_config,
@@ -3824,7 +4220,7 @@ def optimize_cyclic_three_shifts(
                     support_drains_by_t[t] = _compute_regime_support_drains(
                         triple_list[t], effective_config, shift_hours
                     )
-            triple_final = (triple_list[0], triple_list[1], triple_list[2])
+            triple_final = tuple(triple_list)
 
             teams_by_t: list[dict[str, list[TeamCandidate]]] = []
             extras_by_t: list[dict[str, dict[frozenset[str], Stage2TeamExtras]]] = []
@@ -3905,15 +4301,17 @@ def optimize_cyclic_three_shifts(
                 }
 
     # Phase B: solve all unique cyclic MILPs (in parallel across CPU cores when workers > 1)
+    milp_time_limit_ms = 45000 if num_shifts >= 4 else 30000
+
     def _run_unique_task(
         item: tuple[tuple[Any, ...], dict[str, Any]],
     ) -> tuple[
         tuple[Any, ...],
         tuple[
-            tuple[int, int, int],
+            tuple[int, ...],
             list[dict[str, tuple[OwnedOperator, ...]]],
             list[set[str]],
-            dict[tuple[tuple[int, ...], int], list[tuple[int, ...]]],
+            dict[tuple[tuple[int, ...], Any], list[tuple[int, ...]]],
             list[dict[str, tuple[OwnedOperator, ...]]],
         ]
         | None,
@@ -3928,7 +4326,7 @@ def optimize_cyclic_three_shifts(
             support_drains_by_t=task["support_drains_by_t"],
             dorm_free_cap_by_t=task["dorm_free_cap_by_t"],
             config=effective_config,
-            time_limit_ms=30000,
+            time_limit_ms=milp_time_limit_ms,
             free_power_by_t=task["free_power_by_t"],
             free_power_slots_by_t=task["free_power_slots_by_t"],
             free_office_by_t=task["free_office_by_t"],
@@ -3947,7 +4345,7 @@ def optimize_cyclic_three_shifts(
         t_pure = task["pure_sup_cids"]
         t_sup_drains = task["support_drains_by_t"]
         c_rest_shared = [r & t_shared for r in rest_by_t]
-        c_pure_rest_by_pat: dict[tuple[tuple[int, ...], int], list[tuple[int, ...]]] = {}
+        c_pure_rest_by_pat: dict[tuple[tuple[int, ...], Any], list[tuple[int, ...]]] = {}
         for cid in t_pure:
             pat = _pure_support_rest_pattern(
                 cid,
@@ -3959,7 +4357,7 @@ def optimize_cyclic_three_shifts(
             )
             if pat is None:
                 continue
-            rest_idx_tuple = tuple(i for i in range(3) if cid in rest_by_t[t_perm[i]])
+            rest_idx_tuple = tuple(i for i in range(num_shifts) if cid in rest_by_t[t_perm[i]])
             c_pure_rest_by_pat.setdefault(pat, []).append(rest_idx_tuple)
         return (
             m_key,
@@ -3989,11 +4387,11 @@ def optimize_cyclic_three_shifts(
         if cached_milp is None:
             continue
         cached_perm, c_prod, c_rest_shared, c_pure_rest_by_pat, c_sup = cached_milp
-        src_to_dst = {cached_perm[i]: m_perm[i] for i in range(3)}
-        prod_assigns = [{} for _ in range(3)]
-        sup_assigns = [{} for _ in range(3)]
-        rest_by_t = [set() for _ in range(3)]
-        for t_src in range(3):
+        src_to_dst = {cached_perm[i]: m_perm[i] for i in range(num_shifts)}
+        prod_assigns = [{} for _ in range(num_shifts)]
+        sup_assigns = [{} for _ in range(num_shifts)]
+        rest_by_t = [set() for _ in range(num_shifts)]
+        for t_src in range(num_shifts):
             t_dst = src_to_dst[t_src]
             prod_assigns[t_dst] = dict(c_prod[t_src])
             sup_assigns[t_dst] = dict(c_sup[t_src])
@@ -4015,13 +4413,13 @@ def optimize_cyclic_three_shifts(
                 rest_by_t[m_perm[r_idx]].add(cid)
 
         full_shifts: list[dict[str, tuple[OwnedOperator, ...]]] = []
-        for t in range(3):
+        for t in range(num_shifts):
             reg_t = triple[t]
             prod_t = prod_assigns[t]
             sup_t = sup_assigns[t]
             other_work_ids = {
                 op.char_id
-                for t2 in range(3)
+                for t2 in range(num_shifts)
                 if t2 != t
                 for d_map in (prod_assigns[t2], sup_assigns[t2])
                 for ops in d_map.values()
@@ -4046,7 +4444,7 @@ def optimize_cyclic_three_shifts(
             )
             full_shifts.append(packed_t)
 
-        extra_pinned_by_t = [rest_by_t[t] & dorm_tok_holder_ids for t in range(3)]
+        extra_pinned_by_t = [rest_by_t[t] & dorm_tok_holder_ids for t in range(num_shifts)]
         full_shifts = _backfill_cyclic_free_support(
             full_shifts,
             triple,
@@ -4081,10 +4479,36 @@ def optimize_cyclic_three_shifts(
     if best_eval is None:
         empty = {f["id"]: () for f in facilities_ordered}
         return evaluate_full_cyclic_schedule(
-            [empty, empty, empty],
+            [dict(empty) for _ in range(num_shifts)],
             shift_hours=shift_hours,
             config=effective_config,
             drone_lmd_value=drone_lmd_value,
             sim_cycles=10,
         )
     return best_eval
+
+
+def optimize_cyclic_three_shifts(
+    owned_ops: list[OwnedOperator],
+    config: dict[str, Any],
+    shift_hours: float = 12.0,
+    focus: str = "parity",
+    drone_lmd_value: float = 0.0,
+    allow_immortal_cc_reuse: bool = True,
+    max_regimes: int | None = None,
+    eval_cache: dict[tuple[Any, ...], Any] | None = None,
+    max_workers: int | None = None,
+) -> FullCyclicEvaluation:
+    """Optimize a 3-period cyclic full-base schedule (backward-compatible wrapper around optimize_cyclic_shifts)."""
+    return optimize_cyclic_shifts(
+        owned_ops,
+        config,
+        shift_hours=shift_hours,
+        num_shifts=3,
+        focus=focus,
+        drone_lmd_value=drone_lmd_value,
+        allow_immortal_cc_reuse=allow_immortal_cc_reuse,
+        max_regimes=max_regimes,
+        eval_cache=eval_cache,
+        max_workers=max_workers,
+    )

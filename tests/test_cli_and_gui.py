@@ -163,7 +163,9 @@ class CliAndGuiHelperTests(unittest.TestCase):
 
     def test_gui_pure_helpers_and_reports(self) -> None:
         self.assertEqual(gui_app.SCHEDULE_CHOICES[0][1:], ("full_base", "3x12h"))
-        self.assertEqual(len(gui_app.SCHEDULE_CHOICES), 4)
+        self.assertEqual(len(gui_app.SCHEDULE_CHOICES), 7)
+        sched_keys = {s for _, _, s in gui_app.SCHEDULE_CHOICES}
+        self.assertTrue({"4x6h", "4x8h", "4x12h"}.issubset(sched_keys))
         self.assertEqual(gui_app.FOCUS_OPTIONS[0][1], "parity")
 
         url, needs_conv = gui_app.normalize_krooster_input("sample_user")
@@ -420,6 +422,68 @@ class CliAndGuiHelperTests(unittest.TestCase):
             explore_lv2_tp_variants=True,
         )
         self.assertIn("lv2_tp_variants=on", rep)
+
+    def test_cli_4shift_schedule_and_auto_split(self) -> None:
+        from src.split_optimizer import optimize_with_auto_factory_split
+
+        out_4x6 = self.tmp_path / "fb_4x6h.json"
+        rc = optimize_base.main(
+            [
+                "--roster",
+                str(self.roster_csv),
+                "--scope",
+                "full_base",
+                "--schedule",
+                "4x6h",
+                "--tp-levels",
+                "2",
+                "--gold-levels",
+                "2",
+                "--exp-levels",
+                "2",
+                "--power-levels",
+                "3",
+                "--dorm-levels",
+                "5,5,5,5",
+                "--output",
+                str(out_4x6),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        data = json.loads(out_4x6.read_text(encoding="utf-8"))
+        self.assertEqual(data["schedule"], "4x6h")
+        self.assertEqual(len(data["shifts"]), 4)
+        self.assertTrue(data["timing"]["steady_state_feasible"])
+
+        with self.assertRaises(SystemExit) as cm:
+            optimize_base.main(
+                [
+                    "--roster",
+                    str(self.roster_csv),
+                    "--scope",
+                    "tp_factory",
+                    "--schedule",
+                    "4x8h",
+                ]
+            )
+        self.assertNotEqual(cm.exception.code, 0)
+
+        cfg_4 = build_full_base_config(
+            self.base_config, [2], [2], [2], power_levels=[3], dorm_levels=[5, 5, 5, 5]
+        )
+        cfg_4["morale"]["dorm_recovery_per_hour"] = 3.5
+        sp_res = optimize_with_auto_factory_split(
+            self.owned_ops,
+            cfg_4,
+            scope="full_base",
+            schedule="4x6h",
+            max_full_solves=1,
+            max_workers=1,
+        )
+        self.assertEqual(sp_res.evaluation.num_shifts, 4)
+        rep = gui_app.build_cyclic_text_report("test", len(self.owned_ops), sp_res.evaluation, sp_res.config)
+        self.assertIn("schedule=4x6h", rep)
+        self.assertIn("Shift 4", rep)
 
 
 if __name__ == "__main__":
