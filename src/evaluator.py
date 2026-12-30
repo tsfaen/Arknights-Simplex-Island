@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,6 +13,7 @@ from src.skills import (
     DORM_RECOVERY_BY_LEVEL,
     DURIN_OPERATOR_NAMES,
     FACTORY_CAPACITY_MODS,
+    HOUEI_HUNTING_SQUAD_NAMES,
     KNIGHT_OPERATOR_NAMES,
     METALWORK_BUFF_IDS,
     OPERATION_PLATFORM_NAMES,
@@ -45,6 +47,13 @@ from src.skills import (
 FACTORY_GOLD_ITEM_WEIGHT: int = 2
 FACTORY_EXP_ITEM_WEIGHT: dict[int, int] = {1: 2, 2: 3, 3: 5}
 FACTORY_EXP_ITEM_VALUE: dict[int, float] = {1: 200.0, 2: 400.0, 3: 1000.0}
+
+
+def _avg_token_fn(tok: BaseTokens, fn: Callable[[int, int], float]) -> float:
+    """Evaluate a (worldly_plight, perception_info) function time-averaged across Ling/Dusk crossings."""
+    if not tok.token_segments:
+        return fn(tok.worldly_plight, tok.perception_info)
+    return sum(w * fn(wp, pi) for w, wp, pi in tok.token_segments)
 
 
 @dataclass(frozen=True)
@@ -126,6 +135,30 @@ class FullShiftEvaluation:
 
 
 @dataclass(frozen=True)
+class DroneTargetSlice:
+    """Single target room's share of allocated Power Plant drones."""
+
+    target: str
+    share_pct: float
+    drones_per_hour: float
+    output_per_day: float
+    output_unit: str
+
+
+@dataclass(frozen=True)
+class DroneAllocationResult:
+    """Exact cross-shift drone allocation outcome and per-resource daily/hourly deltas."""
+
+    bonus_per_hour: float = 0.0
+    target_summary: str = ""
+    drone_lmd_per_hour: float = 0.0
+    drone_gold_produced_per_hour: float = 0.0
+    drone_gold_consumed_per_hour: float = 0.0
+    drone_exp_per_hour: float = 0.0
+    allocations: tuple[DroneTargetSlice, ...] = ()
+
+
+@dataclass(frozen=True)
 class FullTwoShiftEvaluation:
     """Full Shift A + Shift B cycle simulation across all modeled base facilities."""
 
@@ -150,6 +183,11 @@ class FullTwoShiftEvaluation:
     dorm_capacity: int = 0
     drone_bonus_per_hour: float = 0.0
     drone_target_summary: str = ""
+    drone_lmd_per_hour: float = 0.0
+    drone_gold_produced_per_hour: float = 0.0
+    drone_gold_consumed_per_hour: float = 0.0
+    drone_exp_per_hour: float = 0.0
+    drone_allocations: tuple[DroneTargetSlice, ...] = ()
 
     @property
     def peak_draining_ops(self) -> int:
@@ -162,6 +200,26 @@ class FullTwoShiftEvaluation:
     @property
     def fully_sustainable(self) -> bool:
         return self.steady_state_feasible and self.dorm_capacity_feasible
+
+    @property
+    def total_trading_lmd_per_hour(self) -> float:
+        return self.avg_trading_lmd_per_hour + self.drone_lmd_per_hour
+
+    @property
+    def total_gold_produced_per_hour(self) -> float:
+        return self.avg_gold_produced_per_hour + self.drone_gold_produced_per_hour
+
+    @property
+    def total_gold_consumed_per_hour(self) -> float:
+        return self.avg_gold_consumed_per_hour + self.drone_gold_consumed_per_hour
+
+    @property
+    def total_net_gold_per_hour(self) -> float:
+        return self.total_gold_produced_per_hour - self.total_gold_consumed_per_hour
+
+    @property
+    def total_exp_per_hour(self) -> float:
+        return self.avg_exp_per_hour + self.drone_exp_per_hour
 
 
 @dataclass(frozen=True)
@@ -187,6 +245,31 @@ class FullCyclicEvaluation:
     objective_per_hour: float
     drone_bonus_per_hour: float = 0.0
     drone_target_summary: str = ""
+    drone_lmd_per_hour: float = 0.0
+    drone_gold_produced_per_hour: float = 0.0
+    drone_gold_consumed_per_hour: float = 0.0
+    drone_exp_per_hour: float = 0.0
+    drone_allocations: tuple[DroneTargetSlice, ...] = ()
+
+    @property
+    def total_trading_lmd_per_hour(self) -> float:
+        return self.avg_trading_lmd_per_hour + self.drone_lmd_per_hour
+
+    @property
+    def total_gold_produced_per_hour(self) -> float:
+        return self.avg_gold_produced_per_hour + self.drone_gold_produced_per_hour
+
+    @property
+    def total_gold_consumed_per_hour(self) -> float:
+        return self.avg_gold_consumed_per_hour + self.drone_gold_consumed_per_hour
+
+    @property
+    def total_net_gold_per_hour(self) -> float:
+        return self.total_gold_produced_per_hour - self.total_gold_consumed_per_hour
+
+    @property
+    def total_exp_per_hour(self) -> float:
+        return self.avg_exp_per_hour + self.drone_exp_per_hour
 
 
 def compute_room_drains(
@@ -213,7 +296,12 @@ def compute_room_drains(
     ignore_others_by_idx: list[bool] = [False] * n
 
     for idx, op in enumerate(operators):
-        for sk in op.skills_for_room(room_type):
+        room_skills = (
+            op.trading_skills
+            if room_type == "TRADING"
+            else (op.factory_skills if room_type == "MANUFACTURE" else op.skills_for_room(room_type))
+        )
+        for sk in room_skills:
             if room_type == "MANUFACTURE" and not skill_applies_to_product(sk.targets, product):
                 continue
             bid = sk.buff_id
@@ -239,9 +327,9 @@ def compute_room_drains(
                 if bid == "manu_formula_spd&cost_bd[000]" and product == "F_GOLD":
                     self_mod_by_idx[idx] -= 0.15 * min(3, tok.blacksteel_in_base)
                 elif bid == "trade_cost&bd2[000]":
-                    room_mod_by_idx[idx] -= 0.01 * (tok.worldly_plight // 10)
+                    room_mod_by_idx[idx] -= _avg_token_fn(tok, lambda wp, _pi: 0.01 * (wp // 10))
                 elif bid == "trade_cost&bd2[001]":
-                    room_mod_by_idx[idx] -= 0.02 * (tok.worldly_plight // 10)
+                    room_mod_by_idx[idx] -= _avg_token_fn(tok, lambda wp, _pi: 0.02 * (wp // 10))
 
     total_room_mod = sum(room_mod_by_idx)
     global_drain_mod = (tok.cc_innate_drain_mod + tok.cc_other_room_drain_mod) if tok is not None else 0.0
@@ -283,7 +371,7 @@ def build_base_context(
                 has_elite = True
             if op.group_id == "sui":
                 has_sui = True
-            if any(sk.buff_id == "trade_ord_spd&limit_tag[000]" for sk in op.trading_skills):
+            if op.name in HOUEI_HUNTING_SQUAD_NAMES:
                 num_houei_tp += 1
         if has_elite:
             num_elite_fac += 1
@@ -341,6 +429,8 @@ def _compute_cc_drains_internal(
     passion: int,
     abyssal_non_dorm: int,
     config: dict[str, Any],
+    abyssal_dorm: int = 0,
+    abyssal_dorm_full_equiv: float = 0.0,
 ) -> tuple[tuple[float, ...], float]:
     """Compute exact per-operator Control Center morale drain rates (clamped at 0.0)."""
     n = len(cc_ops)
@@ -401,10 +491,7 @@ def _compute_cc_drains_internal(
                     if other.name == "Amiya":
                         self_mods[j] -= rec
             elif tag == "gladiia_tide":
-                if abyssal_non_dorm > 0:
-                    self_mods[idx] += 0.5 * abyssal_non_dorm
-                else:
-                    self_mods[idx] -= 0.5
+                self_mods[idx] += 0.5 * abyssal_non_dorm - 0.5 * abyssal_dorm - 0.5 * abyssal_dorm_full_equiv
             elif tag == "mutsumi_passion_tp":
                 has_self_reset = has_sakiko and any(
                     s.buff_id == "control_mp_cost_reset[000]" for s in op.skills_for_room("CONTROL")
@@ -420,7 +507,7 @@ def _compute_cc_drains_internal(
             elif tag == "uika_dorm_rec" and has_sakiko:
                 for j, other in enumerate(cc_ops):
                     if other.name == "Sakiko Togawa":
-                        self_mods[j] += 0.10
+                        self_mods[j] -= 0.10
             elif info.self_drain_mod != 0.0:
                 if has_ling_reset and op.group_id == "sui" and info.self_drain_mod > 0:
                     continue
@@ -473,6 +560,9 @@ def _compute_power_room_drone_pct(
                 drone_pct += 5.0
             elif tag == "philae_dorm_drone":
                 drone_pct += 0.5 * total_dorm_levels
+            elif tag == "spuria_drone_ramp_e0":
+                prior_h = op_prior_room_hours.get(op.char_id, 0.0) if op_prior_room_hours else 0.0
+                drone_pct += time_avg_linear_ramp(10.0, 1.0, 15.0, duration_hours, prior_hours=prior_h)
             elif tag == "spuria_drone_ramp":
                 prior_h = op_prior_room_hours.get(op.char_id, 0.0) if op_prior_room_hours else 0.0
                 drone_pct += time_avg_linear_ramp(15.0, 1.0, 20.0, duration_hours, prior_hours=prior_h)
@@ -523,7 +613,7 @@ def build_full_base_context(
                 has_elite = True
             if op.group_id == "sui":
                 has_sui = True
-            if any(sk.buff_id == "trade_ord_spd&limit_tag[000]" for sk in op.trading_skills):
+            if op.name in HOUEI_HUNTING_SQUAD_NAMES:
                 num_houei_tp += 1
         if has_elite:
             num_elite_fac += 1
@@ -573,12 +663,16 @@ def build_full_base_context(
 
     # Dormitories
     total_dorm_levels = sum(int(d["level"]) for d in dorm_list)
+    max_morale_cfg = float(config.get("morale", {}).get("max_morale", 24.0))
+    dorm_rec_cfg = float(config.get("morale", {}).get("dorm_recovery_per_hour", 2.0))
     dorm_operators_count = 0
     perception_info = 0
     soundless_resonance = 0
     worldly_plight = 0
     monster_meal = 0
     fiammetta_in_dorm = False
+    abyssal_dorm = 0
+    abyssal_dorm_full_equiv = 0.0
     all_assigned_ops: list[OwnedOperator] = list(non_dorm_ops)
 
     for d_def in dorm_list:
@@ -589,6 +683,14 @@ def build_full_base_context(
         for op in d_ops:
             if op.name == "Fiammetta":
                 fiammetta_in_dorm = True
+            if op.group_id == "abyssal" and not is_alter_operator(op.char_id):
+                abyssal_dorm += 1
+                m0_ah = op_start_morale.get(op.char_id, max_morale_cfg) if op_start_morale is not None else max_morale_cfg
+                if m0_ah >= max_morale_cfg - 1e-6:
+                    abyssal_dorm_full_equiv += 1.0
+                elif duration_hours > 0.0 and dorm_rec_cfg > 1e-9:
+                    t_full = (max_morale_cfg - m0_ah) / dorm_rec_cfg
+                    abyssal_dorm_full_equiv += max(0.0, (duration_hours - t_full) / duration_hours)
             for sk in op.skills_for_room("DORMITORY"):
                 if sk.buff_id == "dorm_rec_bd_n1[000]":
                     perception_info += d_lv
@@ -719,8 +821,19 @@ def build_full_base_context(
             elif bid == "control_mp_cost&bd_up[000]":
                 worldly_plight += 5 * min(5, sui_non_dorm)
 
-    # Ling / Dusk morale-threshold tokens (exact fraction of shift above vs below 12 morale)
-    cc_drains, _ = _compute_cc_drains_internal(cc_ops, passion, abyssal_non_dorm, config)
+    # Ling / Dusk morale-threshold tokens (exact fraction & piecewise segments across 12-morale crossings)
+    cc_drains, _ = _compute_cc_drains_internal(
+        cc_ops,
+        passion,
+        abyssal_non_dorm,
+        config,
+        abyssal_dorm=abyssal_dorm,
+        abyssal_dorm_full_equiv=abyssal_dorm_full_equiv,
+    )
+    base_wp = worldly_plight
+    base_pi = perception_info
+    ld_entries: list[tuple[str, float, float]] = []
+    ld_crossings: set[float] = set()
     for idx, op in enumerate(cc_ops):
         d = cc_drains[idx]
         m0 = op_start_morale.get(op.char_id, 24.0) if op_start_morale else 24.0
@@ -730,16 +843,49 @@ def build_full_base_context(
         else:
             frac_high = 1.0 if m0 > 12.0 else 0.0
         for sk in op.skills_for_room("CONTROL"):
-            if sk.buff_id == "control_costToBD[000]":
+            bid = sk.buff_id
+            if bid in ("control_costToBD[000]", "control_mp_cost&bd1[000]", "control_mp_cost&bd2[000]"):
+                ld_entries.append((bid, m0, d))
+                if duration_hours > 0 and d > 1e-9:
+                    t_cross = (m0 - 12.0) / d
+                    if 1e-9 < t_cross < duration_hours - 1e-9:
+                        ld_crossings.add(t_cross)
+            if bid == "control_costToBD[000]":
                 # Ling: >12 -> WP +15; <12 -> PI +10
                 worldly_plight += int(round(15 * frac_high))
                 perception_info += int(round(10 * (1.0 - frac_high)))
-            elif sk.buff_id == "control_mp_cost&bd1[000]":
+            elif bid == "control_mp_cost&bd1[000]":
                 # Dusk: <12 -> WP +15
                 worldly_plight += int(round(15 * (1.0 - frac_high)))
-            elif sk.buff_id == "control_mp_cost&bd2[000]":
+            elif bid == "control_mp_cost&bd2[000]":
                 # Dusk: >12 -> PI +10
                 perception_info += int(round(10 * frac_high))
+
+    token_segments: tuple[tuple[float, int, int], ...] = ()
+    if ld_crossings and duration_hours > 0:
+        bps = sorted({0.0, duration_hours, *ld_crossings})
+        segs: list[tuple[float, int, int]] = []
+        for a, b in zip(bps, bps[1:]):
+            if b - a <= 1e-9:
+                continue
+            t_mid = 0.5 * (a + b)
+            wp_seg = base_wp
+            pi_seg = base_pi
+            for bid, m0, d in ld_entries:
+                is_high = (m0 - d * t_mid) > 12.0
+                if bid == "control_costToBD[000]":
+                    if is_high:
+                        wp_seg += 15
+                    else:
+                        pi_seg += 10
+                elif bid == "control_mp_cost&bd1[000]":
+                    if not is_high:
+                        wp_seg += 15
+                elif bid == "control_mp_cost&bd2[000]":
+                    if is_high:
+                        pi_seg += 10
+            segs.append(((b - a) / duration_hours, wp_seg, pi_seg))
+        token_segments = tuple(segs)
 
     # Effective Power Plant count (Eunectes + Lancet-2, Greyy the Lightningbearer)
     effective_power_plants = len(power_list)
@@ -801,6 +947,8 @@ def build_full_base_context(
     cc_innate_drain_mod = -0.05 * len(cc_ops)
     cc_other_room_drain_mod = 0.0
     cc_support_room_drain_mod = 0.0
+    non_chongyue_other_drain = 0.0
+    non_chongyue_support_drain = 0.0
     has_chongyue_solitary = False
     cc_dorm_all_rec = 0.0
     cc_dorm_elite_rec = 0.0
@@ -852,16 +1000,19 @@ def build_full_base_context(
                 cc_ines_clue_speed_pct = max(cc_ines_clue_speed_pct, 5.0)
             elif tag == "wisadel_babel":
                 val = -0.20 if "Civilight Eterna" in cc_names else -0.10
+                non_chongyue_other_drain = min(non_chongyue_other_drain, val)
+                non_chongyue_support_drain = min(non_chongyue_support_drain, val)
                 cc_other_room_drain_mod = min(cc_other_room_drain_mod, val)
                 cc_support_room_drain_mod = min(cc_support_room_drain_mod, val)
             elif tag == "mlynar_business":
-                cc_other_room_drain_mod = min(cc_other_room_drain_mod, -0.05 * cc_smiley_count)
-                cc_support_room_drain_mod = min(cc_support_room_drain_mod, -(0.10 + 0.05 * cc_smiley_count))
+                o_val = -0.05 * cc_smiley_count
+                s_val = -(0.10 + 0.05 * cc_smiley_count)
+                non_chongyue_other_drain = min(non_chongyue_other_drain, o_val)
+                non_chongyue_support_drain = min(non_chongyue_support_drain, s_val)
+                cc_other_room_drain_mod = min(cc_other_room_drain_mod, o_val)
+                cc_support_room_drain_mod = min(cc_support_room_drain_mod, s_val)
             elif tag == "chongyue_solitary":
                 has_chongyue_solitary = True
-                val = -(0.05 + 0.05 * (worldly_plight // 20))
-                cc_other_room_drain_mod = min(cc_other_room_drain_mod, val)
-                cc_support_room_drain_mod = min(cc_support_room_drain_mod, val)
             elif tag == "flametail_pinus":
                 cc_pinus_exp_eff = 10.0
                 cc_pinus_gold_eff = -10.0
@@ -898,6 +1049,20 @@ def build_full_base_context(
             elif tag == "nyamu_sakiko_drain" and "Sakiko Togawa" in cc_names:
                 nyamu_clue_pct += 5.0
     cc_clue_speed_strongest = max(cc_clue_speed_strongest, nyamu_clue_pct)
+    if has_chongyue_solitary:
+        if token_segments:
+            cc_other_room_drain_mod = sum(
+                w * min(non_chongyue_other_drain, -(0.05 + 0.05 * (wp // 20)))
+                for w, wp, _ in token_segments
+            )
+            cc_support_room_drain_mod = sum(
+                w * min(non_chongyue_support_drain, -(0.05 + 0.05 * (wp // 20)))
+                for w, wp, _ in token_segments
+            )
+        else:
+            val = -(0.05 + 0.05 * (worldly_plight // 20))
+            cc_other_room_drain_mod = min(cc_other_room_drain_mod, val)
+            cc_support_room_drain_mod = min(cc_support_room_drain_mod, val)
 
     # Order Flow Visualization (Pure Gold lines)
     # Kirara (trade_ord_line_gold) counts only actual Gold Factories, not Pozëmka's Durin lines
@@ -960,7 +1125,10 @@ def build_full_base_context(
         sui_non_dorm=sui_non_dorm,
         abyssal_in_base=abyssal_in_base,
         abyssal_non_dorm=abyssal_non_dorm,
+        abyssal_dorm=abyssal_dorm,
+        abyssal_dorm_full_equiv=abyssal_dorm_full_equiv,
         abyssal_in_facs=abyssal_in_facs,
+        token_segments=token_segments,
         total_dorm_levels=total_dorm_levels,
         dorm_operators_count=dorm_operators_count,
         reception_level=reception_level,
@@ -1159,13 +1327,13 @@ def evaluate_trading_post(
                     # Base +25% (Vigil) / +15% (Mitm) is already in sk.base_efficiency
                     static_eff[idx] += min(15.0, 5.0 * tok.reception_level)
                 elif bid == "trade_ord_spd_bd[000]":
-                    total_sr = tok.perception_info + tok.soundless_resonance
-                    static_eff[idx] += float(total_sr // 4)
+                    sr = tok.soundless_resonance
+                    static_eff[idx] += _avg_token_fn(tok, lambda _wp, pi, _sr=sr: float((pi + _sr) // 4))
                 elif bid == "trade_ord_spd_bd[010]":
-                    total_sr = tok.perception_info + tok.soundless_resonance
-                    static_eff[idx] += float(total_sr // 2)
+                    sr = tok.soundless_resonance
+                    static_eff[idx] += _avg_token_fn(tok, lambda _wp, pi, _sr=sr: float((pi + _sr) // 2))
                 elif bid == "trade_ord_spd_bd_n2[000]":
-                    wp_eff = float(tok.worldly_plight)
+                    wp_eff = _avg_token_fn(tok, lambda wp, _pi: float(wp))
                     static_eff[idx] += wp_eff
                     snowsant_excluded_eff[idx] += wp_eff
                 elif bid == "trade_ord_spd&limit&bd[000]":
@@ -1424,6 +1592,7 @@ def evaluate_factory(
     waai_fu_excluded_by_idx = [0.0] * n  # CC faction buffs excluded from Waai Fu (Flametail, Viviana)
     time_avg_op_prod_by_idx = [0.0] * n  # Time-averaged ramp/decay productivity per operator
     time_varying_specs: list[tuple[int, str, tuple[Any, ...]]] = []
+    totter_blizzard_caps: list[tuple[int, float, bool]] = []
     facility_prod_bonus = 0.0   # Facility-count productivity (exempt from zero-out)
 
     tag_count_skills: list[tuple[int, str]] = []
@@ -1514,10 +1683,20 @@ def evaluate_factory(
                 has_blizzard = any(s.buff_id == "manu_prod_spd_addition&cost[000]" for s in op.factory_skills)
                 m0 = op_start_morale.get(op.char_id, 24.0) if op_start_morale else 24.0
                 start_lost = max(0.0, 24.0 - m0)
+                if has_blizzard:
+                    end_lost = start_lost + drains[idx] * duration_hours
+                    if start_lost > 12.0:
+                        bliz_frac = 1.0
+                    elif end_lost <= 12.0 or duration_hours <= 0.0 or drains[idx] <= 1e-9:
+                        bliz_frac = 0.0
+                    else:
+                        bliz_frac = max(0.0, (duration_hours - (12.0 - start_lost) / drains[idx]) / duration_hours)
+                    bliz_cap_active_end = start_lost > 12.0 or (duration_hours > 0.0 and end_lost > 12.0)
+                    totter_blizzard_caps.append((idx, bliz_frac, bliz_cap_active_end))
                 time_avg_op_prod_by_idx[idx] += time_avg_totter_efficiency(
                     drains[idx], duration_hours, has_blizzard, start_morale_lost=start_lost
                 )
-                time_varying_specs.append((idx, "totter", (drains[idx], has_blizzard, start_lost)))
+                time_varying_specs.append((idx, "totter", (drains[idx], has_blizzard, start_lost, 0.0)))
                 continue
             elif bid == "manu_prod_cost_min[001]":
                 prior_h = op_prior_room_hours.get(op.char_id, 0.0) if op_prior_room_hours else 0.0
@@ -1556,15 +1735,15 @@ def evaluate_factory(
                 elif bid == "manu_formula_spd&dorm&lv[000]":
                     static_op_prod_by_idx[idx] += 1.0 * tok.total_dorm_levels
                 elif bid == "manu_prod_spd_bd[000]":
-                    static_op_prod_by_idx[idx] += float(tok.perception_info // 2)
+                    static_op_prod_by_idx[idx] += _avg_token_fn(tok, lambda _wp, pi: float(pi // 2))
                 elif bid == "manu_prod_spd_bd[010]":
-                    static_op_prod_by_idx[idx] += float(tok.perception_info)
+                    static_op_prod_by_idx[idx] += _avg_token_fn(tok, lambda _wp, pi: float(pi))
                 elif bid == "manu_prod_spd_bd[300]":
-                    static_op_prod_by_idx[idx] += float(tok.worldly_plight // 3)
+                    static_op_prod_by_idx[idx] += _avg_token_fn(tok, lambda wp, _pi: float(wp // 3))
                 elif bid == "manu_prod_spd_bd[200]":
-                    static_op_prod_by_idx[idx] += float(tok.worldly_plight // 5)
+                    static_op_prod_by_idx[idx] += _avg_token_fn(tok, lambda wp, _pi: float(wp // 5))
                 elif bid == "manu_prod_spd_bd[201]":
-                    static_op_prod_by_idx[idx] += float((tok.worldly_plight // 5) * 2)
+                    static_op_prod_by_idx[idx] += _avg_token_fn(tok, lambda wp, _pi: float((wp // 5) * 2))
                 elif bid == "manu_prod_spd_bd[100]":
                     eng_robots = min(64, tok.total_building_levels)
                     static_op_prod_by_idx[idx] += 5.0 * (eng_robots // 16)
@@ -1613,6 +1792,23 @@ def evaluate_factory(
             if cap_add > 0:
                 static_op_prod_by_idx[idx] += cap_add * 2.0
 
+    # Totter E1 (Blizzard Outside) adds +6 storage capacity when morale lost > 12
+    for t_idx, bliz_frac, _active_end in totter_blizzard_caps:
+        if bliz_frac > 0.0:
+            if has_bubble:
+                cap_conv_rate = 3.0 if (cap_mod_by_idx[t_idx] + 6) > 16 else 1.0
+            elif has_vermeil:
+                cap_conv_rate = 2.0
+            else:
+                cap_conv_rate = 0.0
+            if cap_conv_rate > 0.0:
+                time_avg_op_prod_by_idx[t_idx] += 6.0 * cap_conv_rate * bliz_frac
+                for s_i, (spec_idx, kind, params) in enumerate(time_varying_specs):
+                    if spec_idx == t_idx and kind == "totter":
+                        d_rate, has_bliz, start_lost, _old_rate = params
+                        time_varying_specs[s_i] = (spec_idx, kind, (d_rate, has_bliz, start_lost, cap_conv_rate))
+                        break
+
     # Zero-out rules (Automation / Scientific Restructuring / Workflow Optimization)
     if has_zero_others:
         if tok is not None and power_automation_rate_per_pp > 0.0:
@@ -1647,7 +1843,7 @@ def evaluate_factory(
                             if 0.0 < threshold_h < duration_hours:
                                 bps.add(threshold_h)
                         elif kind == "totter":
-                            d_rate, _has_bliz, start_lost = params
+                            d_rate, _has_bliz, start_lost, _cap_conv_rate = params
                             if d_rate > 1e-9:
                                 for m in (4.0, 8.0, 12.0, 16.0, 20.0, 24.0):
                                     t_cross = (m - start_lost) / d_rate
@@ -1675,11 +1871,11 @@ def evaluate_factory(
                                 if t_mid >= threshold_h:
                                     other_inst += bonus_val
                             elif kind == "totter":
-                                d_rate, has_bliz, start_lost = params
+                                d_rate, has_bliz, start_lost, cap_conv_rate = params
                                 m_lost = start_lost + t_mid * d_rate
                                 t_eff = 30.0 - 5.0 * int(m_lost // 4.0)
                                 if has_bliz and m_lost > 12.0:
-                                    t_eff += 10.0
+                                    t_eff += 10.0 + 6.0 * cap_conv_rate
                                 other_inst += t_eff
                         wf_inst = min(40.0, float(int(max(0.0, other_inst) // 5.0)) * 5.0)
                         weighted_wf += (b - a) * wf_inst
@@ -1702,7 +1898,10 @@ def evaluate_factory(
         total_efficiency += tok.cc_global_fac_eff
         if product == "F_GOLD" and not has_zero_others:
             total_efficiency += tok.cc_global_gold_eff
-    effective_capacity = max(1, base_cap + sum(cap_mod_by_idx))
+    effective_capacity = max(
+        1,
+        base_cap + sum(cap_mod_by_idx) + sum(6 for _, _, active_end in totter_blizzard_caps if active_end),
+    )
     mult = max(0.1, 1.0 + total_efficiency / 100.0)
 
     econ = config["economics"]
@@ -1817,7 +2016,14 @@ def evaluate_control_center(
 ) -> RoomEvaluation:
     """Evaluate Control Center drains (can reach 0.0/hr for immortal teams like R6)."""
     tok = base_ctx.tokens
-    drains, max_drain = _compute_cc_drains_internal(operators, tok.passion, tok.abyssal_non_dorm, config)
+    drains, max_drain = _compute_cc_drains_internal(
+        operators,
+        tok.passion,
+        tok.abyssal_non_dorm,
+        config,
+        abyssal_dorm=tok.abyssal_dorm,
+        abyssal_dorm_full_equiv=tok.abyssal_dorm_full_equiv,
+    )
     return RoomEvaluation(
         facility_id=facility["id"],
         room_type="CONTROL",
@@ -1956,7 +2162,7 @@ def evaluate_reception(
             elif tag == "laios_monster_meal":
                 clue_pct += 2.0 * tok.monster_meal
             elif tag == "chen_alter_wp":
-                clue_pct += float(tok.worldly_plight // 10)
+                clue_pct += _avg_token_fn(tok, lambda wp, _pi: float(wp // 10))
             elif tag == "surfer_blacksteel" and sum(
                 1 for o in operators if o.group_id == "blacksteel" and not is_alter_operator(o.char_id)
             ) >= 2:
@@ -2035,8 +2241,11 @@ def evaluate_dormitory(
             if tag == "yu_sui_dorm":
                 best_all = max(best_all, 0.06 * min(4, tok.sui_non_dorm))
             elif tag == "virtuosa_wordless_anthem":
-                total_sr = tok.soundless_resonance + (tok.perception_info if tok.ebenholz_converts_pi else 0)
-                best_all = max(best_all, 0.2 + 0.01 * (total_sr // 5))
+                sr = tok.soundless_resonance
+                if tok.ebenholz_converts_pi:
+                    best_all = max(best_all, _avg_token_fn(tok, lambda _wp, pi, _sr=sr: 0.2 + 0.01 * ((_sr + pi) // 5)))
+                else:
+                    best_all = max(best_all, 0.2 + 0.01 * (sr // 5))
             elif tag == "arene_akkord_self":
                 s_rec += 0.7 + 0.05 * max(0, n - 1)
                 continue
@@ -2206,11 +2415,118 @@ def evaluate_full_shift(
 
 EXCESS_TP_LMD_TIEBREAK: float = 0.001
 
+DEFAULT_FOCUS_PRESETS: dict[str, dict[str, float]] = {
+    "exp": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 1.0,
+        "factory_exp": 4.0,
+    },
+    "lean_exp": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 1.0,
+        "factory_exp": 2.0,
+    },
+    "parity": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 1.0,
+        "factory_exp": 1.0,
+    },
+    "lean_gold": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 2.0,
+        "factory_exp": 1.0,
+    },
+    "gold": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 4.0,
+        "factory_exp": 1.0,
+    },
+}
+
 
 def uses_balanced_gold(config: dict[str, Any]) -> bool:
     """Return True when the base has both Trading Posts and Factories (enforce Gold conservation)."""
     facs = config["facilities"]
     return bool(facs.get("trading_posts")) and bool(facs.get("factories"))
+
+
+def extract_tp_streams(
+    shifts: Sequence[ShiftEvaluation | FullShiftEvaluation],
+    shift_weights: Sequence[float],
+    config: dict[str, Any],
+) -> list[tuple[float, float]]:
+    """Extract weighted per-room `(lmd_per_hour, gold_consumed_per_hour)` streams across shifts."""
+    tp_ids = [tp["id"] for tp in config["facilities"].get("trading_posts", [])]
+    streams: list[tuple[float, float]] = []
+    for sh, wt in zip(shifts, shift_weights):
+        if wt <= 0.0:
+            continue
+        for tid in tp_ids:
+            room = sh.rooms.get(tid)
+            if room is not None:
+                streams.append((wt * room.lmd_per_hour, wt * room.gold_consumed_per_hour))
+    return streams
+
+
+def compute_balanced_gold_effective_lmd(
+    tp_streams: Sequence[tuple[float, float]],
+    gold_produced_per_hour: float,
+) -> tuple[float, float, float]:
+    """Compute priority-fulfilled effective LMD under balanced Pure Gold accounting.
+
+    Zero-Gold streams (e.g. Pepe) are fulfilled unconditionally; Gold-consuming
+    streams are fulfilled in descending order of LMD per Gold bar up to
+    `gold_produced_per_hour`.
+
+    Returns `(effective_tp_lmd, total_tp_lmd, total_gold_consumed)`.
+    """
+    eff_lmd = 0.0
+    total_lmd = 0.0
+    total_gold = 0.0
+    gold_streams: list[tuple[float, float, float]] = []
+    for lmd, g_cons in tp_streams:
+        if lmd <= 0.0 and g_cons <= 0.0:
+            continue
+        total_lmd += lmd
+        total_gold += g_cons
+        if g_cons <= 1e-12:
+            eff_lmd += lmd
+        else:
+            gold_streams.append((lmd / g_cons, lmd, g_cons))
+
+    rem_gold = max(0.0, gold_produced_per_hour)
+    if rem_gold > 1e-12 and gold_streams:
+        gold_streams.sort(key=lambda item: -item[0])
+        for _ratio, lmd, g_cons in gold_streams:
+            if rem_gold <= 1e-12:
+                break
+            if rem_gold >= g_cons - 1e-12:
+                eff_lmd += lmd
+                rem_gold = max(0.0, rem_gold - g_cons)
+            else:
+                eff_lmd += lmd * (rem_gold / g_cons)
+                rem_gold = 0.0
+
+    return eff_lmd, total_lmd, total_gold
+
+
+def score_balanced_gold_objective(
+    tp_streams: Sequence[tuple[float, float]],
+    gold_produced_per_hour: float,
+    exp_per_hour: float,
+    config: dict[str, Any],
+) -> float:
+    """Compute the balanced-Gold base objective/hr from TP streams, Gold output, and EXP output."""
+    weights = config["economics"]["weights"]
+    lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
+    eff_lmd, total_lmd, total_gc = compute_balanced_gold_effective_lmd(tp_streams, gold_produced_per_hour)
+    excess_tp = max(0.0, total_lmd - eff_lmd)
+    surplus_gold = max(0.0, gold_produced_per_hour - total_gc)
+    surplus_tiebreak = 0.05 * lmd_per_gold * surplus_gold
+    return (
+        float(weights["factory_gold_lmd_equiv"]) * (eff_lmd + EXCESS_TP_LMD_TIEBREAK * excess_tp + surplus_tiebreak)
+        + float(weights["factory_exp"]) * exp_per_hour
+    )
 
 
 def evaluate_full_two_shift_schedule(
@@ -2347,29 +2663,19 @@ def evaluate_full_two_shift_schedule(
     avg_exp = w_a * eval_a.exp_per_hour + w_b * eval_b.exp_per_hour
     avg_drone_rate = w_a * eval_a.drone_rate_per_hour + w_b * eval_b.drone_rate_per_hour
 
-    drone_bonus = 0.0
-    drone_summary = ""
+    drone_res = DroneAllocationResult()
     if drone_lmd_value > 0.0:
-        drone_bonus, drone_summary = evaluate_optimal_drone_allocation(
+        drone_res = evaluate_optimal_drone_allocation_detail(
             [eval_a, eval_b], [w_a, w_b], config, shift_labels=["Shift A", "Shift B"]
         )
+    drone_bonus = drone_res.bonus_per_hour
 
-    effective_tp_lmd = avg_tp_lmd
     if uses_balanced_gold(config):
-        if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
-            effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
-        excess_tp_tiebreak = EXCESS_TP_LMD_TIEBREAK * max(0.0, avg_tp_lmd - effective_tp_lmd)
-        surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
-        surplus_tiebreak = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus_gold_hr
-        gold_pipe_w = float(weights["factory_gold_lmd_equiv"])
-        objective = (
-            gold_pipe_w * (effective_tp_lmd + excess_tp_tiebreak + surplus_tiebreak)
-            + float(weights["factory_exp"]) * avg_exp
-            + drone_bonus
-        )
+        tp_streams = extract_tp_streams([eval_a, eval_b], [w_a, w_b], config)
+        objective = score_balanced_gold_objective(tp_streams, avg_gold_prod, avg_exp, config) + drone_bonus
     else:
         objective = (
-            float(weights["trading_lmd"]) * effective_tp_lmd
+            float(weights["trading_lmd"]) * avg_tp_lmd
             + float(weights["factory_gold_lmd_equiv"]) * avg_gold_lmd_eq
             + float(weights["factory_exp"]) * avg_exp
             + drone_bonus
@@ -2403,8 +2709,13 @@ def evaluate_full_two_shift_schedule(
         shift_a_draining_ops=shift_a_draining_ops,
         shift_b_draining_ops=shift_b_draining_ops,
         dorm_capacity=dorm_capacity,
-        drone_bonus_per_hour=drone_bonus,
-        drone_target_summary=drone_summary,
+        drone_bonus_per_hour=drone_res.bonus_per_hour,
+        drone_target_summary=drone_res.target_summary,
+        drone_lmd_per_hour=drone_res.drone_lmd_per_hour,
+        drone_gold_produced_per_hour=drone_res.drone_gold_produced_per_hour,
+        drone_gold_consumed_per_hour=drone_res.drone_gold_consumed_per_hour,
+        drone_exp_per_hour=drone_res.drone_exp_per_hour,
+        drone_allocations=drone_res.allocations,
     )
 
 
@@ -2504,6 +2815,36 @@ def evaluate_full_cyclic_schedule(
         work_drain.append(wd_t)
         dorm_set.append(ds_t)
 
+    # Identify shifts whose morale drains depend on live starting morale (Ling/Dusk -> Chongyue/Wind Chimes, or Gladiia + Dorm AH)
+    morale_dep_shifts: list[bool] = []
+    for t, s_assign in enumerate(shifts):
+        cc_ops_t = s_assign.get(cc_def["id"], ()) if cc_def else ()
+        has_ld = any(
+            sk.buff_id in ("control_costToBD[000]", "control_mp_cost&bd1[000]", "control_mp_cost&bd2[000]")
+            for op in cc_ops_t
+            for sk in op.skills_for_room("CONTROL")
+        )
+        has_cy = any(
+            sk.buff_id == "control_mp_bd_cost_expand[000]"
+            for op in cc_ops_t
+            for sk in op.skills_for_room("CONTROL")
+        )
+        has_wc = any(
+            sk.buff_id in ("trade_cost&bd2[000]", "trade_cost&bd2[001]")
+            for tp_def in facs["trading_posts"]
+            for op in s_assign.get(tp_def["id"], ())
+            for sk in op.trading_skills
+        )
+        has_gladiia_dorm = (
+            evals[t].tokens.abyssal_dorm > 0
+            and any(
+                sk.buff_id == "control_mp_aegir1[000]"
+                for op in cc_ops_t
+                for sk in op.skills_for_room("CONTROL")
+            )
+        )
+        morale_dep_shifts.append((has_ld and (has_cy or has_wc)) or has_gladiia_dorm)
+
     # Forward multi-cycle morale simulation across every working operator
     morale: dict[str, float] = {cid: max_morale for wd in work_drain for cid in wd}
     min_morale_seen = max_morale
@@ -2516,7 +2857,21 @@ def evaluate_full_cyclic_schedule(
         for t in range(num_shifts):
             if cycle == sim_cycles - 1:
                 steady_start_morale[t] = dict(morale)
-            wd_t = work_drain[t]
+            if morale_dep_shifts[t]:
+                ev_dyn = evaluate_full_shift(
+                    shifts[t],
+                    config,
+                    duration_hours=shift_hours,
+                    op_start_morale=morale,
+                    cap_window_hours=shift_hours,
+                )
+                wd_t = {
+                    op.char_id: d
+                    for fid in active_ids
+                    for op, d in zip(ev_dyn.rooms[fid].operators, ev_dyn.rooms[fid].drains_per_hour)
+                }
+            else:
+                wd_t = work_drain[t]
             ds_t = dorm_set[t]
             for cid in morale:
                 if cid in wd_t:
@@ -2583,32 +2938,22 @@ def evaluate_full_cyclic_schedule(
     avg_exp = sum(w * ev.exp_per_hour for ev in evals)
     avg_drone_rate = sum(w * ev.drone_rate_per_hour for ev in evals)
 
-    drone_bonus = 0.0
-    drone_summary = ""
+    drone_res = DroneAllocationResult()
     if drone_lmd_value > 0.0:
-        drone_bonus, drone_summary = evaluate_optimal_drone_allocation(
+        drone_res = evaluate_optimal_drone_allocation_detail(
             evals,
             [w] * num_shifts,
             config,
             shift_labels=[f"Shift {i + 1}" for i in range(num_shifts)],
         )
+    drone_bonus = drone_res.bonus_per_hour
 
-    effective_tp_lmd = avg_tp_lmd
     if uses_balanced_gold(config):
-        if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
-            effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
-        excess_tp_tiebreak = EXCESS_TP_LMD_TIEBREAK * max(0.0, avg_tp_lmd - effective_tp_lmd)
-        surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
-        surplus_tiebreak = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus_gold_hr
-        gold_pipe_w = float(weights["factory_gold_lmd_equiv"])
-        objective = (
-            gold_pipe_w * (effective_tp_lmd + excess_tp_tiebreak + surplus_tiebreak)
-            + float(weights["factory_exp"]) * avg_exp
-            + drone_bonus
-        )
+        tp_streams = extract_tp_streams(evals, [w] * num_shifts, config)
+        objective = score_balanced_gold_objective(tp_streams, avg_gold_prod, avg_exp, config) + drone_bonus
     else:
         objective = (
-            float(weights["trading_lmd"]) * effective_tp_lmd
+            float(weights["trading_lmd"]) * avg_tp_lmd
             + float(weights["factory_gold_lmd_equiv"]) * avg_gold_lmd_eq
             + float(weights["factory_exp"]) * avg_exp
             + drone_bonus
@@ -2632,8 +2977,13 @@ def evaluate_full_cyclic_schedule(
         avg_exp_per_hour=avg_exp,
         avg_drone_rate_per_hour=avg_drone_rate,
         objective_per_hour=objective,
-        drone_bonus_per_hour=drone_bonus,
-        drone_target_summary=drone_summary,
+        drone_bonus_per_hour=drone_res.bonus_per_hour,
+        drone_target_summary=drone_res.target_summary,
+        drone_lmd_per_hour=drone_res.drone_lmd_per_hour,
+        drone_gold_produced_per_hour=drone_res.drone_gold_produced_per_hour,
+        drone_gold_consumed_per_hour=drone_res.drone_gold_consumed_per_hour,
+        drone_exp_per_hour=drone_res.drone_exp_per_hour,
+        drone_allocations=drone_res.allocations,
     )
 
 
@@ -2683,16 +3033,9 @@ def evaluate_two_shift_schedule(
 
     effective_tp_lmd = avg_tp_lmd
     if uses_balanced_gold(config):
-        if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
-            effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
-        excess_tp_tiebreak = EXCESS_TP_LMD_TIEBREAK * max(0.0, avg_tp_lmd - effective_tp_lmd)
-        surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
-        surplus_tiebreak = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus_gold_hr
-        gold_pipe_w = float(weights["factory_gold_lmd_equiv"])
-        objective = (
-            gold_pipe_w * (effective_tp_lmd + excess_tp_tiebreak + surplus_tiebreak)
-            + float(weights["factory_exp"]) * avg_exp
-        )
+        tp_streams = extract_tp_streams([eval_a, eval_b], [w_a, w_b], config)
+        effective_tp_lmd, _, _ = compute_balanced_gold_effective_lmd(tp_streams, avg_gold_prod)
+        objective = score_balanced_gold_objective(tp_streams, avg_gold_prod, avg_exp, config)
     else:
         objective = (
             float(weights["trading_lmd"]) * effective_tp_lmd
@@ -2709,7 +3052,7 @@ def evaluate_two_shift_schedule(
         bottleneck_operators_a=tuple(bottlenecks),
         steady_state_feasible=steady_feasible,
         max_shift_b_morale_used=max_b_morale_used,
-        avg_trading_lmd_per_hour=effective_tp_lmd,
+        avg_trading_lmd_per_hour=avg_tp_lmd,
         avg_gold_produced_per_hour=avg_gold_prod,
         avg_gold_consumed_per_hour=avg_gold_cons,
         avg_net_gold_per_hour=avg_net_gold,
@@ -2719,15 +3062,15 @@ def evaluate_two_shift_schedule(
     )
 
 
-def evaluate_optimal_drone_allocation(
+def evaluate_optimal_drone_allocation_detail(
     shifts: list[FullShiftEvaluation] | tuple[FullShiftEvaluation, ...],
     shift_weights: list[float] | tuple[float, ...],
     config: dict[str, Any],
     shift_labels: list[str] | None = None,
-) -> tuple[float, str]:
-    """Allocate generated Power Plant drones to the highest-value actual staffed room(s)."""
+) -> DroneAllocationResult:
+    """Allocate generated Power Plant drones and return bonus, summary, and exact hourly resource deltas."""
     if not shifts or not shift_weights:
-        return 0.0, ""
+        return DroneAllocationResult()
     econ = config["economics"]
     facs = config["facilities"]
     weights = econ["weights"]
@@ -2743,157 +3086,278 @@ def evaluate_optimal_drone_allocation(
     exp_facs = [f for f in facs.get("factories", []) if f.get("product") != "F_GOLD"]
     best_exp_fac = max(exp_facs, key=lambda f: float(exp_base_map[str(int(f["level"]))]), default=None)
     exp_pd = (0.05 * float(exp_base_map[str(int(best_exp_fac["level"]))])) if best_exp_fac else 0.0
+    allow_tp_drones = bool(econ.get("allow_tp_drones", True))
     tp_list = list(facs.get("trading_posts", []))
     tp_name_by_id = {tp["id"]: tp.get("name", tp["id"]) for tp in tp_list}
     labels = shift_labels if (shift_labels and len(shift_labels) == len(shifts)) else [f"S{i + 1}" for i in range(len(shifts))]
 
     if not uses_balanced_gold(config):
         total_bonus = 0.0
+        drone_lmd_hr = 0.0
+        drone_gold_prod_hr = 0.0
+        drone_gold_cons_hr = 0.0
+        drone_exp_hr = 0.0
         per_shift_targets: list[tuple[str, str]] = []
+        agg_nonbal: dict[str, list[Any]] = {}
+        total_nonbal_drones = 0.0
         for idx, (sh, wt) in enumerate(zip(shifts, shift_weights)):
-            cands: list[tuple[float, str]] = []
+            drones_wt = wt * sh.drone_rate_per_hour
+            cands: list[tuple[float, str, str, str, float, float]] = []
             if has_gold_fac:
-                cands.append((w_gold * gold_pd * lmd_per_gold, "Gold Factory"))
+                cands.append((w_gold * gold_pd * lmd_per_gold, "Gold Factory", "Gold Factory", "gold", gold_pd, 0.0))
             if best_exp_fac is not None:
-                cands.append((w_exp * exp_pd, f"EXP Factory Lv{best_exp_fac['level']}"))
+                exp_name = f"EXP Factory Lv{best_exp_fac['level']}"
+                cands.append((w_exp * exp_pd, exp_name, exp_name, "exp", exp_pd, 0.0))
+            if allow_tp_drones:
+                for tp in tp_list:
+                    tid = tp["id"]
+                    if tid in sh.rooms:
+                        r = sh.rooms[tid]
+                        if r.drone_lmd_per_drone > 0.0:
+                            tp_nm = tp_name_by_id[tid]
+                            cands.append(
+                                (
+                                    w_tr * r.drone_lmd_per_drone,
+                                    f"{tp_nm} ({r.drone_lmd_per_drone:.1f}/drone)",
+                                    tp_nm,
+                                    "tp",
+                                    r.drone_lmd_per_drone,
+                                    r.drone_gold_per_drone,
+                                )
+                            )
+            if not cands:
+                continue
+            best_val, best_lbl, tgt_name, kind, r1, r2 = max(cands, key=lambda x: x[0])
+            total_bonus += drones_wt * best_val
+            total_nonbal_drones += drones_wt
+            out_unit = "bars/d" if kind == "gold" else ("EXP/d" if kind == "exp" else "LMD/d")
+            if kind == "gold":
+                drone_gold_prod_hr += drones_wt * r1
+            elif kind == "exp":
+                drone_exp_hr += drones_wt * r1
+            else:
+                drone_lmd_hr += drones_wt * r1
+                drone_gold_cons_hr += drones_wt * r2
+            entry = agg_nonbal.setdefault(tgt_name, [0.0, 0.0, out_unit])
+            entry[0] += drones_wt
+            entry[1] += drones_wt * r1 * 24.0
+            per_shift_targets.append((labels[idx], best_lbl))
+        if not per_shift_targets:
+            return DroneAllocationResult(
+                bonus_per_hour=total_bonus,
+                drone_lmd_per_hour=drone_lmd_hr,
+                drone_gold_produced_per_hour=drone_gold_prod_hr,
+                drone_gold_consumed_per_hour=drone_gold_cons_hr,
+                drone_exp_per_hour=drone_exp_hr,
+            )
+        slices_nb: list[DroneTargetSlice] = []
+        if total_nonbal_drones > 1e-12:
+            for tgt_name, (d_hr, out_day, out_unit) in sorted(agg_nonbal.items(), key=lambda kv: -kv[1][0]):
+                share = d_hr / total_nonbal_drones
+                if share > 0.01:
+                    slices_nb.append(
+                        DroneTargetSlice(
+                            target=tgt_name,
+                            share_pct=100.0 * share,
+                            drones_per_hour=d_hr,
+                            output_per_day=out_day,
+                            output_unit=out_unit,
+                        )
+                    )
+        unique_tgts = {t for _, t in per_shift_targets}
+        summary = (
+            next(iter(unique_tgts))
+            if len(unique_tgts) == 1
+            else "; ".join(f"{lbl}: {tgt}" for lbl, tgt in per_shift_targets)
+        )
+        return DroneAllocationResult(
+            bonus_per_hour=total_bonus,
+            target_summary=summary,
+            drone_lmd_per_hour=drone_lmd_hr,
+            drone_gold_produced_per_hour=drone_gold_prod_hr,
+            drone_gold_consumed_per_hour=drone_gold_cons_hr,
+            drone_exp_per_hour=drone_exp_hr,
+            allocations=tuple(slices_nb),
+        )
+
+    # Balanced Gold mode: exact cross-shift priority-order GLOP LP
+    base_streams = extract_tp_streams(shifts, shift_weights, config)
+    base_g_prod = sum(wt * sh.gold_produced_per_hour for sh, wt in zip(shifts, shift_weights))
+    base_g_cons = sum(wt * sh.gold_consumed_per_hour for sh, wt in zip(shifts, shift_weights))
+    base_exp = sum(wt * sh.exp_per_hour for sh, wt in zip(shifts, shift_weights))
+    base_obj = score_balanced_gold_objective(base_streams, base_g_prod, base_exp, config)
+
+    d_budget = [wt * sh.drone_rate_per_hour for sh, wt in zip(shifts, shift_weights)]
+    total_drones = sum(d_budget)
+    if total_drones <= 1e-12:
+        return DroneAllocationResult()
+
+    from ortools.linear_solver import pywraplp
+
+    solver = pywraplp.Solver.CreateSolver("GLOP") or pywraplp.Solver.CreateSolver("SCIP")
+    if solver is None:
+        raise RuntimeError("No OR-Tools LP solver backend (GLOP, SCIP) is available.")
+
+    d_gold_vars: list[Any] = []
+    d_exp_vars: list[Any] = []
+    d_tp_entries: list[tuple[Any, float, float, str]] = []
+    for t, (sh, budget) in enumerate(zip(shifts, d_budget)):
+        if budget <= 1e-12:
+            continue
+        shift_alloc: list[Any] = []
+        if has_gold_fac:
+            dg = solver.NumVar(0.0, budget, f"dg_{t}")
+            d_gold_vars.append(dg)
+            shift_alloc.append(dg)
+        if best_exp_fac is not None:
+            de = solver.NumVar(0.0, budget, f"de_{t}")
+            d_exp_vars.append(de)
+            shift_alloc.append(de)
+        if allow_tp_drones:
             for tp in tp_list:
                 tid = tp["id"]
                 if tid in sh.rooms:
                     r = sh.rooms[tid]
-                    if r.drone_lmd_per_drone > 0.0:
-                        cands.append((w_tr * r.drone_lmd_per_drone, f"{tp_name_by_id[tid]} ({r.drone_lmd_per_drone:.1f}/drone)"))
-            if not cands:
-                continue
-            best_val, best_lbl = max(cands, key=lambda x: x[0])
-            total_bonus += wt * sh.drone_rate_per_hour * best_val
-            per_shift_targets.append((labels[idx], best_lbl))
-        if not per_shift_targets:
-            return total_bonus, ""
-        unique_tgts = {t for _, t in per_shift_targets}
-        if len(unique_tgts) == 1:
-            return total_bonus, next(iter(unique_tgts))
-        return total_bonus, "; ".join(f"{lbl}: {tgt}" for lbl, tgt in per_shift_targets)
+                    if r.drone_lmd_per_drone > 1e-9:
+                        dtp = solver.NumVar(0.0, budget, f"dtp_{t}_{tid}")
+                        d_tp_entries.append((dtp, r.drone_lmd_per_drone, r.drone_gold_per_drone, tp_name_by_id[tid]))
+                        shift_alloc.append(dtp)
+        if shift_alloc:
+            solver.Add(solver.Sum(shift_alloc) <= budget)
 
-    # Balanced Gold mode: exact piecewise allocation across Gold deficit, Gold surplus, and self-funded Gold+TP
-    def _bal_obj(tp_lmd: float, g_prod: float, g_cons: float, exp_hr: float) -> float:
-        eff_lmd = (tp_lmd * (g_prod / g_cons)) if (g_cons > g_prod and g_cons > 1e-9) else tp_lmd
-        excess_tp = max(0.0, tp_lmd - eff_lmd)
-        surplus = max(0.0, g_prod - g_cons)
-        return (
-            w_gold * (eff_lmd + EXCESS_TP_LMD_TIEBREAK * excess_tp + 0.05 * lmd_per_gold * surplus)
-            + w_exp * exp_hr
+    g_prod_expr = base_g_prod + (gold_pd * solver.Sum(d_gold_vars) if d_gold_vars else 0.0)
+    g_cons_expr = base_g_cons + (
+        solver.Sum([g_pd * v for v, _, g_pd, _ in d_tp_entries]) if d_tp_entries else 0.0
+    )
+    gold_sold = solver.NumVar(0.0, solver.infinity(), "gold_sold")
+    solver.Add(gold_sold <= g_prod_expr)
+    solver.Add(gold_sold <= g_cons_expr)
+
+    base_free_lmd = sum(lmd for lmd, g in base_streams if g <= 1e-12)
+    base_total_lmd = sum(lmd for lmd, _ in base_streams)
+    total_lmd_expr = base_total_lmd + (
+        solver.Sum([l_pd * v for v, l_pd, _, _ in d_tp_entries]) if d_tp_entries else 0.0
+    )
+
+    prem_gold_terms: list[Any] = []
+    prem_lmd_terms: list[Any] = []
+    for idx, (lmd, g) in enumerate(base_streams):
+        if g > 1e-12 and (lmd - lmd_per_gold * g) > 1e-9:
+            u = solver.NumVar(0.0, 1.0, f"ub_{idx}")
+            prem_gold_terms.append(g * u)
+            prem_lmd_terms.append((lmd - lmd_per_gold * g) * u)
+    for idx, (v, l_pd, g_pd, _nm) in enumerate(d_tp_entries):
+        if g_pd > 1e-12 and (l_pd - lmd_per_gold * g_pd) > 1e-9:
+            u = solver.NumVar(0.0, v.ub(), f"ud_{idx}")
+            solver.Add(u <= v)
+            prem_gold_terms.append(g_pd * u)
+            prem_lmd_terms.append((l_pd - lmd_per_gold * g_pd) * u)
+    if prem_gold_terms:
+        solver.Add(solver.Sum(prem_gold_terms) <= gold_sold)
+
+    eff_lmd_expr = (
+        base_free_lmd
+        + lmd_per_gold * gold_sold
+        + (solver.Sum(prem_lmd_terms) if prem_lmd_terms else 0.0)
+    )
+    surplus_gold_expr = g_prod_expr - gold_sold
+    exp_expr = base_exp + (exp_pd * solver.Sum(d_exp_vars) if d_exp_vars else 0.0)
+    solver.Maximize(
+        w_gold
+        * (
+            (1.0 - EXCESS_TP_LMD_TIEBREAK) * eff_lmd_expr
+            + EXCESS_TP_LMD_TIEBREAK * total_lmd_expr
+            + 0.05 * lmd_per_gold * surplus_gold_expr
         )
+        + w_exp * exp_expr
+    )
 
-    base_tp_lmd = sum(wt * sh.trading_lmd_per_hour for sh, wt in zip(shifts, shift_weights))
-    base_g_prod = sum(wt * sh.gold_produced_per_hour for sh, wt in zip(shifts, shift_weights))
-    base_g_cons = sum(wt * sh.gold_consumed_per_hour for sh, wt in zip(shifts, shift_weights))
-    base_exp = sum(wt * sh.exp_per_hour for sh, wt in zip(shifts, shift_weights))
-    base_obj = _bal_obj(base_tp_lmd, base_g_prod, base_g_cons, base_exp)
+    status = solver.Solve()
+    if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
+        return DroneAllocationResult()
 
-    cur_lmd, cur_gp, cur_gc, cur_exp = base_tp_lmd, base_g_prod, base_g_cons, base_exp
-    rem_d = [wt * sh.drone_rate_per_hour for sh, wt in zip(shifts, shift_weights)]
-    total_drones = sum(rem_d)
-    if total_drones <= 1e-12:
-        return 0.0, ""
-
-    best_tp_by_t: list[tuple[float, float, str]] = []
-    for sh in shifts:
-        best_tp = (0.0, 0.0, "")
-        best_score = -1e18
-        for tp in tp_list:
-            tid = tp["id"]
-            if tid in sh.rooms:
-                r = sh.rooms[tid]
-                if r.drone_lmd_per_drone > 0.0:
-                    sc = r.drone_lmd_per_drone - 0.05 * lmd_per_gold * r.drone_gold_per_drone
-                    if sc > best_score:
-                        best_score = sc
-                        best_tp = (r.drone_lmd_per_drone, r.drone_gold_per_drone, tp_name_by_id[tid])
-        best_tp_by_t.append(best_tp)
-
-    alloc_gold = 0.0
-    alloc_exp = 0.0
+    alloc_gold = sum(v.solution_value() for v in d_gold_vars)
+    alloc_exp = sum(v.solution_value() for v in d_exp_vars)
     alloc_tp_by_name: dict[str, float] = {}
-    exp_marginal = w_exp * exp_pd
+    alloc_tp_lmd_by_name: dict[str, float] = {}
+    drone_lmd_hr = 0.0
+    drone_gold_cons_hr = 0.0
+    final_streams = list(base_streams)
+    for v, l_pd, g_pd, tp_nm in d_tp_entries:
+        val = v.solution_value()
+        if val > 1e-9:
+            alloc_tp_by_name[tp_nm] = alloc_tp_by_name.get(tp_nm, 0.0) + val
+            alloc_tp_lmd_by_name[tp_nm] = alloc_tp_lmd_by_name.get(tp_nm, 0.0) + val * l_pd
+            drone_lmd_hr += val * l_pd
+            drone_gold_cons_hr += val * g_pd
+            final_streams.append((val * l_pd, val * g_pd))
 
-    # Phase 1: cover existing Gold deficit using drones from shifts with lowest TP drone yield first
-    if cur_gp < cur_gc - 1e-9 and has_gold_fac and cur_gc > 1e-9:
-        gold_marginal = w_gold * (1.0 - EXCESS_TP_LMD_TIEBREAK) * (cur_lmd / cur_gc) * gold_pd
-        if gold_marginal >= exp_marginal - 1e-9:
-            needed = (cur_gc - cur_gp) / gold_pd
-            for t in sorted(range(len(shifts)), key=lambda i: best_tp_by_t[i][0]):
-                if needed <= 1e-9:
-                    break
-                used = min(rem_d[t], needed)
-                if used > 0:
-                    rem_d[t] -= used
-                    needed -= used
-                    cur_gp += used * gold_pd
-                    alloc_gold += used
-
-    # Phase 2: consume existing Gold surplus using shifts with highest net TP drone yield first
-    if cur_gp > cur_gc + 1e-9:
-        for t in sorted(
-            range(len(shifts)),
-            key=lambda i: -(best_tp_by_t[i][0] - 0.05 * lmd_per_gold * best_tp_by_t[i][1]),
-        ):
-            lmd_pd, g_pd_tp, tp_nm = best_tp_by_t[t]
-            if g_pd_tp <= 1e-9 or rem_d[t] <= 1e-9 or cur_gp <= cur_gc + 1e-9:
-                continue
-            marginal = w_gold * (lmd_pd - 0.05 * lmd_per_gold * g_pd_tp)
-            if marginal >= exp_marginal - 1e-9:
-                used = min(rem_d[t], (cur_gp - cur_gc) / g_pd_tp)
-                rem_d[t] -= used
-                cur_lmd += used * lmd_pd
-                cur_gc += used * g_pd_tp
-                alloc_tp_by_name[tp_nm] = alloc_tp_by_name.get(tp_nm, 0.0) + used
-
-    # Phase 3: remaining drones go to self-funded Gold+TP co-allocation, EXP Factory, or surplus Gold
-    surplus_marginal = (w_gold * 0.05 * lmd_per_gold * gold_pd) if has_gold_fac else 0.0
-    for t in sorted(
-        range(len(shifts)),
-        key=lambda i: -(
-            (w_gold * best_tp_by_t[i][0] / (1.0 + best_tp_by_t[i][1] / gold_pd))
-            if (has_gold_fac and best_tp_by_t[i][1] > 1e-9)
-            else 0.0
-        ),
-    ):
-        if rem_d[t] <= 1e-9:
-            continue
-        lmd_pd, g_pd_tp, tp_nm = best_tp_by_t[t]
-        co_val = (
-            (w_gold * lmd_pd / (1.0 + g_pd_tp / gold_pd))
-            if (has_gold_fac and g_pd_tp > 1e-9)
-            else 0.0
-        )
-        if co_val > max(exp_marginal, surplus_marginal) + 1e-9:
-            d_tp = rem_d[t] / (1.0 + g_pd_tp / gold_pd)
-            d_g = rem_d[t] - d_tp
-            cur_lmd += d_tp * lmd_pd
-            cur_gc += d_tp * g_pd_tp
-            cur_gp += d_g * gold_pd
-            alloc_gold += d_g
-            alloc_tp_by_name[tp_nm] = alloc_tp_by_name.get(tp_nm, 0.0) + d_tp
-        elif exp_marginal >= surplus_marginal and best_exp_fac is not None:
-            cur_exp += rem_d[t] * exp_pd
-            alloc_exp += rem_d[t]
-        elif has_gold_fac:
-            cur_gp += rem_d[t] * gold_pd
-            alloc_gold += rem_d[t]
-        rem_d[t] = 0.0
-
-    bonus = max(0.0, _bal_obj(cur_lmd, cur_gp, cur_gc, cur_exp) - base_obj)
-    parts: list[tuple[float, str]] = []
+    drone_gold_prod_hr = gold_pd * alloc_gold
+    drone_exp_hr = exp_pd * alloc_exp
+    final_gp = base_g_prod + drone_gold_prod_hr
+    final_exp = base_exp + drone_exp_hr
+    bonus = max(0.0, score_balanced_gold_objective(final_streams, final_gp, final_exp, config) - base_obj)
+    slices: list[DroneTargetSlice] = []
     if alloc_gold / total_drones > 0.01:
-        parts.append((alloc_gold, f"Gold Factory ({100.0 * alloc_gold / total_drones:.0f}%)"))
+        slices.append(
+            DroneTargetSlice(
+                target="Gold Factory",
+                share_pct=100.0 * alloc_gold / total_drones,
+                drones_per_hour=alloc_gold,
+                output_per_day=drone_gold_prod_hr * 24.0,
+                output_unit="bars/d",
+            )
+        )
     if alloc_exp / total_drones > 0.01:
         exp_lbl = f"EXP Factory Lv{best_exp_fac['level']}" if best_exp_fac else "EXP Factory"
-        parts.append((alloc_exp, f"{exp_lbl} ({100.0 * alloc_exp / total_drones:.0f}%)"))
+        slices.append(
+            DroneTargetSlice(
+                target=exp_lbl,
+                share_pct=100.0 * alloc_exp / total_drones,
+                drones_per_hour=alloc_exp,
+                output_per_day=drone_exp_hr * 24.0,
+                output_unit="EXP/d",
+            )
+        )
     for tp_nm, val in alloc_tp_by_name.items():
         if val / total_drones > 0.01:
-            parts.append((val, f"{tp_nm} ({100.0 * val / total_drones:.0f}%)"))
-    parts.sort(key=lambda x: -x[0])
-    return bonus, ", ".join(lbl for _, lbl in parts)
+            slices.append(
+                DroneTargetSlice(
+                    target=tp_nm,
+                    share_pct=100.0 * val / total_drones,
+                    drones_per_hour=val,
+                    output_per_day=alloc_tp_lmd_by_name[tp_nm] * 24.0,
+                    output_unit="LMD/d",
+                )
+            )
+    slices.sort(key=lambda s: -s.drones_per_hour)
+
+    def _fmt_slice(s: DroneTargetSlice) -> str:
+        out_str = f"{s.output_per_day:.1f}" if s.output_unit == "bars/d" else f"{s.output_per_day:,.0f}"
+        return f"{s.target} {s.share_pct:.0f}% (~{s.drones_per_hour * 24.0:.0f}/d, +{out_str} {s.output_unit})"
+
+    return DroneAllocationResult(
+        bonus_per_hour=bonus,
+        target_summary=", ".join(_fmt_slice(s) for s in slices),
+        drone_lmd_per_hour=drone_lmd_hr,
+        drone_gold_produced_per_hour=drone_gold_prod_hr,
+        drone_gold_consumed_per_hour=drone_gold_cons_hr,
+        drone_exp_per_hour=drone_exp_hr,
+        allocations=tuple(slices),
+    )
+
+
+def evaluate_optimal_drone_allocation(
+    shifts: list[FullShiftEvaluation] | tuple[FullShiftEvaluation, ...],
+    shift_weights: list[float] | tuple[float, ...],
+    config: dict[str, Any],
+    shift_labels: list[str] | None = None,
+) -> tuple[float, str]:
+    """Allocate generated Power Plant drones to the highest-value actual staffed room(s)."""
+    res = evaluate_optimal_drone_allocation_detail(
+        shifts, shift_weights, config, shift_labels=shift_labels
+    )
+    return res.bonus_per_hour, res.target_summary
 
 
 def compute_drone_value(
@@ -2904,7 +3368,7 @@ def compute_drone_value(
     econ = config["economics"]
     facs = config["facilities"]
     presets = econ.get("focus_presets", {})
-    weights = presets.get(focus, econ["weights"])
+    weights = presets.get(focus, DEFAULT_FOCUS_PRESETS.get(focus, econ["weights"]))
     w_tr = float(weights["trading_lmd"])
     w_gold = float(weights["factory_gold_lmd_equiv"])
     w_exp = float(weights["factory_exp"])
@@ -2919,7 +3383,7 @@ def compute_drone_value(
         if f.get("product") != "F_GOLD":
             exp_base_hr = float(econ["exp_factory_base_exp_per_hour"][str(int(f["level"]))])
             candidates.append(drone_hours * exp_base_hr * w_exp)
-    if not uses_balanced_gold(config):
+    if not uses_balanced_gold(config) and bool(econ.get("allow_tp_drones", True)):
         for tp in facs.get("trading_posts", []):
             tp_cfg = econ["trading_post_base"][str(int(tp["level"]))]
             order_probs = tp_cfg["order_probs"]

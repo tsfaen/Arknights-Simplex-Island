@@ -558,7 +558,28 @@ class FullBaseInvariantTests(unittest.TestCase):
 
     def test_team_eval_cache_is_exact(self) -> None:
         syn = collect_roster_partner_requirements(self.all_ops)
-        regs = generate_stage2_regimes(self.all_ops, self.cfg_243, max_regimes=2)
+        regs = generate_stage2_regimes(self.all_ops, self.cfg_243, max_regimes=None)
+        # Pick up to 8 diverse regimes covering distinct token/drain/global/faction combinations
+        diverse_regs = []
+        seen_sigs: set[tuple] = set()
+        for r in regs:
+            t = r.tokens
+            sig = (
+                t.cc_global_tp_eff,
+                t.cc_global_fac_eff,
+                t.cc_other_room_drain_mod,
+                t.gladiia_cc_rate,
+                t.effective_power_plants,
+                t.worldly_plight > 0,
+                t.perception_info,
+                t.cc_kjerag_tp_limit > 0,
+                t.cc_pinus_exp_eff > 0,
+            )
+            if sig not in seen_sigs:
+                seen_sigs.add(sig)
+                diverse_regs.append(r)
+            if len(diverse_regs) >= 8:
+                break
         eval_cache: dict[tuple, object] = {}
         for fid in ("tp_1", "fac_1", "fac_3"):
             fac = next(
@@ -566,7 +587,7 @@ class FullBaseInvariantTests(unittest.TestCase):
                 for f in self.cfg_243["facilities"]["trading_posts"] + self.cfg_243["facilities"]["factories"]
                 if f["id"] == fid
             )
-            for reg in regs:
+            for reg in diverse_regs:
                 uncached = generate_room_teams_full(
                     self.all_ops,
                     fac,
@@ -601,6 +622,51 @@ class FullBaseInvariantTests(unittest.TestCase):
                     self.assertEqual(u.gold_prod_per_hour, c.gold_prod_per_hour)
                     self.assertEqual(u.exp_per_hour, c.exp_per_hour)
                     self.assertEqual(u.max_drain, c.max_drain)
+                    self.assertEqual(u.primary_value, c.primary_value)
+
+        # Mutating irrelevant token/regime fields must still hit ROOM_TEAMS and stay bit-identical
+        from dataclasses import replace as dc_replace
+        base_reg = regs[0]
+        exp_fac = next(f for f in self.cfg_243["facilities"]["factories"] if f["product"] == "F_EXP")
+        mut_tok = dc_replace(
+            base_reg.tokens,
+            cc_support_room_drain_mod=base_reg.tokens.cc_support_room_drain_mod - 0.15,
+            cc_global_gold_eff=base_reg.tokens.cc_global_gold_eff + 7.0,
+            blacksteel_in_base=base_reg.tokens.blacksteel_in_base + 2,
+            rhine_in_base=base_reg.tokens.rhine_in_base + 2,
+        )
+        cache_before = len(eval_cache)
+        uncached_mut = generate_room_teams_full(
+            self.all_ops,
+            exp_fac,
+            mut_tok,
+            self.cfg_243,
+            syn,
+            excluded_ids=base_reg.reserved_ids,
+            duration_hours=12.0,
+            max_teams=80,
+            regime_elite_facs=base_reg.regime_elite_facs + 1,
+            regime_sui_facs=base_reg.regime_sui_facs + 1,
+            cap_window_hours=12.0,
+        )
+        cached_mut = generate_room_teams_full(
+            self.all_ops,
+            exp_fac,
+            mut_tok,
+            self.cfg_243,
+            syn,
+            excluded_ids=base_reg.reserved_ids,
+            duration_hours=12.0,
+            max_teams=80,
+            regime_elite_facs=base_reg.regime_elite_facs + 1,
+            regime_sui_facs=base_reg.regime_sui_facs + 1,
+            cap_window_hours=12.0,
+            eval_cache=eval_cache,  # type: ignore[arg-type]
+        )
+        self.assertEqual(len(eval_cache), cache_before)
+        self.assertEqual([t.op_ids for t in uncached_mut], [t.op_ids for t in cached_mut])
+        self.assertEqual([t.exp_per_hour for t in uncached_mut], [t.exp_per_hour for t in cached_mut])
+        self.assertEqual([t.max_drain for t in uncached_mut], [t.max_drain for t in cached_mut])
 
     def test_cyclic_milp_dedup_cache_is_exact(self) -> None:
         from unittest.mock import patch

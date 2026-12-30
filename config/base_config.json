@@ -42,20 +42,30 @@
       "factory_exp": 1.0
     },
     "focus_presets": {
+      "exp": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 1.0,
+        "factory_exp": 4.0
+      },
+      "lean_exp": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 1.0,
+        "factory_exp": 2.0
+      },
       "parity": {
         "trading_lmd": 1.0,
         "factory_gold_lmd_equiv": 1.0,
+        "factory_exp": 1.0
+      },
+      "lean_gold": {
+        "trading_lmd": 1.0,
+        "factory_gold_lmd_equiv": 2.0,
         "factory_exp": 1.0
       },
       "gold": {
         "trading_lmd": 1.0,
         "factory_gold_lmd_equiv": 4.0,
         "factory_exp": 1.0
-      },
-      "exp": {
-        "trading_lmd": 1.0,
-        "factory_gold_lmd_equiv": 1.0,
-        "factory_exp": 4.0
       }
     }
   },

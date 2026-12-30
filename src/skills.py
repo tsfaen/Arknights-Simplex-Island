@@ -216,6 +216,12 @@ SOUBO_ADVENTURERS_NAMES: frozenset[str] = frozenset({
     "Terra Research Commission",
 })
 
+HOUEI_HUNTING_SQUAD_NAMES: frozenset[str] = frozenset({
+    "Violet Mizutsune Orchid",
+    "Zinogre S Catapult",
+    "Rhodes Island Recon",
+})
+
 KNIGHT_OPERATOR_NAMES: frozenset[str] = frozenset({
     "Gravel",
     "Blemishine",
@@ -229,6 +235,7 @@ KNIGHT_OPERATOR_NAMES: frozenset[str] = frozenset({
     "Młynar",
     "Viviana",
     "Degenbrecher",
+    "'Justice Knight'",
 })
 
 DURIN_OPERATOR_NAMES: frozenset[str] = frozenset({
@@ -319,7 +326,10 @@ class BaseTokens:
     sui_non_dorm: int = 0
     abyssal_in_base: int = 0
     abyssal_non_dorm: int = 0
+    abyssal_dorm: int = 0
+    abyssal_dorm_full_equiv: float = 0.0
     abyssal_in_facs: int = 0
+    token_segments: tuple[tuple[float, int, int], ...] = ()
     total_dorm_levels: int = 0
     dorm_operators_count: int = 0
     reception_level: int = 0
@@ -574,6 +584,9 @@ def parse_power_skill(sk: ActiveSkill) -> PowerSkillInfo:
         special_tag = "confess_laterano"
     elif bid == "power_rec_spd&dorm&lv[000]":
         special_tag = "philae_dorm_drone"
+    elif bid == "power_rec_spd&addition[000]":
+        special_tag = "spuria_drone_ramp_e0"
+        drone_pct = 0.0
     elif bid == "power_rec_spd&addition[001]":
         special_tag = "spuria_drone_ramp"
         drone_pct = 0.0
@@ -1001,19 +1014,24 @@ PARTNER_SYNERGY_RULES: tuple[PartnerSynergyRule, ...] = (
         trigger_buff_ids=frozenset({"trade_ord_spd&cost_P[000]"}),
         room_types=frozenset({"TRADING"}),
         partner_names=frozenset({"Lappland"}),
-        ranking_bonus=30.0,
+        ranking_bonus=55.0,
     ),
     PartnerSynergyRule(
         trigger_buff_ids=frozenset({"trade_ord_limit&cost_P[020]", "trade_ord_spd_ext[020]", "trade_ord_spd_ext[021]"}),
-        room_types=frozenset({"TRADING", "MANUFACTURE"}),
+        room_types=frozenset({"TRADING"}),
         partner_names=frozenset({"Vigil"}),
         ranking_bonus=30.0,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"trade_ord_spd_ext[020]", "trade_ord_spd_ext[021]"}),
+        room_types=frozenset({"MANUFACTURE"}),
+        partner_names=frozenset({"Vigil"}),
     ),
     PartnerSynergyRule(
         trigger_buff_ids=frozenset({"trade_ord_spd_par[000]", "trade_ord_spd&par[001]"}),
         room_types=frozenset({"TRADING"}),
         partner_names=frozenset({"Siege"}),
-        ranking_bonus=30.0,
+        ranking_bonus=35.0,
     ),
     PartnerSynergyRule(
         trigger_buff_ids=frozenset({"trade_ord_spd_par[000]", "trade_ord_spd&par[001]"}),
@@ -1036,19 +1054,16 @@ PARTNER_SYNERGY_RULES: tuple[PartnerSynergyRule, ...] = (
         trigger_buff_ids=frozenset({"trade_ord_par&per[000]", "trade_ord_par&per[001]"}),
         room_types=frozenset({"TRADING", "MANUFACTURE"}),
         partner_names=frozenset({"Ines"}),
-        ranking_bonus=30.0,
     ),
     PartnerSynergyRule(
         trigger_buff_ids=frozenset({"trade_ord_par&per[001]"}),
         room_types=frozenset({"TRADING", "MANUFACTURE"}),
         partner_names=frozenset({"W"}),
-        ranking_bonus=30.0,
     ),
     PartnerSynergyRule(
         trigger_buff_ids=frozenset({"trade_ord_spd_ext[000]", "trade_ord_spd_ext[001]"}),
         room_types=frozenset({"TRADING", "MANUFACTURE"}),
         partner_names=frozenset({"Ulpianus"}),
-        ranking_bonus=30.0,
     ),
     PartnerSynergyRule(
         trigger_buff_ids=frozenset({"manu_prod_spd_double[000]"}),
@@ -1084,6 +1099,12 @@ PARTNER_SYNERGY_RULES: tuple[PartnerSynergyRule, ...] = (
         products=frozenset({"F_GOLD"}),
         group_id="rhine",
         exclude_alters=True,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"trade_ord_spd&limit_tag[000]"}),
+        room_types=frozenset({"TRADING"}),
+        partner_names=HOUEI_HUNTING_SQUAD_NAMES,
+        ranking_bonus=20.0,
     ),
 )
 
