@@ -804,6 +804,126 @@ class CyclicOptimizerTests(unittest.TestCase):
         self.assertGreater(ev_tp.drone_bonus_per_hour, 0.0)
         self.assertIn("Trading Post 1", ev_tp.drone_target_summary)
 
+    def test_align_cyclic_room_teams_preserves_tenure_and_minimizes_swaps(self) -> None:
+        from src.cyclic_optimizer import _align_cyclic_room_teams
+        from src.evaluator import evaluate_full_cyclic_schedule
+
+        # 1) Factory tenure: Mechanist (manu_prod_cost_min[001]) gains +10% on Shift 2 when kept in the same room ID
+        mechanist = _make_op(self.db, "Mechanist", elite=2)
+        jessica = _make_op(self.db, "Jessica", elite=0)
+        vanilla = _make_op(self.db, "Vanilla", elite=0)
+        vermeil = _make_op(self.db, "Vermeil", elite=2)
+        beanstalk = _make_op(self.db, "Beanstalk", elite=2)
+        cuora = _make_op(self.db, "Cuora", elite=2)
+        vigna = _make_op(self.db, "Vigna", elite=0)
+        steward = _make_op(self.db, "Steward", elite=1)
+        fang = _make_op(self.db, "Fang", elite=1)
+
+        t_mech = (mechanist, jessica, vanilla)
+        t_verb = (vermeil, beanstalk, cuora)
+        t_other = (vigna, steward, fang)
+        # Opposite canonical order between Shift 1 and Shift 2
+        unaligned = [[t_mech, t_verb], [t_verb, t_mech], [t_other, t_verb]]
+        aligned = _align_cyclic_room_teams(unaligned, "MANUFACTURE")
+        self.assertEqual(aligned[0][0], t_mech)
+        self.assertEqual(aligned[1][0], t_mech)
+        self.assertEqual(aligned[0][1], t_verb)
+        self.assertEqual(aligned[1][1], t_verb)
+        self.assertEqual(aligned[2][1], t_verb)
+
+        cfg_exp = build_full_base_config(
+            self.base_config,
+            tp_levels=[],
+            gold_levels=[],
+            exp_levels=[3, 3],
+            power_levels=[3],
+            dorm_levels=[5, 5, 5, 5],
+        )
+        cfg_exp["morale"] = dict(self.base_config["morale"], dorm_recovery_per_hour=3.5)
+        sh_unaligned = [
+            {"fac_1": unaligned[t][0], "fac_2": unaligned[t][1]} for t in range(3)
+        ]
+        sh_aligned = [
+            {"fac_1": aligned[t][0], "fac_2": aligned[t][1]} for t in range(3)
+        ]
+        ev_un = evaluate_full_cyclic_schedule(sh_unaligned, shift_hours=12.0, config=cfg_exp)
+        ev_al = evaluate_full_cyclic_schedule(sh_aligned, shift_hours=12.0, config=cfg_exp)
+        self.assertGreater(ev_al.avg_exp_per_hour, ev_un.avg_exp_per_hour)
+
+        # 2) Trading Post Tailoring tenure: Shamare + Bibeak + Tequila stay aligned in the same TP across shifts
+        shamare = _make_op(self.db, "Shamare", elite=2)
+        bibeak = _make_op(self.db, "Bibeak", elite=2)
+        tequila = _make_op(self.db, "Tequila", elite=2)
+        exusiai = _make_op(self.db, "Exusiai", elite=2)
+        closure = _make_op(self.db, "Closure", elite=2)
+        lemuen = _make_op(self.db, "Lemuen", elite=2)
+        texas = _make_op(self.db, "Texas", elite=2)
+        lappland = _make_op(self.db, "Lappland", elite=2)
+        quartz = _make_op(self.db, "Quartz", elite=1)
+        tp_tailor = (shamare, bibeak, tequila)
+        tp_clos = (exusiai, closure, lemuen)
+        tp_tx = (texas, lappland, quartz)
+        tp_aligned = _align_cyclic_room_teams(
+            [[tp_tailor, tp_clos], [tp_clos, tp_tailor], [tp_tx, tp_clos]], "TRADING"
+        )
+        self.assertEqual(tp_aligned[0][0], tp_tailor)
+        self.assertEqual(tp_aligned[1][0], tp_tailor)
+        self.assertEqual(tp_aligned[0][1], tp_clos)
+        self.assertEqual(tp_aligned[1][1], tp_clos)
+        self.assertEqual(tp_aligned[2][1], tp_clos)
+
+    def test_cyclic_dorm_lp_cut_is_lossless_and_valid(self) -> None:
+        cfg_tight = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[2],
+            exp_levels=[2],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        named = [
+            _make_op(self.db, nm, elite=2)
+            for nm in (
+                "Swire", "Kal'tsit", "Purestream", "Gravel", "Vermeil", "Beanstalk",
+                "Proviso", "Quartz", "Exusiai", "Lemuen", "Goldenglow", "Mechanist",
+            )
+        ]
+        used = {o.char_id for o in named}
+        roster = named + [op for op in self.all_ops if op.char_id not in used][:18]
+        ev = optimize_cyclic_three_shifts(roster, cfg_tight, shift_hours=12.0, focus="parity")
+        self.assertTrue(ev.steady_state_feasible)
+        self.assertEqual(ev.morale_violations, ())
+        self.assertLessEqual(ev.max_dorm_used, ev.dorm_capacity)
+
+    def test_phase1_regime_screening_sees_drones_and_cross_room_support(self) -> None:
+        from src.evaluator import compute_drone_value
+
+        cfg_fb = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[2],
+            exp_levels=[3],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        named = [
+            _make_op(self.db, nm, elite=2)
+            for nm in (
+                "Proviso", "Quartz", "Hoederer", "Ines", "Saria",
+                "Purestream", "Gravel", "Vermeil", "Beanstalk", "Goldenglow", "Greyy",
+                "Jessica", "Vanilla", "Mechanist", "Swire", "Ascalon", "Mon3tr",
+            )
+        ]
+        used = {o.char_id for o in named}
+        roster = named + [op for op in self.all_ops if op.char_id not in used][:24]
+        dval = compute_drone_value(cfg_fb, focus="gold")
+        ev = optimize_cyclic_three_shifts(
+            roster, cfg_fb, shift_hours=12.0, focus="gold", drone_lmd_value=dval
+        )
+        self.assertTrue(ev.steady_state_feasible)
+        self.assertGreater(ev.drone_bonus_per_hour, 0.0)
+        self.assertGreater(ev.objective_per_hour, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

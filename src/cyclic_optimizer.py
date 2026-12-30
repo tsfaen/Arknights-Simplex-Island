@@ -76,6 +76,8 @@ from src.optimizer import (
 from src.roster import OwnedOperator
 from src.skills import (
     OPERATION_PLATFORM_NAMES,
+    TRADING_TAILORING_HIGH,
+    TRADING_TAILORING_SLIGHT,
     BaseContext,
     BaseTokens,
     collect_roster_partner_requirements,
@@ -83,6 +85,98 @@ from src.skills import (
     parse_control_skill,
     parse_office_skill,
 )
+
+# Skills whose effective output depends on consecutive-shift tenure (`op_prior_room_hours`) in the same room ID.
+_FACTORY_TENURE_BUFF_IDS: frozenset[str] = frozenset({
+    "manu_prod_spd_addition[030]",
+    "manu_prod_spd_addition[031]",
+    "manu_prod_spd_addition[040]",
+    "manu_prod_spd_addition[041]",
+    "manu_prod_spd_addition[100]",
+    "manu_prod_cost_min[001]",
+})
+_TRADING_TENURE_BUFF_IDS: frozenset[str] = TRADING_TAILORING_HIGH | TRADING_TAILORING_SLIGHT
+_POWER_TENURE_BUFF_IDS: frozenset[str] = frozenset({
+    "power_rec_spd&addition[000]",
+    "power_rec_spd&addition[001]",
+})
+
+
+def _op_continuity_weight(op: OwnedOperator, room_type: str) -> int:
+    if room_type == "MANUFACTURE":
+        if any(sk.buff_id in _FACTORY_TENURE_BUFF_IDS for sk in op.factory_skills):
+            return 100
+    elif room_type == "TRADING":
+        if any(sk.buff_id in _TRADING_TENURE_BUFF_IDS for sk in op.trading_skills):
+            return 100
+    elif room_type == "POWER":
+        if any(sk.buff_id in _POWER_TENURE_BUFF_IDS for sk in op.skills_for_room("POWER")):
+            return 100
+    return 1
+
+
+def _align_cyclic_room_teams(
+    teams_by_shift: list[list[tuple[OwnedOperator, ...]]],
+    room_type: str,
+) -> list[list[tuple[OwnedOperator, ...]]]:
+    """Permute identical-room assignments across shifts to preserve room tenure and minimize swaps."""
+    num_shifts = len(teams_by_shift)
+    if num_shifts <= 1:
+        return teams_by_shift
+    m = len(teams_by_shift[0])
+    if m <= 1 or any(len(teams) != m for teams in teams_by_shift):
+        return teams_by_shift
+
+    weights_by_shift: list[list[dict[str, int]]] = [
+        [{op.char_id: _op_continuity_weight(op, room_type) for op in team} for team in teams]
+        for teams in teams_by_shift
+    ]
+
+    def _pair_score(
+        t_a: int,
+        perm_a: tuple[int, ...],
+        t_b: int,
+        perm_b: tuple[int, ...],
+    ) -> int:
+        wa = weights_by_shift[t_a]
+        wb = weights_by_shift[t_b]
+        score = 0
+        for slot in range(m):
+            da = wa[perm_a[slot]]
+            db = wb[perm_b[slot]]
+            for cid, w in da.items():
+                if cid in db:
+                    score += w
+        return score
+
+    id_perm = tuple(range(m))
+    all_perms = list(permutations(range(m)))
+    best_perms: list[tuple[int, ...]] = [id_perm] * num_shifts
+
+    if num_shifts == 3 and m <= 3:
+        best_sc = -1
+        for p1 in all_perms:
+            s01 = _pair_score(0, id_perm, 1, p1)
+            for p2 in all_perms:
+                sc = s01 + _pair_score(1, p1, 2, p2) + _pair_score(2, p2, 0, id_perm)
+                if sc > best_sc:
+                    best_sc = sc
+                    best_perms = [id_perm, p1, p2]
+    else:
+        for t in range(1, num_shifts):
+            prev_p = best_perms[t - 1]
+            best_sc = -1
+            best_p = id_perm
+            for p in all_perms:
+                sc = _pair_score(t - 1, prev_p, t, p)
+                if t == num_shifts - 1:
+                    sc += _pair_score(t, p, 0, id_perm)
+                if sc > best_sc:
+                    best_sc = sc
+                    best_p = p
+            best_perms[t] = best_p
+
+    return [[teams_by_shift[t][p] for p in best_perms[t]] for t in range(num_shifts)]
 
 
 def _compute_team_op_drains(
@@ -1553,6 +1647,23 @@ def _solve_cyclic_milp_model(
             # Infinite-horizon cyclic balance: morale burned per cycle <= morale recovered in Dorms
             if total_rec_terms:
                 solver.Add(burn_expr <= solver.Sum(total_rec_terms))
+                # Valid LP strengthening cut: burning >0 morale on shift t_w requires resting on some t2 != t_w
+                for t_w in range(num_shifts):
+                    other_r = [
+                        rest_vars[(cid, t2)]
+                        for t2 in range(num_shifts)
+                        if t2 != t_w and (cid, t2) in rest_vars
+                    ]
+                    if cid in support_drains_by_t[t_w]:
+                        if support_drains_by_t[t_w][cid] > 1e-9 and other_r:
+                            solver.Add(solver.Sum(other_r) >= 1)
+                    else:
+                        pos_w = [xv for d_c, xv in op_drain_terms.get((cid, t_w), []) if d_c > 1e-9]
+                        if pos_w:
+                            if other_r:
+                                solver.Add(solver.Sum(other_r) >= solver.Sum(pos_w))
+                            else:
+                                solver.Add(solver.Sum(pos_w) == 0)
             else:
                 solver.Add(burn_expr <= 1e-9)
             # No intra-cycle depletion below 0 morale
@@ -1685,24 +1796,50 @@ def _solve_cyclic_milp_model(
     if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
         return None
 
-    out_assigns: list[dict[str, tuple[OwnedOperator, ...]]] = []
+    out_assigns: list[dict[str, tuple[OwnedOperator, ...]]] = [{fid: () for fid in all_fids} for _ in range(num_shifts)]
     sup_assigns: list[dict[str, tuple[OwnedOperator, ...]]] = [{} for _ in range(num_shifts)]
     rest_by_t: list[set[str]] = [set() for _ in range(num_shifts)]
-    for t in range(num_shifts):
-        prod_t: dict[str, tuple[OwnedOperator, ...]] = {fid: () for fid in all_fids}
-        for tpl in templates:
-            k = tpl.key
-            chosen = [tc for tc, v in vars_by_t[t][k] if v.solution_value() > 0.5]
-            chosen.sort(key=lambda tc: (-tc.primary_value, tc.max_drain))
-            for fid, tc in zip(tpl.facility_ids, chosen):
-                prod_t[fid] = tc.operators
-        out_assigns.append(prod_t)
 
+    for tpl in templates:
+        k = tpl.key
+        teams_by_shift: list[list[tuple[OwnedOperator, ...]]] = []
+        for t in range(num_shifts):
+            chosen = [tc for tc, v in vars_by_t[t][k] if v.solution_value() > 0.5]
+            chosen.sort(key=lambda tc: (-tc.primary_value, tc.max_drain, tuple(sorted(tc.op_ids))))
+            teams_by_shift.append([tc.operators for tc in chosen])
+        aligned_teams = _align_cyclic_room_teams(teams_by_shift, tpl.representative["room_type"])
+        for t in range(num_shifts):
+            for fid, ops in zip(tpl.facility_ids, aligned_teams[t]):
+                out_assigns[t][fid] = ops
+
+    chosen_power_by_t: list[list[SupportPowerCand]] = []
+    for t in range(num_shifts):
         if free_power_slots_by_t and free_power_slots_by_t[t]:
             chosen_p = [pc for pc, vp in pwr_vars_by_t[t] if vp.solution_value() > 0.5]
             chosen_p.sort(key=lambda pc: (-pc.drone_delta, pc.drain_per_hour, pc.op.name))
-            for pid, pc in zip(free_power_slots_by_t[t], chosen_p):
-                sup_assigns[t][pid] = (pc.op,)
+            chosen_power_by_t.append(chosen_p)
+        else:
+            chosen_power_by_t.append([])
+    if (
+        free_power_slots_by_t
+        and len(free_power_slots_by_t) == num_shifts
+        and len(free_power_slots_by_t[0]) >= 2
+        and all(slots == free_power_slots_by_t[0] for slots in free_power_slots_by_t)
+    ):
+        aligned_power = _align_cyclic_room_teams(
+            [[(pc.op,) for pc in chosen_p] for chosen_p in chosen_power_by_t],
+            "POWER",
+        )
+        for t in range(num_shifts):
+            for pid, ops in zip(free_power_slots_by_t[t], aligned_power[t]):
+                sup_assigns[t][pid] = ops
+    else:
+        for t in range(num_shifts):
+            if free_power_slots_by_t and free_power_slots_by_t[t]:
+                for pid, pc in zip(free_power_slots_by_t[t], chosen_power_by_t[t]):
+                    sup_assigns[t][pid] = (pc.op,)
+
+    for t in range(num_shifts):
         if office_def:
             chosen_o = [oc for oc, vo in off_vars_by_t[t] if vo.solution_value() > 0.5]
             if chosen_o:
@@ -2043,6 +2180,9 @@ def optimize_cyclic_three_shifts(
             solve_a=True,
             solve_b=False,
             time_limit_ms=8000,
+            drone_lmd_value=drone_lmd_value,
+            reg_a=reg,
+            duration_a=shift_hours,
         )
         prod_a = solved[0] if solved else {f["id"]: () for f in facilities_ordered}
         used = set(reg.reserved_ids) | {op.char_id for ops in prod_a.values() for op in ops}
@@ -2198,6 +2338,9 @@ def optimize_cyclic_three_shifts(
             solve_a=True,
             solve_b=False,
             time_limit_ms=2000,
+            drone_lmd_value=drone_lmd_value,
+            reg_a=reg_t,
+            duration_a=shift_hours,
         )
         prod_fast = solved_fast[0] if solved_fast else {f["id"]: () for f in facilities_ordered}
         used_fast = set(reg_t.reserved_ids) | {op.char_id for ops in prod_fast.values() for op in ops}
