@@ -232,10 +232,18 @@ class CliAndGuiHelperTests(unittest.TestCase):
 
         from src.evaluator import compute_drone_value
         dval = compute_drone_value(cfg_fb, focus="parity")
+        ev_c3_dv = optimize_cyclic_three_shifts(
+            self.owned_ops, cfg_fb, shift_hours=12.0, drone_lmd_value=dval
+        )
         rep_c3_dv = gui_app.build_cyclic_text_report(
-            "test", len(self.owned_ops), ev_c3, cfg_fb, drone_lmd_value=dval
+            "test", len(self.owned_ops), ev_c3_dv, cfg_fb, drone_lmd_value=dval
         )
         self.assertIn("value_drones=on", rep_c3_dv)
+        self.assertIn("drones)", rep_c3_dv)
+        self.assertIn("Drone Target   : ", rep_c3_dv)
+        self.assertNotIn("Drone Target   : +", rep_c3_dv)
+        self.assertNotIn("value/hr (", rep_c3_dv)
+        self.assertNotIn("-0.00 bars/day", rep_c3_dv)
 
         out_default = self.tmp_path / "dv_default.json"
         out_off = self.tmp_path / "dv_off.json"
@@ -263,6 +271,41 @@ class CliAndGuiHelperTests(unittest.TestCase):
         self.assertTrue(d_default["value_drones"])
         self.assertGreater(d_default["drone_lmd_value"], 0.0)
         self.assertFalse(d_default["auto_factory_split"])
+        ca_on = d_default["cycle_averages"]
+        ca_off = d_off["cycle_averages"]
+        for key in (
+            "drone_lmd_per_day",
+            "drone_gold_produced_per_day",
+            "drone_gold_consumed_per_day",
+            "drone_exp_per_day",
+            "total_trading_lmd_per_day",
+            "total_gold_produced_per_day",
+            "total_gold_consumed_per_day",
+            "total_net_gold_per_day",
+            "total_exp_per_day",
+        ):
+            self.assertIn(key, ca_on)
+            self.assertIn(key, ca_off)
+        self.assertAlmostEqual(
+            ca_on["total_trading_lmd_per_day"],
+            ca_on["trading_lmd_per_day"] + ca_on["drone_lmd_per_day"],
+            delta=0.2,
+        )
+        self.assertAlmostEqual(
+            ca_on["total_exp_per_day"],
+            ca_on["exp_per_day"] + ca_on["drone_exp_per_day"],
+            delta=0.2,
+        )
+        self.assertAlmostEqual(
+            ca_on["total_net_gold_per_day"],
+            ca_on["total_gold_produced_per_day"] - ca_on["total_gold_consumed_per_day"],
+            delta=0.05,
+        )
+        self.assertEqual(ca_off["drone_lmd_per_day"], 0.0)
+        self.assertEqual(ca_off["drone_gold_produced_per_day"], 0.0)
+        self.assertEqual(ca_off["drone_gold_consumed_per_day"], 0.0)
+        self.assertEqual(ca_off["drone_exp_per_day"], 0.0)
+        self.assertAlmostEqual(ca_off["total_exp_per_day"], ca_off["exp_per_day"], delta=0.2)
         self.assertFalse(d_off["value_drones"])
         self.assertEqual(d_off["drone_lmd_value"], 0.0)
         self.assertFalse(d_off["auto_factory_split"])

@@ -835,6 +835,75 @@ class FullBaseCCPowerTests(unittest.TestCase):
             f"Unexpected multi-TP summary: {sum_multi}",
         )
 
+    def test_drone_allocation_detail_reports_exact_resource_deltas_and_daily_units(self) -> None:
+        from src.evaluator import (
+            evaluate_full_shift,
+            evaluate_optimal_drone_allocation,
+            evaluate_optimal_drone_allocation_detail,
+        )
+        from src.optimizer import apply_focus_weights
+
+        cfg_p = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[2, 2, 2],
+            exp_levels=[3, 3],
+            power_levels=[3, 3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        cfg_gold = apply_focus_weights(cfg_p, "gold")
+        proviso = _make_op(self.db, "Proviso", elite=2)
+        quartz = _make_op(self.db, "Quartz", elite=1)
+        fang = _make_op(self.db, "Fang", elite=1)
+        purestream = _make_op(self.db, "Purestream", elite=2)
+        goldenglow = _make_op(self.db, "Goldenglow", elite=2)
+        greyy = _make_op(self.db, "Greyy", elite=0)
+
+        sh1 = evaluate_full_shift(
+            {"tp_1": (proviso, quartz), "fac_1": (purestream,), "power_1": (goldenglow,), "power_2": (greyy,)},
+            cfg_gold, duration_hours=12.0, cap_window_hours=12.0,
+        )
+        sh2 = evaluate_full_shift(
+            {"tp_1": (fang, quartz), "fac_1": (purestream,), "power_1": (goldenglow,), "power_2": (greyy,)},
+            cfg_gold, duration_hours=12.0, cap_window_hours=12.0,
+        )
+
+        detail = evaluate_optimal_drone_allocation_detail([sh1, sh2], [0.5, 0.5], cfg_gold)
+        b_wrap, s_wrap = evaluate_optimal_drone_allocation([sh1, sh2], [0.5, 0.5], cfg_gold)
+        self.assertAlmostEqual(detail.bonus_per_hour, b_wrap, places=6)
+        self.assertEqual(detail.target_summary, s_wrap)
+        self.assertGreater(detail.drone_gold_produced_per_hour, 0.0)
+        self.assertGreater(detail.drone_lmd_per_hour, 0.0)
+        self.assertGreater(detail.drone_gold_consumed_per_hour, 0.0)
+        self.assertAlmostEqual(detail.drone_exp_per_hour, 0.0, places=6)
+        self.assertIn("bars/d", detail.target_summary)
+        self.assertIn("LMD/d", detail.target_summary)
+
+        # Verify exp focus sends 100% of drones to EXP Factory Lv3 with exact EXP/d delta
+        cfg_exp = apply_focus_weights(
+            build_full_base_config(
+                self.base_config,
+                tp_levels=[2],
+                gold_levels=[3, 3],
+                exp_levels=[3],
+                power_levels=[3, 3],
+                dorm_levels=[1, 1, 1, 1],
+            ),
+            "exp",
+        )
+        sh_exp = evaluate_full_shift(
+            {"tp_1": (fang,), "fac_1": (purestream,), "fac_2": (purestream,), "fac_3": (fang,), "power_1": (goldenglow,), "power_2": (greyy,)},
+            cfg_exp, duration_hours=12.0, cap_window_hours=12.0,
+        )
+        det_exp = evaluate_optimal_drone_allocation_detail([sh_exp], [1.0], cfg_exp)
+        self.assertGreater(det_exp.drone_exp_per_hour, 0.0)
+        self.assertIn("EXP/d", det_exp.target_summary)
+        self.assertAlmostEqual(
+            det_exp.drone_exp_per_hour,
+            sh_exp.drone_rate_per_hour * 0.05 * float(cfg_exp["economics"]["exp_factory_base_exp_per_hour"]["3"]),
+            places=5,
+        )
+
     def test_milp_drone_no_phantom_vanilla_tp_for_pepe_only(self) -> None:
         from ortools.linear_solver import pywraplp
         from src.full_base_optimizer import (

@@ -261,6 +261,67 @@ def build_text_report(
     return "\n".join(lines)
 
 
+def _format_net_gold(val: float, decimals: int = 2) -> str:
+    if abs(val) < 0.5 * (10 ** (-decimals)):
+        val = 0.0
+    return f"{val:+.{decimals}f}"
+
+
+def _format_production_summary_lines(
+    ev: FullTwoShiftEvaluation | FullCyclicEvaluation,
+    config: dict[str, Any],
+    drone_lmd_value: float,
+    indent: str = "  ",
+    label_width: int = 15,
+    drone_label: str = "Drone Target",
+    lmd_label: str = "Trading LMD",
+) -> list[str]:
+    lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
+    tot_lmd_hr = ev.total_trading_lmd_per_hour
+    tot_gp_hr = ev.total_gold_produced_per_hour
+    tot_gc_hr = ev.total_gold_consumed_per_hour
+    tot_net_day = ev.total_net_gold_per_hour * 24.0
+    tot_exp_hr = ev.total_exp_per_hour
+    tot_gp_lmd_eq_day = (
+        tot_gp_hr * lmd_per_gold * 24.0
+        if ev.drone_gold_produced_per_hour > 1e-6
+        else ev.avg_gold_lmd_equiv_per_hour * 24.0
+    )
+
+    lmd_split = (
+        f" | {ev.avg_trading_lmd_per_hour * 24.0:,.0f} base + {ev.drone_lmd_per_hour * 24.0:,.0f} drones"
+        if ev.drone_lmd_per_hour > 1e-6
+        else ""
+    )
+    gp_split = (
+        f" | {ev.avg_gold_produced_per_hour * 24.0:.2f} base + {ev.drone_gold_produced_per_hour * 24.0:.2f} drones"
+        if ev.drone_gold_produced_per_hour > 1e-6
+        else ""
+    )
+    gc_split = (
+        f" | {ev.avg_gold_consumed_per_hour * 24.0:.2f} base + {ev.drone_gold_consumed_per_hour * 24.0:.2f} drones"
+        if ev.drone_gold_consumed_per_hour > 1e-6
+        else ""
+    )
+    exp_split = (
+        f" | {ev.avg_exp_per_hour * 24.0:,.0f} base + {ev.drone_exp_per_hour * 24.0:,.0f} drones"
+        if ev.drone_exp_per_hour > 1e-6
+        else ""
+    )
+
+    lines = [
+        f"{indent}{lmd_label:<{label_width}}: {tot_lmd_hr * 24.0:,.0f} LMD/day ({tot_lmd_hr:,.1f}/hr{lmd_split})",
+        f"{indent}{'Pure Gold Made':<{label_width}}: {tot_gp_hr * 24.0:.2f} bars/day ({tot_gp_hr:.2f}/hr, {tot_gp_lmd_eq_day:,.0f} LMD-eq/day{gp_split})",
+        f"{indent}{'Pure Gold Used':<{label_width}}: {tot_gc_hr * 24.0:.2f} bars/day (Net: {_format_net_gold(tot_net_day, 2)} bars/day{gc_split})",
+        f"{indent}{'Battle Records':<{label_width}}: {tot_exp_hr * 24.0:,.0f} EXP/day ({tot_exp_hr:,.1f}/hr{exp_split})",
+        f"{indent}{'Drones Made':<{label_width}}: {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)",
+    ]
+    if drone_lmd_value > 0.0 and ev.drone_target_summary:
+        lines.append(f"{indent}{drone_label:<{label_width}}: {ev.drone_target_summary}")
+    lines.append(f"{indent}{'Combined Score':<{label_width}}: {ev.objective_per_hour:,.1f} value/hr")
+    return lines
+
+
 def build_full_text_report(
     source_desc: str,
     owned_count: int,
@@ -306,18 +367,7 @@ def build_full_text_report(
     lines.append(f"  Full Cycle     : {ev.cycle_hours:.2f} hr")
     lines.append("")
     lines.append("=== 24h Cycle-Weighted Production ===")
-    lines.append(f"  Trading LMD    : {ev.avg_trading_lmd_per_hour * 24.0:,.0f} LMD/day ({ev.avg_trading_lmd_per_hour:,.1f}/hr)")
-    lines.append(
-        f"  Pure Gold Made : {ev.avg_gold_produced_per_hour * 24.0:.2f} bars/day ({ev.avg_gold_produced_per_hour:.2f}/hr, {ev.avg_gold_lmd_equiv_per_hour * 24.0:,.0f} LMD-eq/day)"
-    )
-    lines.append(
-        f"  Pure Gold Used : {ev.avg_gold_consumed_per_hour * 24.0:.2f} bars/day (Net: {ev.avg_net_gold_per_hour * 24.0:+.2f} bars/day)"
-    )
-    lines.append(f"  Battle Records : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)")
-    lines.append(f"  Drones Made    : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)")
-    if drone_lmd_value > 0.0 and ev.drone_target_summary:
-        lines.append(f"  Drone Target   : +{ev.drone_bonus_per_hour:,.1f}/hr ({ev.drone_target_summary})")
-    lines.append(f"  Combined Score : {ev.objective_per_hour:,.1f} value/hr")
+    lines.extend(_format_production_summary_lines(ev, config, drone_lmd_value))
 
     all_facs = _ordered_full_facilities(config)
     num_pp = len(config["facilities"].get("power_plants", []))
@@ -385,18 +435,7 @@ def build_cyclic_text_report(
         lines.append(f"  Violations     : {', '.join(ev.morale_violations)}")
     lines.append("")
     lines.append("=== 24h Cycle-Weighted Production ===")
-    lines.append(f"  Trading LMD    : {ev.avg_trading_lmd_per_hour * 24.0:,.0f} LMD/day ({ev.avg_trading_lmd_per_hour:,.1f}/hr)")
-    lines.append(
-        f"  Pure Gold Made : {ev.avg_gold_produced_per_hour * 24.0:.2f} bars/day ({ev.avg_gold_produced_per_hour:.2f}/hr, {ev.avg_gold_lmd_equiv_per_hour * 24.0:,.0f} LMD-eq/day)"
-    )
-    lines.append(
-        f"  Pure Gold Used : {ev.avg_gold_consumed_per_hour * 24.0:.2f} bars/day (Net: {ev.avg_net_gold_per_hour * 24.0:+.2f} bars/day)"
-    )
-    lines.append(f"  Battle Records : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)")
-    lines.append(f"  Drones Made    : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)")
-    if drone_lmd_value > 0.0 and ev.drone_target_summary:
-        lines.append(f"  Drone Target   : +{ev.drone_bonus_per_hour:,.1f}/hr ({ev.drone_target_summary})")
-    lines.append(f"  Combined Score : {ev.objective_per_hour:,.1f} value/hr")
+    lines.extend(_format_production_summary_lines(ev, config, drone_lmd_value))
 
     all_facs = _ordered_full_facilities(config)
     num_pp = len(config["facilities"].get("power_plants", []))
@@ -1790,18 +1829,47 @@ class OptimizerApp(tk.Tk):
     ) -> None:
         self.status_var.set(f"Optimized {owned_count} owned operators from {source}")
 
-        self.kpi_lmd[0].set(f"{ev.avg_trading_lmd_per_hour * 24.0:,.0f} LMD/day")
-        self.kpi_lmd[1].set(f"{ev.avg_trading_lmd_per_hour:,.1f} LMD/hr")
+        if isinstance(ev, (FullCyclicEvaluation, FullTwoShiftEvaluation)):
+            self.kpi_lmd[0].set(f"{ev.total_trading_lmd_per_hour * 24.0:,.0f} LMD/day")
+            if ev.drone_lmd_per_hour > 1e-6:
+                self.kpi_lmd[1].set(
+                    f"{ev.avg_trading_lmd_per_hour * 24.0:,.0f} base + {ev.drone_lmd_per_hour * 24.0:,.0f} drones"
+                )
+            else:
+                self.kpi_lmd[1].set(f"{ev.total_trading_lmd_per_hour:,.1f} LMD/hr")
 
-        self.kpi_exp[0].set(f"{ev.avg_exp_per_hour * 24.0:,.0f} EXP/day")
-        self.kpi_exp[1].set(f"{ev.avg_exp_per_hour:,.1f} EXP/hr")
+            self.kpi_exp[0].set(f"{ev.total_exp_per_hour * 24.0:,.0f} EXP/day")
+            if ev.drone_exp_per_hour > 1e-6:
+                self.kpi_exp[1].set(
+                    f"{ev.avg_exp_per_hour * 24.0:,.0f} base + {ev.drone_exp_per_hour * 24.0:,.0f} drones"
+                )
+            else:
+                self.kpi_exp[1].set(f"{ev.total_exp_per_hour:,.1f} EXP/hr")
 
-        net_gold_day = ev.avg_net_gold_per_hour * 24.0
-        self.kpi_gold[0].set(f"{net_gold_day:+.1f} bars/day")
-        self.kpi_gold[1].set(
-            f"Made {ev.avg_gold_produced_per_hour * 24.0:.1f} vs Used {ev.avg_gold_consumed_per_hour * 24.0:.1f}/day"
-        )
-        self.kpi_gold[2].configure(foreground=self.GREEN if net_gold_day >= -0.05 else self.GOLD)
+            net_gold_day = ev.total_net_gold_per_hour * 24.0
+            incl_drones = (
+                " (incl. drones)"
+                if (ev.drone_gold_produced_per_hour > 1e-6 or ev.drone_gold_consumed_per_hour > 1e-6)
+                else ""
+            )
+            self.kpi_gold[0].set(f"{_format_net_gold(net_gold_day, 1)} bars/day")
+            self.kpi_gold[1].set(
+                f"Made {ev.total_gold_produced_per_hour * 24.0:.1f} vs Used {ev.total_gold_consumed_per_hour * 24.0:.1f}/day{incl_drones}"
+            )
+            self.kpi_gold[2].configure(foreground=self.GREEN if net_gold_day >= -0.05 else self.GOLD)
+        else:
+            self.kpi_lmd[0].set(f"{ev.avg_trading_lmd_per_hour * 24.0:,.0f} LMD/day")
+            self.kpi_lmd[1].set(f"{ev.avg_trading_lmd_per_hour:,.1f} LMD/hr")
+
+            self.kpi_exp[0].set(f"{ev.avg_exp_per_hour * 24.0:,.0f} EXP/day")
+            self.kpi_exp[1].set(f"{ev.avg_exp_per_hour:,.1f} EXP/hr")
+
+            net_gold_day = ev.avg_net_gold_per_hour * 24.0
+            self.kpi_gold[0].set(f"{_format_net_gold(net_gold_day, 1)} bars/day")
+            self.kpi_gold[1].set(
+                f"Made {ev.avg_gold_produced_per_hour * 24.0:.1f} vs Used {ev.avg_gold_consumed_per_hour * 24.0:.1f}/day"
+            )
+            self.kpi_gold[2].configure(foreground=self.GREEN if net_gold_day >= -0.05 else self.GOLD)
 
         if isinstance(ev, FullCyclicEvaluation):
             self.kpi_shift_a[0].set(f"{ev.num_shifts} × {ev.shift_hours:.0f} hr ({ev.cycle_hours:.0f}h)")

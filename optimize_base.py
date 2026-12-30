@@ -257,6 +257,78 @@ def _serialize_full_shift(sh: FullShiftEvaluation, all_facs: list[dict[str, Any]
     }
 
 
+def _drone_cycle_average_fields(ev: FullTwoShiftEvaluation | FullCyclicEvaluation) -> dict[str, Any]:
+    return {
+        "drone_rate_per_hour": round(ev.avg_drone_rate_per_hour, 2),
+        "drone_bonus_per_hour": round(ev.drone_bonus_per_hour, 2),
+        "drone_target_summary": ev.drone_target_summary,
+        "drone_lmd_per_day": round(ev.drone_lmd_per_hour * 24.0, 1),
+        "drone_gold_produced_per_day": round(ev.drone_gold_produced_per_hour * 24.0, 2),
+        "drone_gold_consumed_per_day": round(ev.drone_gold_consumed_per_hour * 24.0, 2),
+        "drone_exp_per_day": round(ev.drone_exp_per_hour * 24.0, 1),
+        "total_trading_lmd_per_day": round(ev.total_trading_lmd_per_hour * 24.0, 1),
+        "total_gold_produced_per_day": round(ev.total_gold_produced_per_hour * 24.0, 2),
+        "total_gold_consumed_per_day": round(ev.total_gold_consumed_per_hour * 24.0, 2),
+        "total_net_gold_per_day": round(ev.total_net_gold_per_hour * 24.0, 2),
+        "total_exp_per_day": round(ev.total_exp_per_hour * 24.0, 1),
+        "objective_per_hour": round(ev.objective_per_hour, 2),
+    }
+
+
+def _format_cli_production_block(
+    ev: FullTwoShiftEvaluation | FullCyclicEvaluation,
+    config: dict[str, Any],
+    drone_val: float,
+) -> str:
+    lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
+    tot_lmd_hr = ev.total_trading_lmd_per_hour
+    tot_gp_hr = ev.total_gold_produced_per_hour
+    tot_gc_hr = ev.total_gold_consumed_per_hour
+    tot_net_day = ev.total_net_gold_per_hour * 24.0
+    if abs(tot_net_day) < 0.005:
+        tot_net_day = 0.0
+    tot_exp_hr = ev.total_exp_per_hour
+    tot_gp_lmd_eq_day = (
+        tot_gp_hr * lmd_per_gold * 24.0
+        if ev.drone_gold_produced_per_hour > 1e-6
+        else ev.avg_gold_lmd_equiv_per_hour * 24.0
+    )
+    lmd_split = (
+        f" | {ev.avg_trading_lmd_per_hour * 24.0:,.0f} base + {ev.drone_lmd_per_hour * 24.0:,.0f} drones"
+        if ev.drone_lmd_per_hour > 1e-6
+        else ""
+    )
+    gp_split = (
+        f" | {ev.avg_gold_produced_per_hour * 24.0:.2f} base + {ev.drone_gold_produced_per_hour * 24.0:.2f} drones"
+        if ev.drone_gold_produced_per_hour > 1e-6
+        else ""
+    )
+    gc_split = (
+        f" | {ev.avg_gold_consumed_per_hour * 24.0:.2f} base + {ev.drone_gold_consumed_per_hour * 24.0:.2f} drones"
+        if ev.drone_gold_consumed_per_hour > 1e-6
+        else ""
+    )
+    exp_split = (
+        f" | {ev.avg_exp_per_hour * 24.0:,.0f} base + {ev.drone_exp_per_hour * 24.0:,.0f} drones"
+        if ev.drone_exp_per_hour > 1e-6
+        else ""
+    )
+    return (
+        f"\n  Cycle-Weighted Daily Production (24h average):"
+        f"\n    Trading Post LMD : {tot_lmd_hr * 24.0:,.0f} LMD/day ({tot_lmd_hr:,.1f}/hr{lmd_split})"
+        f"\n    Pure Gold Made   : {tot_gp_hr * 24.0:.2f} bars/day ({tot_gp_hr:.2f}/hr, {tot_gp_lmd_eq_day:,.0f} LMD-eq/day{gp_split})"
+        f"\n    Pure Gold Used   : {tot_gc_hr * 24.0:.2f} bars/day (Net: {tot_net_day:+.2f} bars/day{gc_split})"
+        f"\n    Battle Records   : {tot_exp_hr * 24.0:,.0f} EXP/day ({tot_exp_hr:,.1f}/hr{exp_split})"
+        f"\n    Drones Generated : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)"
+        + (
+            f"\n    Drone Allocation : {ev.drone_target_summary}"
+            if drone_val > 0.0 and ev.drone_target_summary
+            else ""
+        )
+        + f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
+    )
+
+
 def _full_eval_to_dict(
     ev: FullTwoShiftEvaluation,
     config: dict[str, Any],
@@ -298,10 +370,7 @@ def _full_eval_to_dict(
             "net_gold_per_day": round(ev.avg_net_gold_per_hour * 24.0, 2),
             "exp_per_hour": round(ev.avg_exp_per_hour, 2),
             "exp_per_day": round(ev.avg_exp_per_hour * 24.0, 1),
-            "drone_rate_per_hour": round(ev.avg_drone_rate_per_hour, 2),
-            "drone_bonus_per_hour": round(getattr(ev, "drone_bonus_per_hour", 0.0), 2),
-            "drone_target_summary": getattr(ev, "drone_target_summary", ""),
-            "objective_per_hour": round(ev.objective_per_hour, 2),
+            **_drone_cycle_average_fields(ev),
         },
         "shift_a": _serialize_full_shift(ev.shift_a, all_facs),
         "shift_b": _serialize_full_shift(ev.shift_b, all_facs),
@@ -345,10 +414,7 @@ def _cyclic_eval_to_dict(
             "net_gold_per_day": round(ev.avg_net_gold_per_hour * 24.0, 2),
             "exp_per_hour": round(ev.avg_exp_per_hour, 2),
             "exp_per_day": round(ev.avg_exp_per_hour * 24.0, 1),
-            "drone_rate_per_hour": round(ev.avg_drone_rate_per_hour, 2),
-            "drone_bonus_per_hour": round(getattr(ev, "drone_bonus_per_hour", 0.0), 2),
-            "drone_target_summary": getattr(ev, "drone_target_summary", ""),
-            "objective_per_hour": round(ev.objective_per_hour, 2),
+            **_drone_cycle_average_fields(ev),
         },
         "shifts": [_serialize_full_shift(sh, all_facs) for sh in ev.shifts],
     }
@@ -649,20 +715,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"  Dorm Beds Needed : {ev.peak_draining_ops}/{ev.dorm_capacity} ({dorm_status})")
         print(f"  Full Cycle Time  : {ev.cycle_hours:.2f} hr")
-        print(
-            f"\n  Cycle-Weighted Daily Production (24h average):"
-            f"\n    Trading Post LMD : {ev.avg_trading_lmd_per_hour * 24.0:,.0f} LMD/day ({ev.avg_trading_lmd_per_hour:,.1f}/hr)"
-            f"\n    Pure Gold Made   : {ev.avg_gold_produced_per_hour * 24.0:.2f} bars/day ({ev.avg_gold_produced_per_hour:.2f}/hr, {ev.avg_gold_lmd_equiv_per_hour * 24.0:,.0f} LMD-eq/day)"
-            f"\n    Pure Gold Used   : {ev.avg_gold_consumed_per_hour * 24.0:.2f} bars/day (Net: {ev.avg_net_gold_per_hour * 24.0:+.2f} bars/day)"
-            f"\n    Battle Records   : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)"
-            f"\n    Drones Generated : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)"
-            + (
-                f"\n    Drone Allocation : +{ev.drone_bonus_per_hour:,.1f} value/hr ({ev.drone_target_summary})"
-                if drone_val > 0.0 and ev.drone_target_summary
-                else ""
-            )
-            + f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
-        )
+        print(_format_cli_production_block(ev, config, drone_val))
         _print_full_shift_table(f"Shift A (Run for {ev.shift_a_hours:.2f} hr)", ev.shift_a, config)
         _print_full_shift_table(f"Shift B (Run for {ev.shift_b_hours:.2f} hr)", ev.shift_b, config)
     else:
@@ -691,20 +744,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if ev.morale_violations:
             print(f"  Violations       : {', '.join(ev.morale_violations)}")
-        print(
-            f"\n  Cycle-Weighted Daily Production (24h average):"
-            f"\n    Trading Post LMD : {ev.avg_trading_lmd_per_hour * 24.0:,.0f} LMD/day ({ev.avg_trading_lmd_per_hour:,.1f}/hr)"
-            f"\n    Pure Gold Made   : {ev.avg_gold_produced_per_hour * 24.0:.2f} bars/day ({ev.avg_gold_produced_per_hour:.2f}/hr, {ev.avg_gold_lmd_equiv_per_hour * 24.0:,.0f} LMD-eq/day)"
-            f"\n    Pure Gold Used   : {ev.avg_gold_consumed_per_hour * 24.0:.2f} bars/day (Net: {ev.avg_net_gold_per_hour * 24.0:+.2f} bars/day)"
-            f"\n    Battle Records   : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)"
-            f"\n    Drones Generated : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)"
-            + (
-                f"\n    Drone Allocation : +{ev.drone_bonus_per_hour:,.1f} value/hr ({ev.drone_target_summary})"
-                if drone_val > 0.0 and ev.drone_target_summary
-                else ""
-            )
-            + f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
-        )
+        print(_format_cli_production_block(ev, config, drone_val))
         for idx, sh in enumerate(ev.shifts, start=1):
             _print_full_shift_table(
                 f"Shift {idx} ({ev.shift_hours:.0f} hr | {sh.instant_value_per_hour:,.1f} value/hr)", sh, config
