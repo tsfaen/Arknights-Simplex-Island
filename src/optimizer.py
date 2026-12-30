@@ -9,18 +9,22 @@ from typing import Any
 from ortools.linear_solver import pywraplp
 
 from src.evaluator import (
+    EXCESS_TP_LMD_TIEBREAK,
     RoomEvaluation,
     TwoShiftEvaluation,
     evaluate_factory,
     evaluate_trading_post,
     evaluate_two_shift_schedule,
+    uses_balanced_gold,
 )
 from src.roster import OwnedOperator
 from src.skills import (
     BaseContext,
     ROOM_DRAIN_MODS,
+    RosterPartnerRequirements,
     SELF_DRAIN_MODS,
     TRADING_TIME_VARYING_BUFF_IDS,
+    collect_roster_partner_requirements,
     skill_applies_to_product,
 )
 
@@ -135,6 +139,8 @@ class TeamCandidate:
     ulpianus_delta_gold_cons: float = 0.0
     vigil_delta_lmd: float = 0.0
     vigil_delta_gold_cons: float = 0.0
+    drone_lmd_per_drone: float = 0.0
+    drone_gold_per_drone: float = 0.0
 
     @property
     def has_cross_room_feature(self) -> bool:
@@ -202,64 +208,14 @@ def _group_room_templates(
     return templates
 
 
-def _collect_roster_synergy_flags(owned_ops: list[OwnedOperator]) -> dict[str, bool]:
-    """Detect which synergy-triggering skills actually exist in the owned roster."""
-    all_buffs = {sk.buff_id for op in owned_ops for sk in op.active_skills}
-    return {
-        "need_exusiai": bool(all_buffs & {"trade_ord_limit&cost_P[010]", "trade_ord_spd&multiPar[100]"}),
-        "need_texas": bool(all_buffs & {"trade_ord_limit&cost_P[000]", "trade_ord_limit&cost_P[001]"}),
-        "need_lappland": "trade_ord_spd&cost_P[000]" in all_buffs,
-        "need_vigil": bool(all_buffs & {"trade_ord_limit&cost_P[020]", "trade_ord_spd_ext[020]", "trade_ord_spd_ext[021]"}),
-        "need_siege_or_glasgow": bool(all_buffs & {"trade_ord_spd_par[000]", "trade_ord_spd&par[001]"}),
-        "need_laterano": "trade_ord_spd_par[001]" in all_buffs,
-        "need_gummy": "manu_formula_spd_P[000]" in all_buffs,
-        "need_ines": bool(all_buffs & {"trade_ord_par&per[000]", "trade_ord_par&per[001]"}),
-        "need_w": "trade_ord_par&per[001]" in all_buffs,
-        "need_ulpianus": bool(all_buffs & {"trade_ord_spd_ext[000]", "trade_ord_spd_ext[001]"}),
-        "need_warmy": "manu_prod_spd_double[000]" in all_buffs,
-        "need_tragodia": "manu_prod_spd_double[100]" in all_buffs,
-        "need_student": "manu_formula_spd&bd[001]" in all_buffs,
-        "need_reserve1": "manu_prod_spd&fraction[000]" in all_buffs,
-    }
-
-
 def _is_special_operator(
     op: OwnedOperator,
     room_type: str,
     product: str,
-    syn_flags: dict[str, bool],
+    partner_reqs: RosterPartnerRequirements,
 ) -> bool:
-    if room_type == "TRADING":
-        if (
-            (op.name in ("Exusiai", "Exusiai the New Covenant") and syn_flags["need_exusiai"])
-            or (op.name == "Texas" and syn_flags["need_texas"])
-            or (op.name == "Lappland" and syn_flags["need_lappland"])
-            or (op.name == "Vigil" and syn_flags["need_vigil"])
-            or (op.name == "Siege" and syn_flags["need_siege_or_glasgow"])
-            or (op.name == "Gummy" and syn_flags["need_gummy"])
-            or (op.name == "Ines" and syn_flags["need_ines"])
-            or (op.name == "W" and syn_flags["need_w"])
-            or (op.name == "Ulpianus" and syn_flags["need_ulpianus"])
-        ):
-            return True
-        if op.group_id == "glasgow" and syn_flags["need_siege_or_glasgow"]:
-            return True
-        if op.nation_id == "laterano" and syn_flags["need_laterano"] and bool(op.trading_skills):
-            return True
-    else:
-        if (
-            (op.name == "Warmy" and syn_flags["need_warmy"])
-            or (op.name == "Tragodia" and syn_flags["need_tragodia"])
-            or (op.name == "Ines" and syn_flags["need_ines"])
-            or (op.name == "W" and syn_flags["need_w"])
-            or (op.name == "Ulpianus" and syn_flags["need_ulpianus"])
-            or (op.name == "Vigil" and syn_flags["need_vigil"])
-        ):
-            return True
-        if op.team_id == "student" and syn_flags["need_student"] and product == "F_EXP":
-            return True
-        if op.team_id == "reserve1" and syn_flags["need_reserve1"]:
-            return True
+    if partner_reqs.matches_operator(op, room_type, product):
+        return True
 
     for sk in op.skills_for_room(room_type):
         if room_type == "MANUFACTURE" and not skill_applies_to_product(sk.targets, product):
@@ -277,11 +233,11 @@ def _is_special_operator(
 def select_candidates_for_facility(
     owned_ops: list[OwnedOperator],
     facility: dict[str, Any],
-    syn_flags: dict[str, bool] | None = None,
+    partner_reqs: RosterPartnerRequirements | None = None,
 ) -> list[OwnedOperator]:
     """Select all active special/synergy operators plus top pure-scalar operators for a facility."""
-    if syn_flags is None:
-        syn_flags = _collect_roster_synergy_flags(owned_ops)
+    if partner_reqs is None:
+        partner_reqs = collect_roster_partner_requirements(owned_ops)
 
     room_type = facility["room_type"]
     product = facility.get("product", "LMD")
@@ -292,7 +248,7 @@ def select_candidates_for_facility(
     fillers: list[OwnedOperator] = []
 
     for op in owned_ops:
-        if _is_special_operator(op, room_type, product, syn_flags):
+        if _is_special_operator(op, room_type, product, partner_reqs):
             specials.append(op)
             continue
 
@@ -355,6 +311,7 @@ def _evaluate_team_candidate(
     base_ctx: BaseContext,
     config: dict[str, Any],
     duration_hours: float,
+    cap_window_hours: float | None = None,
 ) -> TeamCandidate:
     """Evaluate a team with clean context and record exact incremental cross-room deltas."""
     weights = config["economics"]["weights"]
@@ -375,7 +332,9 @@ def _evaluate_team_candidate(
     )
 
     if room_type == "TRADING":
-        ev: RoomEvaluation = evaluate_trading_post(facility, combo, local_ctx, config, duration_hours=duration_hours)
+        ev: RoomEvaluation = evaluate_trading_post(
+            facility, combo, local_ctx, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+        )
         primary_val = float(weights["trading_lmd"]) * ev.lmd_per_hour
         has_tv = any(
             sk.buff_id in TRADING_TIME_VARYING_BUFF_IDS
@@ -383,7 +342,9 @@ def _evaluate_team_candidate(
             for sk in op.trading_skills
         )
     else:
-        ev = evaluate_factory(facility, combo, local_ctx, config, duration_hours=duration_hours)
+        ev = evaluate_factory(
+            facility, combo, local_ctx, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+        )
         if ev.product == "F_GOLD":
             primary_val = float(weights["factory_gold_lmd_equiv"]) * ev.gold_lmd_equiv_per_hour
         else:
@@ -424,7 +385,9 @@ def _evaluate_team_candidate(
                 total_gold_production_lines=base_ctx.total_gold_production_lines + 2,
                 avg_orders_queued=base_ctx.avg_orders_queued,
             )
-            ev_gl = evaluate_trading_post(facility, combo, ctx_gl, config, duration_hours=duration_hours)
+            ev_gl = evaluate_trading_post(
+                facility, combo, ctx_gl, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+            )
             gold_line_delta_lmd = max(0.0, ev_gl.lmd_per_hour - ev.lmd_per_hour)
             gold_line_delta_gold = max(0.0, ev_gl.gold_consumed_per_hour - ev.gold_consumed_per_hour)
 
@@ -441,7 +404,9 @@ def _evaluate_team_candidate(
                 total_gold_production_lines=local_ctx.total_gold_production_lines,
                 avg_orders_queued=local_ctx.avg_orders_queued,
             )
-            ev_p = evaluate_trading_post(facility, combo, ctx_p, config, duration_hours=duration_hours)
+            ev_p = evaluate_trading_post(
+                facility, combo, ctx_p, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+            )
             return (
                 max(0.0, ev_p.lmd_per_hour - ev.lmd_per_hour),
                 max(0.0, ev_p.gold_consumed_per_hour - ev.gold_consumed_per_hour),
@@ -470,7 +435,9 @@ def _evaluate_team_candidate(
                 total_gold_production_lines=local_ctx.total_gold_production_lines,
                 avg_orders_queued=local_ctx.avg_orders_queued,
             )
-            ev_g = evaluate_factory(facility, combo, ctx_g, config, duration_hours=duration_hours)
+            ev_g = evaluate_factory(
+                facility, combo, ctx_g, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+            )
             zima_gummy_delta_exp = max(0.0, ev_g.exp_per_hour - ev.exp_per_hour)
 
     return TeamCandidate(
@@ -527,10 +494,11 @@ def generate_room_teams(
     config: dict[str, Any],
     duration_hours: float = 24.0,
     max_teams: int = 240,
-    syn_flags: dict[str, bool] | None = None,
+    partner_reqs: RosterPartnerRequirements | None = None,
+    cap_window_hours: float | None = None,
 ) -> list[TeamCandidate]:
     """Generate starvation-free candidate teams for one room template."""
-    candidates = select_candidates_for_facility(owned_ops, facility, syn_flags=syn_flags)
+    candidates = select_candidates_for_facility(owned_ops, facility, partner_reqs=partner_reqs)
     slots = int(facility["max_operators"])
     team_size = min(slots, len(candidates))
     if team_size == 0:
@@ -550,7 +518,7 @@ def generate_room_teams(
 
     clean_ctx = _clean_base_context(config)
     scored: list[TeamCandidate] = [
-        _evaluate_team_candidate(facility, combo, clean_ctx, config, duration_hours)
+        _evaluate_team_candidate(facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours)
         for combo in combinations(candidates, team_size)
     ]
     scored.sort(key=lambda t: (-t.primary_value, t.max_drain))
@@ -613,15 +581,21 @@ def reevaluate_teams_for_duration(
     facility: dict[str, Any],
     config: dict[str, Any],
     duration_hours: float,
+    cap_window_hours: float | None = None,
+    force_all: bool = False,
 ) -> list[TeamCandidate]:
     """Cheaply re-evaluate only time-varying teams at exact shift duration (e.g. T_A or T_B)."""
-    if not any(t.has_time_varying for t in teams):
+    if not force_all and not any(t.has_time_varying for t in teams):
         return teams
     clean_ctx = _clean_base_context(config)
     updated: list[TeamCandidate] = []
     for t in teams:
-        if t.has_time_varying:
-            updated.append(_evaluate_team_candidate(facility, t.operators, clean_ctx, config, duration_hours))
+        if force_all or t.has_time_varying:
+            updated.append(
+                _evaluate_team_candidate(
+                    facility, t.operators, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+                )
+            )
         else:
             updated.append(t)
     return updated
@@ -769,7 +743,6 @@ def _solve_milp_model(
     w_a: float,
     w_b: float,
     config: dict[str, Any],
-    gold_mode: str,
     forbidden_a: frozenset[str] = frozenset(),
     solve_a: bool = True,
     solve_b: bool = True,
@@ -779,9 +752,15 @@ def _solve_milp_model(
     tpl_by_key = {t.key: t for t in templates}
     all_fids = [fid for tpl in templates for fid in tpl.facility_ids]
 
+    weights = config["economics"]["weights"]
+    w_gold = float(weights["factory_gold_lmd_equiv"])
+    w_exp = float(weights["factory_exp"])
+    lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
+
     def _build_and_solve(ratio_override: float | None = None) -> tuple[
         dict[str, tuple[OwnedOperator, ...]],
         dict[str, tuple[OwnedOperator, ...]],
+        float,
         float,
         float,
         float,
@@ -865,7 +844,7 @@ def _solve_milp_model(
         g_cons_expr = solver.Sum(gold_cons_terms) if gold_cons_terms else 0.0
         exp_expr = solver.Sum(exp_terms) if exp_terms else 0.0
 
-        if gold_mode == "balanced" and solve_a and solve_b:
+        if uses_balanced_gold(config):
             eff_lmd = solver.NumVar(0.0, 50_000.0, "eff_lmd")
             solver.Add(eff_lmd <= lmd_expr)
             ratio = ratio_override if ratio_override is not None else lmd_per_gold
@@ -873,12 +852,18 @@ def _solve_milp_model(
 
             surplus_gold = solver.NumVar(0.0, 500.0, "surplus_gold")
             has_surplus = solver.BoolVar("has_surplus")
-            big_m = 200.0
+            big_m = 25.0
             solver.Add(surplus_gold <= g_prod_expr - g_cons_expr + big_m * (1.0 - has_surplus))
             solver.Add(surplus_gold <= big_m * has_surplus)
 
             solver.Maximize(
-                w_gold * (eff_lmd + 0.05 * lmd_per_gold * surplus_gold) + w_exp * exp_expr
+                w_gold
+                * (
+                    (1.0 - EXCESS_TP_LMD_TIEBREAK) * eff_lmd
+                    + EXCESS_TP_LMD_TIEBREAK * lmd_expr
+                    + 0.05 * lmd_per_gold * surplus_gold
+                )
+                + w_exp * exp_expr
             )
         else:
             solver.Maximize(w_tr * lmd_expr + w_gold * g_lmd_eq_expr + w_exp * exp_expr)
@@ -906,17 +891,31 @@ def _solve_milp_model(
         lmd_val = float(lmd_expr.solution_value()) if hasattr(lmd_expr, "solution_value") else float(lmd_expr)
         gp_val = float(g_prod_expr.solution_value()) if hasattr(g_prod_expr, "solution_value") else float(g_prod_expr)
         gc_val = float(g_cons_expr.solution_value()) if hasattr(g_cons_expr, "solution_value") else float(g_cons_expr)
-        return out_a, out_b, lmd_val, gp_val, gc_val
+        exp_val = float(exp_expr.solution_value()) if hasattr(exp_expr, "solution_value") else float(exp_expr)
+        return out_a, out_b, lmd_val, gp_val, gc_val, exp_val
+
+    def _true_bal_score(lmd_v: float, gp_v: float, gc_v: float, exp_v: float) -> float:
+        eff = lmd_v if (gc_v <= gp_v + 1e-9 or gc_v <= 1e-9) else lmd_v * (gp_v / gc_v)
+        excess = max(0.0, lmd_v - eff)
+        surp = max(0.0, gp_v - gc_v)
+        return w_gold * (eff + EXCESS_TP_LMD_TIEBREAK * excess + 0.05 * lmd_per_gold * surp) + w_exp * exp_v
 
     res = _build_and_solve(ratio_override=None)
     if res is None:
         return None
-    out_a, out_b, lmd_val, gp_val, gc_val = res
+    out_a, out_b, lmd_val, gp_val, gc_val, exp_val = res
 
-    if gold_mode == "balanced" and solve_a and solve_b and gc_val > gp_val + 1e-6 and gc_val > 1e-6:
+    if (
+        uses_balanced_gold(config)
+        and gc_val > 1e-6
+        and abs((lmd_val / gc_val) - lmd_per_gold) > 1e-3
+    ):
         res2 = _build_and_solve(ratio_override=lmd_val / gc_val)
         if res2 is not None:
-            out_a, out_b = res2[0], res2[1]
+            sc1 = _true_bal_score(lmd_val, gp_val, gc_val, exp_val)
+            sc2 = _true_bal_score(res2[2], res2[3], res2[4], res2[5])
+            if sc2 >= sc1 - 1e-6:
+                out_a, out_b = res2[0], res2[1]
 
     return out_a, out_b
 
@@ -946,7 +945,6 @@ def optimize_two_shifts(
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     mode: str = "cycle_avg",
-    gold_mode: str = "uncapped",
     focus: str = "parity",
 ) -> TwoShiftEvaluation:
     """Find provably optimal Shift A and Shift B assignments across all 7 stations using MILP.
@@ -961,8 +959,6 @@ def optimize_two_shifts(
     """
     if mode not in ("cycle_avg", "greedy_shift_a"):
         raise ValueError(f"Unknown mode '{mode}'. Use 'cycle_avg' or 'greedy_shift_a'.")
-    if gold_mode not in ("uncapped", "balanced"):
-        raise ValueError(f"Unknown gold_mode '{gold_mode}'. Use 'uncapped' or 'balanced'.")
 
     effective_config = apply_focus_weights(config, focus)
     weights = effective_config["economics"]["weights"]
@@ -975,21 +971,34 @@ def optimize_two_shifts(
         key=lambda f: (-_fac_priority_weight(f, weights), -int(f["max_operators"]), -int(f["level"]), f["id"]),
     )
     templates = _group_room_templates(facilities_ordered)
-    syn_flags = _collect_roster_synergy_flags(owned_ops)
+    partner_reqs = collect_roster_partner_requirements(owned_ops)
 
     max_morale = float(effective_config["morale"]["max_morale"])
     dorm_rec = float(effective_config["morale"]["dorm_recovery_per_hour"])
     t_b = max_morale / dorm_rec
 
-    # Generate teams ONCE per unique room template at 24h, then cheaply re-evaluate time-varying teams
+    # Generate teams ONCE per unique room template at 24h (cap window 12h), then cheaply re-evaluate
     teams_base = {
         tpl.key: generate_room_teams(
-            owned_ops, tpl.representative, effective_config, duration_hours=24.0, syn_flags=syn_flags
+            owned_ops,
+            tpl.representative,
+            effective_config,
+            duration_hours=24.0,
+            partner_reqs=partner_reqs,
+            cap_window_hours=12.0,
         )
         for tpl in templates
     }
+    cap_b = min(t_b, 12.0)
     teams_b_all = {
-        tpl.key: reevaluate_teams_for_duration(teams_base[tpl.key], tpl.representative, effective_config, t_b)
+        tpl.key: reevaluate_teams_for_duration(
+            teams_base[tpl.key],
+            tpl.representative,
+            effective_config,
+            t_b,
+            cap_window_hours=cap_b,
+            force_all=(abs(cap_b - 12.0) > 1e-6),
+        )
         for tpl in templates
     }
 
@@ -1001,7 +1010,6 @@ def optimize_two_shifts(
             w_a=1.0,
             w_b=0.0,
             config=effective_config,
-            gold_mode=gold_mode,
             solve_a=True,
             solve_b=False,
         )
@@ -1010,7 +1018,7 @@ def optimize_two_shifts(
         shift_a = _fill_partial_rooms(shift_a, facilities_ordered, owned_ops, used_a)
 
         init_eval = evaluate_two_shift_schedule(
-            shift_a, {f["id"]: () for f in facilities_ordered}, effective_config, gold_mode
+            shift_a, {f["id"]: () for f in facilities_ordered}, effective_config
         )
         max_b_drain = min(max_morale / t_b, (dorm_rec * init_eval.shift_a_hours) / t_b)
         teams_b_feasible = {
@@ -1024,7 +1032,6 @@ def optimize_two_shifts(
             w_a=0.0,
             w_b=1.0,
             config=effective_config,
-            gold_mode=gold_mode,
             forbidden_a=frozenset(used_a),
             solve_a=False,
             solve_b=True,
@@ -1032,7 +1039,7 @@ def optimize_two_shifts(
         shift_b = solved_b[1] if solved_b else {f["id"]: () for f in facilities_ordered}
         used_all = set(used_a) | {op.char_id for ops in shift_b.values() for op in ops}
         shift_b = _fill_partial_rooms(shift_b, facilities_ordered, owned_ops, used_all)
-        return evaluate_two_shift_schedule(shift_a, shift_b, effective_config, gold_mode=gold_mode)
+        return evaluate_two_shift_schedule(shift_a, shift_b, effective_config)
 
     # cycle_avg mode: sweep attainable Shift A drain caps, solving Shift A + B jointly via MILP
     raw_caps = sorted({
@@ -1064,8 +1071,16 @@ def optimize_two_shifts(
         for tpl in templates:
             k = tpl.key
             opts_a = [t for t in teams_base[k] if t.max_drain <= d_cap + 1e-6]
-            if abs(t_a - 24.0) > 0.5:
-                opts_a = reevaluate_teams_for_duration(opts_a, tpl.representative, effective_config, t_a)
+            cap_a = min(t_a, 12.0)
+            if abs(t_a - 24.0) > 0.5 or abs(cap_a - 12.0) > 1e-6:
+                opts_a = reevaluate_teams_for_duration(
+                    opts_a,
+                    tpl.representative,
+                    effective_config,
+                    t_a,
+                    cap_window_hours=cap_a,
+                    force_all=(abs(cap_a - 12.0) > 1e-6),
+                )
             opts_b = [t for t in teams_b_all[k] if t.max_drain <= max_b_drain + 1e-6]
             if len(opts_a) < tpl.required_count or len(opts_b) < tpl.required_count:
                 feasible_cap = False
@@ -1083,7 +1098,6 @@ def optimize_two_shifts(
             w_a=w_a,
             w_b=w_b,
             config=effective_config,
-            gold_mode=gold_mode,
             solve_a=True,
             solve_b=True,
         )
@@ -1096,7 +1110,7 @@ def optimize_two_shifts(
         used_all = set(used_a) | {op.char_id for ops in shift_b.values() for op in ops}
         shift_b = _fill_partial_rooms(shift_b, facilities_ordered, owned_ops, used_all)
 
-        ev = evaluate_two_shift_schedule(shift_a, shift_b, effective_config, gold_mode=gold_mode)
+        ev = evaluate_two_shift_schedule(shift_a, shift_b, effective_config)
         if not ev.steady_state_feasible:
             continue
         if best_eval is None or ev.objective_per_hour > best_eval.objective_per_hour + 1e-6:
@@ -1104,6 +1118,6 @@ def optimize_two_shifts(
 
     if best_eval is None:
         empty = {f["id"]: () for f in facilities_ordered}
-        return evaluate_two_shift_schedule(empty, empty, effective_config, gold_mode=gold_mode)
+        return evaluate_two_shift_schedule(empty, empty, effective_config)
 
     return best_eval

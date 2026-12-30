@@ -42,6 +42,11 @@ from src.skills import (
 )
 
 
+FACTORY_GOLD_ITEM_WEIGHT: int = 2
+FACTORY_EXP_ITEM_WEIGHT: dict[int, int] = {1: 2, 2: 3, 3: 5}
+FACTORY_EXP_ITEM_VALUE: dict[int, float] = {1: 200.0, 2: 400.0, 3: 1000.0}
+
+
 @dataclass(frozen=True)
 class RoomEvaluation:
     """Simulated output and morale stats for a single facility during a shift."""
@@ -62,6 +67,10 @@ class RoomEvaluation:
     effective_order_limit: int = 0
     effective_capacity: int = 0
     dorm_single_target_bonus: float = 0.0
+    hours_to_cap: float = 0.0
+    capped_by_storage: bool = False
+    drone_lmd_per_drone: float = 0.0
+    drone_gold_per_drone: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -139,6 +148,8 @@ class FullTwoShiftEvaluation:
     shift_a_draining_ops: int = 0
     shift_b_draining_ops: int = 0
     dorm_capacity: int = 0
+    drone_bonus_per_hour: float = 0.0
+    drone_target_summary: str = ""
 
     @property
     def peak_draining_ops(self) -> int:
@@ -174,6 +185,8 @@ class FullCyclicEvaluation:
     avg_exp_per_hour: float
     avg_drone_rate_per_hour: float
     objective_per_hour: float
+    drone_bonus_per_hour: float = 0.0
+    drone_target_summary: str = ""
 
 
 def compute_room_drains(
@@ -788,6 +801,7 @@ def build_full_base_context(
     cc_innate_drain_mod = -0.05 * len(cc_ops)
     cc_other_room_drain_mod = 0.0
     cc_support_room_drain_mod = 0.0
+    has_chongyue_solitary = False
     cc_dorm_all_rec = 0.0
     cc_dorm_elite_rec = 0.0
     cc_hire_speed_pct = 0.0
@@ -844,6 +858,7 @@ def build_full_base_context(
                 cc_other_room_drain_mod = min(cc_other_room_drain_mod, -0.05 * cc_smiley_count)
                 cc_support_room_drain_mod = min(cc_support_room_drain_mod, -(0.10 + 0.05 * cc_smiley_count))
             elif tag == "chongyue_solitary":
+                has_chongyue_solitary = True
                 val = -(0.05 + 0.05 * (worldly_plight // 20))
                 cc_other_room_drain_mod = min(cc_other_room_drain_mod, val)
                 cc_support_room_drain_mod = min(cc_support_room_drain_mod, val)
@@ -955,6 +970,7 @@ def build_full_base_context(
         drone_speed_bonus_pct=drone_speed_bonus_pct,
         full_base_active=True,
         gladiia_cc_active=(gladiia_cc_rate > 0.0),
+        has_chongyue_solitary=has_chongyue_solitary,
         gladiia_cc_rate=gladiia_cc_rate,
         fiammetta_in_dorm=fiammetta_in_dorm,
         ebenholz_converts_pi=ebenholz_converts_pi,
@@ -985,6 +1001,7 @@ def evaluate_trading_post(
     config: dict[str, Any],
     duration_hours: float = 24.0,
     op_prior_room_hours: dict[str, float] | None = None,
+    cap_window_hours: float | None = None,
 ) -> RoomEvaluation:
     """Evaluate expected LMD/hr, Gold/hr, and morale drain for one Trading Post."""
     level = int(facility["level"])
@@ -1204,23 +1221,17 @@ def evaluate_trading_post(
     if not has_pepe and not has_closure and not has_jaye_naive:
         target: dict[int, float] | None = None
         ramp_h = 0.0
-        if level == 3 and (tailoring_high_count > 0 or tailoring_slight_count > 0):
-            if tailoring_high_count >= 1:
-                target = {2: 0.05, 3: 0.10, 4: 0.85}
-                ramp_h = 5.0
-            elif tailoring_slight_count >= 2:
-                target = {2: 0.13, 3: 0.22, 4: 0.65}
-                ramp_h = 3.0
-            else:
-                target = {2: 0.15, 3: 0.30, 4: 0.55}
-                ramp_h = 3.0
-        elif level == 2 and (tailoring_high_count > 0 or tailoring_slight_count > 0):
-            # Tailoring/Handicrafts can generate 4-gold orders even in a Lv.2 TP
-            if 4 not in base_hours:
-                base_hours[4] = float(config["economics"]["trading_post_base"]["3"]["base_hours"]["4"])
-            if 4 not in order_probs:
-                order_probs[4] = 0.0
-            if tailoring_high_count >= 1:
+        if level in (2, 3) and (tailoring_high_count > 0 or tailoring_slight_count > 0):
+            if level == 2:
+                # Tailoring/Handicrafts can generate 4-gold orders even in a Lv.2 TP
+                if 4 not in base_hours:
+                    base_hours[4] = float(config["economics"]["trading_post_base"]["3"]["base_hours"]["4"])
+                if 4 not in order_probs:
+                    order_probs[4] = 0.0
+            if (tailoring_high_count >= 1 and tailoring_slight_count >= 1) or tailoring_high_count >= 2:
+                target = {2: 0.04, 3: 0.08, 4: 0.88}
+                ramp_h = 4.0
+            elif tailoring_high_count >= 1:
                 target = {2: 0.05, 3: 0.10, 4: 0.85}
                 ramp_h = 5.0
             elif tailoring_slight_count >= 2:
@@ -1230,7 +1241,12 @@ def evaluate_trading_post(
                 target = {2: 0.15, 3: 0.30, 4: 0.55}
                 ramp_h = 3.0
         if target is not None:
-            active_tailor_bids = TRADING_TAILORING_HIGH if tailoring_high_count >= 1 else TRADING_TAILORING_SLIGHT
+            if tailoring_high_count >= 1 and tailoring_slight_count >= 1:
+                active_tailor_bids = TRADING_TAILORING_HIGH | TRADING_TAILORING_SLIGHT
+            elif tailoring_high_count >= 1:
+                active_tailor_bids = TRADING_TAILORING_HIGH
+            else:
+                active_tailor_bids = TRADING_TAILORING_SLIGHT
             prior_tailor_h = 0.0
             if op_prior_room_hours:
                 matching_priors = [
@@ -1294,6 +1310,8 @@ def evaluate_trading_post(
         orders_per_hour = 1.0 / 4.5
         lmd_per_hour = orders_per_hour * 1000.0
         gold_consumed_per_hour = 0.0
+        drone_lmd_per_drone = 0.0
+        drone_gold_per_drone = 0.0
     elif has_closure:
         # Closure's Special Order: 2 Pure Gold -> 1,200 LMD, base 2.4 hr, affected by efficiency
         exp_gold = 2.0
@@ -1302,6 +1320,8 @@ def evaluate_trading_post(
         orders_per_hour = speed_mult / exp_base_hours
         lmd_per_hour = orders_per_hour * exp_lmd
         gold_consumed_per_hour = orders_per_hour * exp_gold
+        drone_lmd_per_drone = 0.05 * (exp_lmd / exp_base_hours)
+        drone_gold_per_drone = 0.05 * (exp_gold / exp_base_hours)
     elif has_jaye_naive:
         # All orders become 2-gold orders (2.4 hr base)
         exp_gold = 2.0
@@ -1310,6 +1330,8 @@ def evaluate_trading_post(
         orders_per_hour = speed_mult / exp_base_hours
         lmd_per_hour = orders_per_hour * exp_lmd
         gold_consumed_per_hour = orders_per_hour * exp_gold
+        drone_lmd_per_drone = 0.05 * (exp_lmd / exp_base_hours)
+        drone_gold_per_drone = 0.05 * (exp_gold / exp_base_hours)
     else:
         exp_gold = 0.0
         exp_lmd = 0.0
@@ -1329,6 +1351,16 @@ def evaluate_trading_post(
         orders_per_hour = speed_mult / exp_base_hours
         lmd_per_hour = orders_per_hour * exp_lmd
         gold_consumed_per_hour = orders_per_hour * exp_gold
+        drone_lmd_per_drone = 0.05 * (exp_lmd / exp_base_hours) if exp_base_hours > 0 else 0.0
+        drone_gold_per_drone = 0.05 * (exp_gold / exp_base_hours) if exp_base_hours > 0 else 0.0
+
+    hours_to_cap = (float(effective_order_limit) / orders_per_hour) if orders_per_hour > 1e-12 else float("inf")
+    capped_by_storage = False
+    if cap_window_hours is not None and cap_window_hours > 0.0 and hours_to_cap < cap_window_hours - 1e-9:
+        cap_scale = hours_to_cap / cap_window_hours
+        lmd_per_hour *= cap_scale
+        gold_consumed_per_hour *= cap_scale
+        capped_by_storage = True
 
     return RoomEvaluation(
         facility_id=facility["id"],
@@ -1342,6 +1374,10 @@ def evaluate_trading_post(
         lmd_per_hour=lmd_per_hour,
         gold_consumed_per_hour=gold_consumed_per_hour,
         effective_order_limit=effective_order_limit,
+        hours_to_cap=hours_to_cap,
+        capped_by_storage=capped_by_storage,
+        drone_lmd_per_drone=drone_lmd_per_drone,
+        drone_gold_per_drone=drone_gold_per_drone,
     )
 
 
@@ -1353,6 +1389,7 @@ def evaluate_factory(
     duration_hours: float = 24.0,
     op_start_morale: dict[str, float] | None = None,
     op_prior_room_hours: dict[str, float] | None = None,
+    cap_window_hours: float | None = None,
 ) -> RoomEvaluation:
     """Evaluate productivity, output/hr, and morale drain for one Factory."""
     level = int(facility["level"])
@@ -1672,6 +1709,14 @@ def evaluate_factory(
     if product == "F_GOLD":
         gold_per_hr = float(econ["gold_factory_base_bars_per_hour"]) * mult
         gold_lmd_equiv = gold_per_hr * float(econ["lmd_per_gold_bar"])
+        max_items = max(1, effective_capacity // FACTORY_GOLD_ITEM_WEIGHT)
+        hours_to_cap = (float(max_items) / gold_per_hr) if gold_per_hr > 1e-12 else float("inf")
+        capped_by_storage = False
+        if cap_window_hours is not None and cap_window_hours > 0.0 and hours_to_cap < cap_window_hours - 1e-9:
+            cap_scale = hours_to_cap / cap_window_hours
+            gold_per_hr *= cap_scale
+            gold_lmd_equiv *= cap_scale
+            capped_by_storage = True
         return RoomEvaluation(
             facility_id=facility["id"],
             room_type="MANUFACTURE",
@@ -1684,10 +1729,22 @@ def evaluate_factory(
             gold_produced_per_hour=gold_per_hr,
             gold_lmd_equiv_per_hour=gold_lmd_equiv,
             effective_capacity=effective_capacity,
+            hours_to_cap=hours_to_cap,
+            capped_by_storage=capped_by_storage,
         )
     else:
         exp_base = float(econ["exp_factory_base_exp_per_hour"][str(level)])
         exp_per_hr = exp_base * mult
+        item_weight = FACTORY_EXP_ITEM_WEIGHT.get(level, 5)
+        item_exp = FACTORY_EXP_ITEM_VALUE.get(level, 1000.0)
+        max_items = max(1, effective_capacity // item_weight)
+        items_per_hr = exp_per_hr / item_exp
+        hours_to_cap = (float(max_items) / items_per_hr) if items_per_hr > 1e-12 else float("inf")
+        capped_by_storage = False
+        if cap_window_hours is not None and cap_window_hours > 0.0 and hours_to_cap < cap_window_hours - 1e-9:
+            cap_scale = hours_to_cap / cap_window_hours
+            exp_per_hr *= cap_scale
+            capped_by_storage = True
         return RoomEvaluation(
             facility_id=facility["id"],
             room_type="MANUFACTURE",
@@ -1699,6 +1756,8 @@ def evaluate_factory(
             max_drain_per_hour=max_drain,
             exp_per_hour=exp_per_hr,
             effective_capacity=effective_capacity,
+            hours_to_cap=hours_to_cap,
+            capped_by_storage=capped_by_storage,
         )
 
 
@@ -1706,6 +1765,7 @@ def evaluate_shift(
     assignments: dict[str, tuple[OwnedOperator, ...]],
     config: dict[str, Any],
     duration_hours: float = 24.0,
+    cap_window_hours: float | None = None,
 ) -> ShiftEvaluation:
     """Evaluate all 7 modeled facilities for one shift."""
     base_ctx = build_base_context(assignments, config)
@@ -1714,11 +1774,15 @@ def evaluate_shift(
 
     for tp in config["facilities"]["trading_posts"]:
         ops = assignments.get(tp["id"], ())
-        rooms[tp["id"]] = evaluate_trading_post(tp, ops, base_ctx, config, duration_hours=duration_hours)
+        rooms[tp["id"]] = evaluate_trading_post(
+            tp, ops, base_ctx, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+        )
 
     for fac in config["facilities"]["factories"]:
         ops = assignments.get(fac["id"], ())
-        rooms[fac["id"]] = evaluate_factory(fac, ops, base_ctx, config, duration_hours=duration_hours)
+        rooms[fac["id"]] = evaluate_factory(
+            fac, ops, base_ctx, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+        )
 
     max_drain = max((r.max_drain_per_hour for r in rooms.values()), default=0.0)
     tp_lmd = sum(r.lmd_per_hour for r in rooms.values())
@@ -2042,6 +2106,7 @@ def evaluate_full_shift(
     duration_hours: float = 24.0,
     op_start_morale: dict[str, float] | None = None,
     op_prior_room_hours: dict[str, float] | None = None,
+    cap_window_hours: float | None = None,
 ) -> FullShiftEvaluation:
     """Evaluate every modeled facility in a full base shift with unified BaseTokens."""
     base_ctx = build_full_base_context(
@@ -2063,6 +2128,7 @@ def evaluate_full_shift(
             config,
             duration_hours=duration_hours,
             op_prior_room_hours=op_prior_room_hours,
+            cap_window_hours=cap_window_hours,
         )
     for fac in facs["factories"]:
         rooms[fac["id"]] = evaluate_factory(
@@ -2073,6 +2139,7 @@ def evaluate_full_shift(
             duration_hours=duration_hours,
             op_start_morale=op_start_morale,
             op_prior_room_hours=op_prior_room_hours,
+            cap_window_hours=cap_window_hours,
         )
 
     cc_def = facs.get("control_center")
@@ -2137,11 +2204,19 @@ def evaluate_full_shift(
     )
 
 
+EXCESS_TP_LMD_TIEBREAK: float = 0.001
+
+
+def uses_balanced_gold(config: dict[str, Any]) -> bool:
+    """Return True when the base has both Trading Posts and Factories (enforce Gold conservation)."""
+    facs = config["facilities"]
+    return bool(facs.get("trading_posts")) and bool(facs.get("factories"))
+
+
 def evaluate_full_two_shift_schedule(
     shift_a: dict[str, tuple[OwnedOperator, ...]],
     shift_b: dict[str, tuple[OwnedOperator, ...]],
     config: dict[str, Any],
-    gold_mode: str = "uncapped",
     drone_lmd_value: float = 0.0,
     allow_immortal_cc_reuse: bool = True,
 ) -> FullTwoShiftEvaluation:
@@ -2175,8 +2250,8 @@ def evaluate_full_two_shift_schedule(
     t_b = max_morale / dorm_rec
 
     # Pass 2: re-evaluate time-dependent skills at exact T_A and T_B
-    eval_a = evaluate_full_shift(shift_a, config, duration_hours=t_a)
-    eval_b = evaluate_full_shift(shift_b, config, duration_hours=t_b)
+    eval_a = evaluate_full_shift(shift_a, config, duration_hours=t_a, cap_window_hours=min(t_a, 12.0))
+    eval_b = evaluate_full_shift(shift_b, config, duration_hours=t_b, cap_window_hours=min(t_b, 12.0))
 
     bottlenecks: list[str] = []
     for fid in active_ids:
@@ -2272,24 +2347,32 @@ def evaluate_full_two_shift_schedule(
     avg_exp = w_a * eval_a.exp_per_hour + w_b * eval_b.exp_per_hour
     avg_drone_rate = w_a * eval_a.drone_rate_per_hour + w_b * eval_b.drone_rate_per_hour
 
+    drone_bonus = 0.0
+    drone_summary = ""
+    if drone_lmd_value > 0.0:
+        drone_bonus, drone_summary = evaluate_optimal_drone_allocation(
+            [eval_a, eval_b], [w_a, w_b], config, shift_labels=["Shift A", "Shift B"]
+        )
+
     effective_tp_lmd = avg_tp_lmd
-    if gold_mode == "balanced":
+    if uses_balanced_gold(config):
         if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
             effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
+        excess_tp_tiebreak = EXCESS_TP_LMD_TIEBREAK * max(0.0, avg_tp_lmd - effective_tp_lmd)
         surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
         surplus_tiebreak = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus_gold_hr
         gold_pipe_w = float(weights["factory_gold_lmd_equiv"])
         objective = (
-            gold_pipe_w * (effective_tp_lmd + surplus_tiebreak)
+            gold_pipe_w * (effective_tp_lmd + excess_tp_tiebreak + surplus_tiebreak)
             + float(weights["factory_exp"]) * avg_exp
-            + drone_lmd_value * avg_drone_rate
+            + drone_bonus
         )
     else:
         objective = (
             float(weights["trading_lmd"]) * effective_tp_lmd
             + float(weights["factory_gold_lmd_equiv"]) * avg_gold_lmd_eq
             + float(weights["factory_exp"]) * avg_exp
-            + drone_lmd_value * avg_drone_rate
+            + drone_bonus
         )
 
     shift_a_draining_ops = sum(
@@ -2320,6 +2403,8 @@ def evaluate_full_two_shift_schedule(
         shift_a_draining_ops=shift_a_draining_ops,
         shift_b_draining_ops=shift_b_draining_ops,
         dorm_capacity=dorm_capacity,
+        drone_bonus_per_hour=drone_bonus,
+        drone_target_summary=drone_summary,
     )
 
 
@@ -2327,7 +2412,6 @@ def evaluate_full_cyclic_schedule(
     shifts: list[dict[str, tuple[OwnedOperator, ...]]] | tuple[dict[str, tuple[OwnedOperator, ...]], ...],
     shift_hours: float,
     config: dict[str, Any],
-    gold_mode: str = "uncapped",
     drone_lmd_value: float = 0.0,
     sim_cycles: int = 10,
 ) -> FullCyclicEvaluation:
@@ -2336,8 +2420,6 @@ def evaluate_full_cyclic_schedule(
         raise ValueError("shifts must be non-empty.")
     if shift_hours <= 0:
         raise ValueError("shift_hours must be > 0.")
-    if gold_mode not in ("uncapped", "balanced"):
-        raise ValueError(f"Unknown gold_mode '{gold_mode}'. Use 'uncapped' or 'balanced'.")
     if sim_cycles < 2:
         raise ValueError("sim_cycles must be >= 2 to verify cyclic steady state.")
 
@@ -2369,7 +2451,7 @@ def evaluate_full_cyclic_schedule(
     dorm_capacity = sum(int(d["max_operators"]) for d in dorm_defs)
 
     evals: list[FullShiftEvaluation] = [
-        evaluate_full_shift(s, config, duration_hours=shift_hours) for s in shifts
+        evaluate_full_shift(s, config, duration_hours=shift_hours, cap_window_hours=shift_hours) for s in shifts
     ]
 
     struct_ok = True
@@ -2487,6 +2569,7 @@ def evaluate_full_cyclic_schedule(
             duration_hours=shift_hours,
             op_start_morale=steady_start_morale[t],
             op_prior_room_hours=prior_room_hours[t],
+            cap_window_hours=shift_hours,
         )
         for t, s in enumerate(shifts)
     ]
@@ -2500,24 +2583,35 @@ def evaluate_full_cyclic_schedule(
     avg_exp = sum(w * ev.exp_per_hour for ev in evals)
     avg_drone_rate = sum(w * ev.drone_rate_per_hour for ev in evals)
 
+    drone_bonus = 0.0
+    drone_summary = ""
+    if drone_lmd_value > 0.0:
+        drone_bonus, drone_summary = evaluate_optimal_drone_allocation(
+            evals,
+            [w] * num_shifts,
+            config,
+            shift_labels=[f"Shift {i + 1}" for i in range(num_shifts)],
+        )
+
     effective_tp_lmd = avg_tp_lmd
-    if gold_mode == "balanced":
+    if uses_balanced_gold(config):
         if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
             effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
+        excess_tp_tiebreak = EXCESS_TP_LMD_TIEBREAK * max(0.0, avg_tp_lmd - effective_tp_lmd)
         surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
         surplus_tiebreak = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus_gold_hr
         gold_pipe_w = float(weights["factory_gold_lmd_equiv"])
         objective = (
-            gold_pipe_w * (effective_tp_lmd + surplus_tiebreak)
+            gold_pipe_w * (effective_tp_lmd + excess_tp_tiebreak + surplus_tiebreak)
             + float(weights["factory_exp"]) * avg_exp
-            + drone_lmd_value * avg_drone_rate
+            + drone_bonus
         )
     else:
         objective = (
             float(weights["trading_lmd"]) * effective_tp_lmd
             + float(weights["factory_gold_lmd_equiv"]) * avg_gold_lmd_eq
             + float(weights["factory_exp"]) * avg_exp
-            + drone_lmd_value * avg_drone_rate
+            + drone_bonus
         )
 
     return FullCyclicEvaluation(
@@ -2538,6 +2632,8 @@ def evaluate_full_cyclic_schedule(
         avg_exp_per_hour=avg_exp,
         avg_drone_rate_per_hour=avg_drone_rate,
         objective_per_hour=objective,
+        drone_bonus_per_hour=drone_bonus,
+        drone_target_summary=drone_summary,
     )
 
 
@@ -2545,7 +2641,6 @@ def evaluate_two_shift_schedule(
     shift_a: dict[str, tuple[OwnedOperator, ...]],
     shift_b: dict[str, tuple[OwnedOperator, ...]],
     config: dict[str, Any],
-    gold_mode: str = "uncapped",
 ) -> TwoShiftEvaluation:
     """Simulate full Shift A -> Dorm Recovery (Shift B) -> Shift A cycle."""
     morale_cfg = config["morale"]
@@ -2560,8 +2655,8 @@ def evaluate_two_shift_schedule(
     t_b = max_morale / dorm_rec
 
     # Pass 2: re-evaluate time-dependent skills with exact T_A and T_B
-    eval_a = evaluate_shift(shift_a, config, duration_hours=t_a)
-    eval_b = evaluate_shift(shift_b, config, duration_hours=t_b)
+    eval_a = evaluate_shift(shift_a, config, duration_hours=t_a, cap_window_hours=min(t_a, 12.0))
+    eval_b = evaluate_shift(shift_b, config, duration_hours=t_b, cap_window_hours=min(t_b, 12.0))
 
     bottlenecks: list[str] = []
     for room in eval_a.rooms.values():
@@ -2587,14 +2682,15 @@ def evaluate_two_shift_schedule(
     avg_exp = w_a * eval_a.exp_per_hour + w_b * eval_b.exp_per_hour
 
     effective_tp_lmd = avg_tp_lmd
-    if gold_mode == "balanced":
+    if uses_balanced_gold(config):
         if avg_gold_cons > avg_gold_prod and avg_gold_cons > 1e-9:
             effective_tp_lmd = avg_tp_lmd * (avg_gold_prod / avg_gold_cons)
+        excess_tp_tiebreak = EXCESS_TP_LMD_TIEBREAK * max(0.0, avg_tp_lmd - effective_tp_lmd)
         surplus_gold_hr = max(0.0, avg_gold_prod - avg_gold_cons)
         surplus_tiebreak = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus_gold_hr
         gold_pipe_w = float(weights["factory_gold_lmd_equiv"])
         objective = (
-            gold_pipe_w * (effective_tp_lmd + surplus_tiebreak)
+            gold_pipe_w * (effective_tp_lmd + excess_tp_tiebreak + surplus_tiebreak)
             + float(weights["factory_exp"]) * avg_exp
         )
     else:
@@ -2623,10 +2719,186 @@ def evaluate_two_shift_schedule(
     )
 
 
+def evaluate_optimal_drone_allocation(
+    shifts: list[FullShiftEvaluation] | tuple[FullShiftEvaluation, ...],
+    shift_weights: list[float] | tuple[float, ...],
+    config: dict[str, Any],
+    shift_labels: list[str] | None = None,
+) -> tuple[float, str]:
+    """Allocate generated Power Plant drones to the highest-value actual staffed room(s)."""
+    if not shifts or not shift_weights:
+        return 0.0, ""
+    econ = config["economics"]
+    facs = config["facilities"]
+    weights = econ["weights"]
+    w_tr = float(weights["trading_lmd"])
+    w_gold = float(weights["factory_gold_lmd_equiv"])
+    w_exp = float(weights["factory_exp"])
+    lmd_per_gold = float(econ["lmd_per_gold_bar"])
+    gold_base_hr = float(econ["gold_factory_base_bars_per_hour"])
+    exp_base_map = econ["exp_factory_base_exp_per_hour"]
+
+    has_gold_fac = any(f.get("product") == "F_GOLD" for f in facs.get("factories", []))
+    gold_pd = (0.05 * gold_base_hr) if has_gold_fac else 0.0
+    exp_facs = [f for f in facs.get("factories", []) if f.get("product") != "F_GOLD"]
+    best_exp_fac = max(exp_facs, key=lambda f: float(exp_base_map[str(int(f["level"]))]), default=None)
+    exp_pd = (0.05 * float(exp_base_map[str(int(best_exp_fac["level"]))])) if best_exp_fac else 0.0
+    tp_list = list(facs.get("trading_posts", []))
+    tp_name_by_id = {tp["id"]: tp.get("name", tp["id"]) for tp in tp_list}
+    labels = shift_labels if (shift_labels and len(shift_labels) == len(shifts)) else [f"S{i + 1}" for i in range(len(shifts))]
+
+    if not uses_balanced_gold(config):
+        total_bonus = 0.0
+        per_shift_targets: list[tuple[str, str]] = []
+        for idx, (sh, wt) in enumerate(zip(shifts, shift_weights)):
+            cands: list[tuple[float, str]] = []
+            if has_gold_fac:
+                cands.append((w_gold * gold_pd * lmd_per_gold, "Gold Factory"))
+            if best_exp_fac is not None:
+                cands.append((w_exp * exp_pd, f"EXP Factory Lv{best_exp_fac['level']}"))
+            for tp in tp_list:
+                tid = tp["id"]
+                if tid in sh.rooms:
+                    r = sh.rooms[tid]
+                    if r.drone_lmd_per_drone > 0.0:
+                        cands.append((w_tr * r.drone_lmd_per_drone, f"{tp_name_by_id[tid]} ({r.drone_lmd_per_drone:.1f}/drone)"))
+            if not cands:
+                continue
+            best_val, best_lbl = max(cands, key=lambda x: x[0])
+            total_bonus += wt * sh.drone_rate_per_hour * best_val
+            per_shift_targets.append((labels[idx], best_lbl))
+        if not per_shift_targets:
+            return total_bonus, ""
+        unique_tgts = {t for _, t in per_shift_targets}
+        if len(unique_tgts) == 1:
+            return total_bonus, next(iter(unique_tgts))
+        return total_bonus, "; ".join(f"{lbl}: {tgt}" for lbl, tgt in per_shift_targets)
+
+    # Balanced Gold mode: exact piecewise allocation across Gold deficit, Gold surplus, and self-funded Gold+TP
+    def _bal_obj(tp_lmd: float, g_prod: float, g_cons: float, exp_hr: float) -> float:
+        eff_lmd = (tp_lmd * (g_prod / g_cons)) if (g_cons > g_prod and g_cons > 1e-9) else tp_lmd
+        excess_tp = max(0.0, tp_lmd - eff_lmd)
+        surplus = max(0.0, g_prod - g_cons)
+        return (
+            w_gold * (eff_lmd + EXCESS_TP_LMD_TIEBREAK * excess_tp + 0.05 * lmd_per_gold * surplus)
+            + w_exp * exp_hr
+        )
+
+    base_tp_lmd = sum(wt * sh.trading_lmd_per_hour for sh, wt in zip(shifts, shift_weights))
+    base_g_prod = sum(wt * sh.gold_produced_per_hour for sh, wt in zip(shifts, shift_weights))
+    base_g_cons = sum(wt * sh.gold_consumed_per_hour for sh, wt in zip(shifts, shift_weights))
+    base_exp = sum(wt * sh.exp_per_hour for sh, wt in zip(shifts, shift_weights))
+    base_obj = _bal_obj(base_tp_lmd, base_g_prod, base_g_cons, base_exp)
+
+    cur_lmd, cur_gp, cur_gc, cur_exp = base_tp_lmd, base_g_prod, base_g_cons, base_exp
+    rem_d = [wt * sh.drone_rate_per_hour for sh, wt in zip(shifts, shift_weights)]
+    total_drones = sum(rem_d)
+    if total_drones <= 1e-12:
+        return 0.0, ""
+
+    best_tp_by_t: list[tuple[float, float, str]] = []
+    for sh in shifts:
+        best_tp = (0.0, 0.0, "")
+        best_score = -1e18
+        for tp in tp_list:
+            tid = tp["id"]
+            if tid in sh.rooms:
+                r = sh.rooms[tid]
+                if r.drone_lmd_per_drone > 0.0:
+                    sc = r.drone_lmd_per_drone - 0.05 * lmd_per_gold * r.drone_gold_per_drone
+                    if sc > best_score:
+                        best_score = sc
+                        best_tp = (r.drone_lmd_per_drone, r.drone_gold_per_drone, tp_name_by_id[tid])
+        best_tp_by_t.append(best_tp)
+
+    alloc_gold = 0.0
+    alloc_exp = 0.0
+    alloc_tp_by_name: dict[str, float] = {}
+    exp_marginal = w_exp * exp_pd
+
+    # Phase 1: cover existing Gold deficit using drones from shifts with lowest TP drone yield first
+    if cur_gp < cur_gc - 1e-9 and has_gold_fac and cur_gc > 1e-9:
+        gold_marginal = w_gold * (1.0 - EXCESS_TP_LMD_TIEBREAK) * (cur_lmd / cur_gc) * gold_pd
+        if gold_marginal >= exp_marginal - 1e-9:
+            needed = (cur_gc - cur_gp) / gold_pd
+            for t in sorted(range(len(shifts)), key=lambda i: best_tp_by_t[i][0]):
+                if needed <= 1e-9:
+                    break
+                used = min(rem_d[t], needed)
+                if used > 0:
+                    rem_d[t] -= used
+                    needed -= used
+                    cur_gp += used * gold_pd
+                    alloc_gold += used
+
+    # Phase 2: consume existing Gold surplus using shifts with highest net TP drone yield first
+    if cur_gp > cur_gc + 1e-9:
+        for t in sorted(
+            range(len(shifts)),
+            key=lambda i: -(best_tp_by_t[i][0] - 0.05 * lmd_per_gold * best_tp_by_t[i][1]),
+        ):
+            lmd_pd, g_pd_tp, tp_nm = best_tp_by_t[t]
+            if g_pd_tp <= 1e-9 or rem_d[t] <= 1e-9 or cur_gp <= cur_gc + 1e-9:
+                continue
+            marginal = w_gold * (lmd_pd - 0.05 * lmd_per_gold * g_pd_tp)
+            if marginal >= exp_marginal - 1e-9:
+                used = min(rem_d[t], (cur_gp - cur_gc) / g_pd_tp)
+                rem_d[t] -= used
+                cur_lmd += used * lmd_pd
+                cur_gc += used * g_pd_tp
+                alloc_tp_by_name[tp_nm] = alloc_tp_by_name.get(tp_nm, 0.0) + used
+
+    # Phase 3: remaining drones go to self-funded Gold+TP co-allocation, EXP Factory, or surplus Gold
+    surplus_marginal = (w_gold * 0.05 * lmd_per_gold * gold_pd) if has_gold_fac else 0.0
+    for t in sorted(
+        range(len(shifts)),
+        key=lambda i: -(
+            (w_gold * best_tp_by_t[i][0] / (1.0 + best_tp_by_t[i][1] / gold_pd))
+            if (has_gold_fac and best_tp_by_t[i][1] > 1e-9)
+            else 0.0
+        ),
+    ):
+        if rem_d[t] <= 1e-9:
+            continue
+        lmd_pd, g_pd_tp, tp_nm = best_tp_by_t[t]
+        co_val = (
+            (w_gold * lmd_pd / (1.0 + g_pd_tp / gold_pd))
+            if (has_gold_fac and g_pd_tp > 1e-9)
+            else 0.0
+        )
+        if co_val > max(exp_marginal, surplus_marginal) + 1e-9:
+            d_tp = rem_d[t] / (1.0 + g_pd_tp / gold_pd)
+            d_g = rem_d[t] - d_tp
+            cur_lmd += d_tp * lmd_pd
+            cur_gc += d_tp * g_pd_tp
+            cur_gp += d_g * gold_pd
+            alloc_gold += d_g
+            alloc_tp_by_name[tp_nm] = alloc_tp_by_name.get(tp_nm, 0.0) + d_tp
+        elif exp_marginal >= surplus_marginal and best_exp_fac is not None:
+            cur_exp += rem_d[t] * exp_pd
+            alloc_exp += rem_d[t]
+        elif has_gold_fac:
+            cur_gp += rem_d[t] * gold_pd
+            alloc_gold += rem_d[t]
+        rem_d[t] = 0.0
+
+    bonus = max(0.0, _bal_obj(cur_lmd, cur_gp, cur_gc, cur_exp) - base_obj)
+    parts: list[tuple[float, str]] = []
+    if alloc_gold / total_drones > 0.01:
+        parts.append((alloc_gold, f"Gold Factory ({100.0 * alloc_gold / total_drones:.0f}%)"))
+    if alloc_exp / total_drones > 0.01:
+        exp_lbl = f"EXP Factory Lv{best_exp_fac['level']}" if best_exp_fac else "EXP Factory"
+        parts.append((alloc_exp, f"{exp_lbl} ({100.0 * alloc_exp / total_drones:.0f}%)"))
+    for tp_nm, val in alloc_tp_by_name.items():
+        if val / total_drones > 0.01:
+            parts.append((val, f"{tp_nm} ({100.0 * val / total_drones:.0f}%)"))
+    parts.sort(key=lambda x: -x[0])
+    return bonus, ", ".join(lbl for _, lbl in parts)
+
+
 def compute_drone_value(
     config: dict[str, Any],
     focus: str = "parity",
-    gold_mode: str = "uncapped",
 ) -> float:
     """Compute first-principles value per Power Plant drone (1 drone = 3 min = 0.05 hr of base production)."""
     econ = config["economics"]
@@ -2647,7 +2919,7 @@ def compute_drone_value(
         if f.get("product") != "F_GOLD":
             exp_base_hr = float(econ["exp_factory_base_exp_per_hour"][str(int(f["level"]))])
             candidates.append(drone_hours * exp_base_hr * w_exp)
-    if gold_mode == "uncapped":
+    if not uses_balanced_gold(config):
         for tp in facs.get("trading_posts", []):
             tp_cfg = econ["trading_post_base"][str(int(tp["level"]))]
             order_probs = tp_cfg["order_probs"]

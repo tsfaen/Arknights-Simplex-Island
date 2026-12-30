@@ -49,6 +49,7 @@ from src.optimizer import optimize_two_shifts
 from src.profile_store import ProfileStore, derive_profile_name
 from src.roster import OwnedOperator, load_roster
 from src.skills import DORM_RECOVERY_BY_LEVEL, parse_dorm_skill
+from src.split_optimizer import optimize_with_auto_factory_split
 
 NEW_PROFILE_LABEL = "(New / Unsaved)"
 
@@ -107,29 +108,20 @@ def normalize_krooster_input(raw: str) -> tuple[str, bool]:
     raise FileNotFoundError(f"Could not find local file or valid Krooster URL: {text}")
 
 
-LAYOUT_OPTIONS: tuple[tuple[str, str], ...] = tuple(
-    (label, key) for key, (label, _tp, _g, _e) in LAYOUT_PRESETS.items()
-) + (("Configure...", "custom"),)
-LABEL_TO_LAYOUT: dict[str, str] = {label: key for label, key in LAYOUT_OPTIONS}
-
-SCOPE_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("Full Base (Default)", "full_base"),
-    ("TP + Factory Only", "tp_factory"),
+SCHEDULE_CHOICES: tuple[tuple[str, str, str], ...] = (
+    ("Full Base — 3×12h Cyclic (Default)", "full_base", "3x12h"),
+    ("Full Base — 3×8h Cyclic (24h)", "full_base", "3x8h"),
+    ("Full Base — 2-Shift Rotation", "full_base", "2shift"),
+    ("TP + Factory Only — 2-Shift", "tp_factory", "2shift"),
 )
-LABEL_TO_SCOPE: dict[str, str] = {label: key for label, key in SCOPE_OPTIONS}
-
-SCHEDULE_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("3×12h Cyclic (36h)", "3x12h"),
-    ("3×8h Cyclic (24h)", "3x8h"),
-    ("2-Shift Rotation", "2shift"),
-)
-LABEL_TO_SCHEDULE: dict[str, str] = {label: key for label, key in SCHEDULE_OPTIONS}
-SCHEDULE_LABEL_BY_KEY: dict[str, str] = {key: label for label, key in SCHEDULE_OPTIONS}
+LABEL_TO_SCHEDULE_CHOICE: dict[str, tuple[str, str]] = {
+    label: (scope, schedule) for label, scope, schedule in SCHEDULE_CHOICES
+}
 
 FOCUS_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("Parity (Default)", "parity"),
-    ("Gold Focus", "gold"),
-    ("EXP Focus", "exp"),
+    ("1:1 Parity (Default)", "parity"),
+    ("Prioritize LMD / Gold", "gold"),
+    ("Prioritize EXP", "exp"),
 )
 LABEL_TO_FOCUS: dict[str, str] = {label: key for label, key in FOCUS_OPTIONS}
 
@@ -210,15 +202,16 @@ def build_text_report(
     ev: TwoShiftEvaluation,
     config: dict[str, Any],
     mode: str,
-    gold_mode: str,
     focus: str = "parity",
+    auto_factory_split: bool = False,
 ) -> str:
+    split_tag = ", auto_factory_split=on" if auto_factory_split else ""
     lines: list[str] = []
     lines.append(f"Source           : {source_desc} ({owned_count} owned operators)")
     lines.append(f"Base Layout      : {format_layout_summary(config)}")
     lines.append(
-        f"Settings         : scope=tp_factory, schedule=2shift, mode={mode}, gold_mode={gold_mode}, "
-        f"focus={focus}, dorm_recovery={config['morale']['dorm_recovery_per_hour']}/hr"
+        f"Settings         : scope=tp_factory, schedule=2shift, mode={mode}, "
+        f"focus={focus}{split_tag}, dorm_recovery={config['morale']['dorm_recovery_per_hour']}/hr"
     )
     lines.append("")
     lines.append("=== Rotation Timing ===")
@@ -266,20 +259,21 @@ def build_full_text_report(
     ev: FullTwoShiftEvaluation,
     config: dict[str, Any],
     mode: str,
-    gold_mode: str,
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
+    auto_factory_split: bool = False,
 ) -> str:
     pwr = config.get("power") or validate_base_power(config)
     pwr_status = "OK" if pwr["is_valid"] else f"OVER by {-pwr['power_surplus']}"
     drone_tag = f", value_drones=on ({drone_lmd_value:.2f}/drone)" if drone_lmd_value > 0.0 else ""
+    split_tag = ", auto_factory_split=on" if auto_factory_split else ""
     lines: list[str] = []
     lines.append(f"Source           : {source_desc} ({owned_count} owned operators)")
     lines.append(f"Base Layout      : {format_layout_summary(config)}")
     lines.append(f"Power Budget     : {pwr['power_used']}/{pwr['power_supply']} ({pwr_status})")
     lines.append(
-        f"Settings         : scope=full_base, schedule=2shift, mode={mode}, gold_mode={gold_mode}, "
-        f"focus={focus}{drone_tag}, dorm_recovery={config['morale']['dorm_recovery_per_hour']}/hr"
+        f"Settings         : scope=full_base, schedule=2shift, mode={mode}, "
+        f"focus={focus}{drone_tag}{split_tag}, dorm_recovery={config['morale']['dorm_recovery_per_hour']}/hr"
     )
     lines.append("")
     lines.append("=== Rotation Timing ===")
@@ -308,6 +302,8 @@ def build_full_text_report(
     )
     lines.append(f"  Battle Records : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)")
     lines.append(f"  Drones Made    : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)")
+    if drone_lmd_value > 0.0 and ev.drone_target_summary:
+        lines.append(f"  Drone Target   : +{ev.drone_bonus_per_hour:,.1f}/hr ({ev.drone_target_summary})")
     lines.append(f"  Combined Score : {ev.objective_per_hour:,.1f} value/hr")
 
     all_facs = _ordered_full_facilities(config)
@@ -340,21 +336,22 @@ def build_cyclic_text_report(
     owned_count: int,
     ev: FullCyclicEvaluation,
     config: dict[str, Any],
-    gold_mode: str,
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
+    auto_factory_split: bool = False,
 ) -> str:
     pwr = config.get("power") or validate_base_power(config)
     pwr_status = "OK" if pwr["is_valid"] else f"OVER by {-pwr['power_surplus']}"
     reused_count = _count_reused_prod_ops(ev, config)
     drone_tag = f", value_drones=on ({drone_lmd_value:.2f}/drone)" if drone_lmd_value > 0.0 else ""
+    split_tag = ", auto_factory_split=on" if auto_factory_split else ""
     lines: list[str] = []
     lines.append(f"Source           : {source_desc} ({owned_count} owned operators)")
     lines.append(f"Base Layout      : {format_layout_summary(config)}")
     lines.append(f"Power Budget     : {pwr['power_used']}/{pwr['power_supply']} ({pwr_status})")
     lines.append(
         f"Settings         : scope=full_base, schedule={ev.num_shifts}x{int(ev.shift_hours)}h, "
-        f"gold_mode={gold_mode}, focus={focus}{drone_tag}, dorm_recovery={config['morale']['dorm_recovery_per_hour']}/hr"
+        f"focus={focus}{drone_tag}{split_tag}, dorm_recovery={config['morale']['dorm_recovery_per_hour']}/hr"
     )
     lines.append("")
     lines.append("=== Cyclic Rotation Summary ===")
@@ -379,6 +376,8 @@ def build_cyclic_text_report(
     )
     lines.append(f"  Battle Records : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)")
     lines.append(f"  Drones Made    : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)")
+    if drone_lmd_value > 0.0 and ev.drone_target_summary:
+        lines.append(f"  Drone Target   : +{ev.drone_bonus_per_hour:,.1f}/hr ({ev.drone_target_summary})")
     lines.append(f"  Combined Score : {ev.objective_per_hour:,.1f} value/hr")
 
     all_facs = _ordered_full_facilities(config)
@@ -418,6 +417,7 @@ class BaseConfigDialog(tk.Toplevel):
         reception_level: int = 3,
         workshop_level: int = 3,
         training_level: int = 3,
+        auto_factory_split: bool = False,
     ) -> None:
         super().__init__(parent)
         self.title("Configure Base Layout & Facility Levels")
@@ -432,7 +432,9 @@ class BaseConfigDialog(tk.Toplevel):
         self.transient(parent)
         self.grab_set()
 
-        self.result: tuple[list[int], list[int], list[int], list[int], list[int], int, int, int, int] | None = None
+        self.result: (
+            tuple[list[int], list[int], list[int], list[int], list[int], int, int, int, int, bool] | None
+        ) = None
         self._tp_levels = list(tp_levels)
         self._gold_levels = list(gold_levels)
         self._exp_levels = list(exp_levels)
@@ -448,6 +450,7 @@ class BaseConfigDialog(tk.Toplevel):
         self.reception_var = tk.IntVar(value=reception_level)
         self.workshop_var = tk.IntVar(value=workshop_level)
         self.training_var = tk.IntVar(value=training_level)
+        self.auto_split_var = tk.BooleanVar(value=auto_factory_split)
         self.summary_var = tk.StringVar()
 
         self._tp_level_vars: list[tk.IntVar] = []
@@ -476,6 +479,23 @@ class BaseConfigDialog(tk.Toplevel):
 
         self.levels_frame = ttk.Frame(outer, style="Card.TFrame", padding=(14, 10))
         self.levels_frame.pack(fill="x", pady=(0, 10))
+
+        # Auto Gold/EXP Factory Split Card
+        split_card = ttk.Frame(outer, style="Card.TFrame", padding=(14, 10))
+        split_card.pack(fill="x", pady=(0, 10))
+        ttk.Checkbutton(
+            split_card,
+            text="Auto-optimize Gold/EXP Factory Split (tests unique Gold/EXP assignments of configured Factory levels)",
+            variable=self.auto_split_var,
+            style="Card.TCheckbutton",
+        ).pack(anchor="w")
+        ttk.Label(
+            split_card,
+            text="Note: Keeps your configured Factory levels unchanged and searches every unique Gold vs. EXP assignment. Enabling this will substantially increase optimization runtime.",
+            style="CardSub.TLabel",
+            foreground=parent.GOLD,
+            wraplength=600,
+        ).pack(anchor="w", pady=(4, 0))
 
         # Support Facilities & Power Card
         support_card = ttk.Frame(outer, style="Card.TFrame", padding=(14, 10))
@@ -524,6 +544,12 @@ class BaseConfigDialog(tk.Toplevel):
 
         btn_row = ttk.Frame(outer, style="Panel.TFrame")
         btn_row.pack(fill="x")
+        ttk.Button(
+            btn_row,
+            text="Reset to 2-5-2 Max Right",
+            style="Secondary.TButton",
+            command=self._reset_default,
+        ).pack(side="left")
         ttk.Button(btn_row, text="Cancel", style="Secondary.TButton", command=self.destroy).pack(side="right")
         ttk.Button(btn_row, text="Apply Layout", style="Accent.TButton", command=self._apply).pack(
             side="right", padx=(0, 8)
@@ -669,12 +695,52 @@ class BaseConfigDialog(tk.Toplevel):
             foreground=self.master.GREEN if pinfo["is_valid"] else self.master.RED  # type: ignore[attr-defined]
         )
 
+    def _reset_default(self) -> None:
+        _lbl, def_tp, def_gold, def_exp = LAYOUT_PRESETS[DEFAULT_LAYOUT_KEY]
+        self._tp_levels = list(def_tp)
+        self._gold_levels = list(def_gold)
+        self._exp_levels = list(def_exp)
+        self._power_levels = [3, 3]
+        self._dorm_levels = [1, 1, 1, 1]
+        self._power_manual = False
+
+        self._tp_level_vars = []
+        self._gold_level_vars = []
+        self._exp_level_vars = []
+        self._power_level_vars = []
+
+        self.tp_count_var.set(len(self._tp_levels))
+        self.gold_count_var.set(len(self._gold_levels))
+        self.exp_count_var.set(len(self._exp_levels))
+        self.power_count_var.set(len(self._power_levels))
+        for dvar in self._dorm_level_vars:
+            dvar.set(1)
+        self.office_var.set(3)
+        self.reception_var.set(3)
+        self.workshop_var.set(3)
+        self.training_var.set(3)
+        self.auto_split_var.set(False)
+
+        self._rebuild_level_rows()
+        self._rebuild_power_rows()
+
     def _apply(self) -> None:
         tp, gold, exp, pwr_lvs, dorm_lvs, off_lv, rec_lv, wrk_lv, trn_lv = self._current_tuple()
         if not (tp or gold or exp):
             messagebox.showerror("Invalid Layout", "Configure at least one Trading Post or Factory.", parent=self)
             return
-        self.result = (tp, gold, exp, pwr_lvs, dorm_lvs, off_lv, rec_lv, wrk_lv, trn_lv)
+        self.result = (
+            tp,
+            gold,
+            exp,
+            pwr_lvs,
+            dorm_lvs,
+            off_lv,
+            rec_lv,
+            wrk_lv,
+            trn_lv,
+            bool(self.auto_split_var.get()),
+        )
         self.destroy()
 
 
@@ -707,6 +773,7 @@ class OptimizerApp(tk.Tk):
         self._last_config: dict[str, Any] | None = None
         self._last_focus: str = "parity"
         self._last_drone_lmd_value: float = 0.0
+        self._last_auto_factory_split: bool = False
         self._running = False
         self._profile_store = ProfileStore(get_app_paths()[1] / "profiles")
         self._profile_label_to_name: dict[str, str] = {}
@@ -722,7 +789,7 @@ class OptimizerApp(tk.Tk):
         self._reception_level: int = 3
         self._workshop_level: int = 3
         self._training_level: int = 3
-        self._layout_key: str = DEFAULT_LAYOUT_KEY
+        self._auto_factory_split: bool = False
 
         self._configure_styles()
         self._build_layout()
@@ -775,6 +842,17 @@ class OptimizerApp(tk.Tk):
         style.map(
             "Panel.TCheckbutton",
             background=[("active", self.BG_PANEL), ("disabled", self.BG_PANEL)],
+            foreground=[("disabled", "#64748b")],
+        )
+        style.configure(
+            "Card.TCheckbutton",
+            background=self.BG_CARD,
+            foreground=self.FG_PRIMARY,
+            font=("Segoe UI", 9),
+        )
+        style.map(
+            "Card.TCheckbutton",
+            background=[("active", self.BG_CARD), ("disabled", self.BG_CARD)],
             foreground=[("disabled", "#64748b")],
         )
         style.configure("Section.TLabel", background=self.BG_DARK, foreground=self.FG_PRIMARY, font=("Segoe UI Semibold", 10))
@@ -956,66 +1034,33 @@ class OptimizerApp(tk.Tk):
         )
         self.export_btn.pack(side="left")
 
-        # Options Row 1: Scope, Schedule, Mode, Gold Balance, Focus
+        # Options Row 1: Schedule (combined Scope + Schedule), Focus, Value Drones
         opt_row = ttk.Frame(top, style="Panel.TFrame")
         opt_row.pack(fill="x", pady=(4, 0))
 
-        ttk.Label(opt_row, text="Scope:", style="Panel.TLabel").pack(side="left", padx=(0, 5))
-        self.scope_var = tk.StringVar(value=SCOPE_OPTIONS[0][0])
-        self.scope_cb = ttk.Combobox(
-            opt_row,
-            textvariable=self.scope_var,
-            values=tuple(label for label, _ in SCOPE_OPTIONS),
-            state="readonly",
-            width=19,
-        )
-        self.scope_cb.pack(side="left", padx=(0, 14))
-        self.scope_cb.bind("<<ComboboxSelected>>", self._on_scope_selected)
-
-        ttk.Label(opt_row, text="Schedule:", style="Panel.TLabel").pack(side="left", padx=(0, 5))
-        self.schedule_var = tk.StringVar(value=SCHEDULE_LABEL_BY_KEY["3x12h"])
+        ttk.Label(opt_row, text="Schedule:", style="Panel.TLabel").pack(side="left", padx=(0, 6))
+        self.schedule_var = tk.StringVar(value=SCHEDULE_CHOICES[0][0])
         self.schedule_cb = ttk.Combobox(
             opt_row,
             textvariable=self.schedule_var,
-            values=tuple(label for label, _ in SCHEDULE_OPTIONS),
+            values=tuple(label for label, _, _ in SCHEDULE_CHOICES),
             state="readonly",
-            width=18,
+            width=34,
         )
         self.schedule_cb.pack(side="left", padx=(0, 14))
-        self.schedule_cb.bind("<<ComboboxSelected>>", self._on_schedule_selected)
+        self.schedule_cb.bind("<<ComboboxSelected>>", self._on_schedule_choice_selected)
 
-        ttk.Label(opt_row, text="Mode:", style="Panel.TLabel").pack(side="left", padx=(0, 5))
-        self.mode_var = tk.StringVar(value="cycle_avg")
-        self.mode_cb = ttk.Combobox(
-            opt_row,
-            textvariable=self.mode_var,
-            values=("cycle_avg", "greedy_shift_a"),
-            state="disabled",
-            width=14,
-        )
-        self.mode_cb.pack(side="left", padx=(0, 14))
-
-        ttk.Label(opt_row, text="Gold Balance:", style="Panel.TLabel").pack(side="left", padx=(0, 5))
-        self.gold_mode_var = tk.StringVar(value="uncapped")
-        ttk.Combobox(
-            opt_row,
-            textvariable=self.gold_mode_var,
-            values=("uncapped", "balanced"),
-            state="readonly",
-            width=11,
-        ).pack(side="left", padx=(0, 14))
-
-        ttk.Label(opt_row, text="Focus:", style="Panel.TLabel").pack(side="left", padx=(0, 5))
+        ttk.Label(opt_row, text="Focus:", style="Panel.TLabel").pack(side="left", padx=(0, 6))
         self.focus_var = tk.StringVar(value=FOCUS_OPTIONS[0][0])
         ttk.Combobox(
             opt_row,
             textvariable=self.focus_var,
             values=tuple(label for label, _ in FOCUS_OPTIONS),
             state="readonly",
-            width=15,
+            width=21,
         ).pack(side="left", padx=(0, 14))
 
-        self.value_drones_var = tk.BooleanVar(value=False)
+        self.value_drones_var = tk.BooleanVar(value=True)
         self.value_drones_cb = ttk.Checkbutton(
             opt_row,
             text="Value Drones",
@@ -1027,21 +1072,9 @@ class OptimizerApp(tk.Tk):
         self.progress = ttk.Progressbar(opt_row, mode="indeterminate", length=140)
         self.progress.pack(side="right")
 
-        # Options Row 2: Base Layout, Configure Base..., Live Power Budget, Dorm Recovery
+        # Options Row 2: Configure Base..., Live Power Budget, Dorm Recovery, Auto Split status
         layout_row = ttk.Frame(top, style="Panel.TFrame")
         layout_row.pack(fill="x", pady=(8, 0))
-
-        ttk.Label(layout_row, text="Base Layout:", style="Panel.TLabel").pack(side="left", padx=(0, 6))
-        self.layout_var = tk.StringVar(value=LAYOUT_OPTIONS[0][0])
-        layout_cb = ttk.Combobox(
-            layout_row,
-            textvariable=self.layout_var,
-            values=tuple(label for label, _ in LAYOUT_OPTIONS),
-            state="readonly",
-            width=26,
-        )
-        layout_cb.pack(side="left", padx=(0, 8))
-        layout_cb.bind("<<ComboboxSelected>>", self._on_layout_selected)
 
         ttk.Button(
             layout_row,
@@ -1057,6 +1090,15 @@ class OptimizerApp(tk.Tk):
         ttk.Label(layout_row, text="Dorm Recovery (morale/hr):", style="Panel.TLabel").pack(side="left", padx=(0, 6))
         self.dorm_var = tk.StringVar(value="2.0")
         ttk.Entry(layout_row, textvariable=self.dorm_var, width=7).pack(side="left")
+
+        self.auto_split_badge_var = tk.StringVar(value="")
+        self.auto_split_badge_lbl = ttk.Label(
+            layout_row,
+            textvariable=self.auto_split_badge_var,
+            style="Panel.TLabel",
+            foreground=self.GOLD,
+        )
+        self.auto_split_badge_lbl.pack(side="left", padx=(16, 0))
 
         # KPI Cards Row
         cards_frame = ttk.Frame(self, style="Dark.TFrame")
@@ -1150,7 +1192,7 @@ class OptimizerApp(tk.Tk):
         tree.heading("operators", text="Assigned Operators [Elite] (Morale Drain/hr)", anchor="w")
 
         tree.column("facility", width=215, minwidth=170, stretch=False, anchor="w")
-        tree.column("level_slots", width=95, minwidth=85, stretch=False, anchor="center")
+        tree.column("level_slots", width=112, minwidth=102, stretch=False, anchor="center")
         tree.column("efficiency", width=90, minwidth=80, stretch=False, anchor="e")
         tree.column("output", width=245, minwidth=200, stretch=False, anchor="w")
         tree.column("operators", width=560, minwidth=340, stretch=True, anchor="w")
@@ -1166,26 +1208,10 @@ class OptimizerApp(tk.Tk):
         vsb.pack(side="right", fill="y")
         return tree, container
 
-    def _on_scope_selected(self, _event: Any = None) -> None:
-        scope = LABEL_TO_SCOPE.get(self.scope_var.get(), "full_base")
-        if scope == "tp_factory":
-            self.schedule_var.set(SCHEDULE_LABEL_BY_KEY["2shift"])
-            self.mode_cb.configure(state="readonly")
-            self.value_drones_cb.configure(state="disabled")
-        else:
-            self.value_drones_cb.configure(state="normal")
-            if LABEL_TO_SCHEDULE.get(self.schedule_var.get(), "3x12h") == "2shift":
-                self.schedule_var.set(SCHEDULE_LABEL_BY_KEY["3x12h"])
-                self.mode_cb.configure(state="disabled")
+    def _on_schedule_choice_selected(self, _event: Any = None) -> None:
+        scope, _schedule = LABEL_TO_SCHEDULE_CHOICE.get(self.schedule_var.get(), ("full_base", "3x12h"))
+        self.value_drones_cb.configure(state="disabled" if scope == "tp_factory" else "normal")
         self._refresh_layout_subtitle()
-
-    def _on_schedule_selected(self, _event: Any = None) -> None:
-        schedule = LABEL_TO_SCHEDULE.get(self.schedule_var.get(), "2shift")
-        if schedule in ("3x12h", "3x8h"):
-            self.scope_var.set(SCOPE_OPTIONS[0][0])
-            self.mode_cb.configure(state="disabled")
-        else:
-            self.mode_cb.configure(state="readonly")
 
     def _refresh_layout_subtitle(self) -> None:
         tp_s = ",".join(str(x) for x in self._tp_levels) if self._tp_levels else "none"
@@ -1194,9 +1220,11 @@ class OptimizerApp(tk.Tk):
         num_tp = len(self._tp_levels)
         num_fac = len(self._gold_levels) + len(self._exp_levels)
         num_pow = len(self._power_levels)
+        split_suffix = "  |  Auto Split" if self._auto_factory_split else ""
         self.layout_summary_var.set(
-            f"  |  {num_tp}-{num_fac}-{num_pow}  (TP [{tp_s}], Gold [{g_s}], EXP [{e_s}])"
+            f"  |  {num_tp}-{num_fac}-{num_pow}  (TP [{tp_s}], Gold [{g_s}], EXP [{e_s}]){split_suffix}"
         )
+        self.auto_split_badge_var.set("Auto Gold/EXP Split: ON" if self._auto_factory_split else "")
         cfg_tmp = build_full_base_config(
             {},
             self._tp_levels,
@@ -1219,24 +1247,6 @@ class OptimizerApp(tk.Tk):
             )
             self.power_badge_lbl.configure(foreground=self.RED)
 
-    def _on_layout_selected(self, _event: Any = None) -> None:
-        key = LABEL_TO_LAYOUT.get(self.layout_var.get(), "custom")
-        if key == "custom":
-            self._open_custom_layout_dialog()
-            return
-        _lbl, tp_lvs, gold_lvs, exp_lvs = LAYOUT_PRESETS[key]
-        self._layout_key = key
-        self._tp_levels = list(tp_lvs)
-        self._gold_levels = list(gold_lvs)
-        self._exp_levels = list(exp_lvs)
-        self._power_levels = [3] * max(0, 9 - len(tp_lvs) - len(gold_lvs) - len(exp_lvs))
-        self._dorm_levels = [1, 1, 1, 1]
-        self._office_level = 3
-        self._reception_level = 3
-        self._workshop_level = 3
-        self._training_level = 3
-        self._refresh_layout_subtitle()
-
     def _open_custom_layout_dialog(self) -> None:
         prev_avg = _avg_dorm_recovery(self._dorm_levels)
         dlg = BaseConfigDialog(
@@ -1250,6 +1260,7 @@ class OptimizerApp(tk.Tk):
             reception_level=self._reception_level,
             workshop_level=self._workshop_level,
             training_level=self._training_level,
+            auto_factory_split=self._auto_factory_split,
         )
         self.wait_window(dlg)
         if dlg.result is not None:
@@ -1263,9 +1274,8 @@ class OptimizerApp(tk.Tk):
                 self._reception_level,
                 self._workshop_level,
                 self._training_level,
+                self._auto_factory_split,
             ) = dlg.result
-            self._layout_key = "custom"
-            self.layout_var.set("Configure...")
             # Auto-update Dorm Recovery if the user hadn't customized it away from the previous layout's average
             try:
                 cur_rec = float(self.dorm_var.get().strip())
@@ -1274,11 +1284,6 @@ class OptimizerApp(tk.Tk):
             except ValueError:
                 pass
             self._refresh_layout_subtitle()
-        elif self._layout_key != "custom":
-            for label, k in LAYOUT_OPTIONS:
-                if k == self._layout_key:
-                    self.layout_var.set(label)
-                    break
 
     def _selected_profile_name(self) -> str | None:
         return self._profile_label_to_name.get(self.profile_var.get())
@@ -1435,14 +1440,11 @@ class OptimizerApp(tk.Tk):
             )
             return
 
-        scope = LABEL_TO_SCOPE.get(self.scope_var.get(), "full_base")
-        schedule = LABEL_TO_SCHEDULE.get(self.schedule_var.get(), "2shift")
-        if scope == "tp_factory":
-            schedule = "2shift"
-        mode = self.mode_var.get()
-        gold_mode = self.gold_mode_var.get()
+        scope, schedule = LABEL_TO_SCHEDULE_CHOICE.get(self.schedule_var.get(), ("full_base", "3x12h"))
+        mode = "cycle_avg"
         focus = LABEL_TO_FOCUS.get(self.focus_var.get(), "parity")
         value_drones = bool(self.value_drones_var.get()) and scope == "full_base"
+        auto_factory_split = self._auto_factory_split
         selected_profile = self._selected_profile_name()
         layout_params = (
             list(self._tp_levels),
@@ -1465,7 +1467,18 @@ class OptimizerApp(tk.Tk):
 
         worker = threading.Thread(
             target=self._worker_run,
-            args=(raw_source, selected_profile, scope, schedule, mode, gold_mode, dorm_rate, focus, value_drones, layout_params),
+            args=(
+                raw_source,
+                selected_profile,
+                scope,
+                schedule,
+                mode,
+                dorm_rate,
+                focus,
+                value_drones,
+                auto_factory_split,
+                layout_params,
+            ),
             daemon=True,
         )
         worker.start()
@@ -1478,10 +1491,10 @@ class OptimizerApp(tk.Tk):
         scope: str,
         schedule: str,
         mode: str,
-        gold_mode: str,
         dorm_rate: float,
         focus: str,
         value_drones: bool,
+        auto_factory_split: bool,
         layout_params: tuple[list[int], list[int], list[int], list[int], list[int], int, int, int, int],
     ) -> None:
         try:
@@ -1545,36 +1558,84 @@ class OptimizerApp(tk.Tk):
                 saved = self._profile_store.save_profile(profile_name, source, roster_path, len(owned_ops))
                 active_profile_name = str(saved["name"])
 
-            drone_val = (
-                compute_drone_value(config, focus=focus, gold_mode=gold_mode)
-                if (scope == "full_base" and value_drones)
-                else 0.0
-            )
-            if scope == "tp_factory":
-                self._result_queue.put(("status", "Solving TP + Factory Only (2-shift)..."))
-                ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation = optimize_two_shifts(
-                    owned_ops, config, mode=mode, gold_mode=gold_mode, focus=focus
+            if auto_factory_split:
+                split_res = optimize_with_auto_factory_split(
+                    owned_ops,
+                    config,
+                    scope=scope,
+                    schedule=schedule,
+                    mode=mode,
+                    focus=focus,
+                    value_drones=value_drones,
+                    progress_cb=lambda msg: self._result_queue.put(("status", msg)),
                 )
-                report = build_text_report(source, len(owned_ops), ev, config, mode, gold_mode, focus=focus)
-            elif schedule == "2shift":
-                self._result_queue.put(("status", "Solving Full Base (2-shift)..."))
-                ev = optimize_two_shifts_stage2(
-                    owned_ops, config, mode=mode, gold_mode=gold_mode, focus=focus, drone_lmd_value=drone_val
-                )
-                report = build_full_text_report(
-                    source, len(owned_ops), ev, config, mode, gold_mode, focus=focus, drone_lmd_value=drone_val
-                )
+                ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation = split_res.evaluation
+                config = split_res.config
+                drone_val = split_res.drone_lmd_value
+                if scope == "tp_factory":
+                    report = build_text_report(
+                        source,
+                        len(owned_ops),
+                        ev,  # type: ignore[arg-type]
+                        config,
+                        mode,
+                        focus=focus,
+                        auto_factory_split=True,
+                    )
+                elif schedule == "2shift":
+                    report = build_full_text_report(
+                        source,
+                        len(owned_ops),
+                        ev,  # type: ignore[arg-type]
+                        config,
+                        mode,
+                        focus=focus,
+                        drone_lmd_value=drone_val,
+                        auto_factory_split=True,
+                    )
+                else:
+                    report = build_cyclic_text_report(
+                        source,
+                        len(owned_ops),
+                        ev,  # type: ignore[arg-type]
+                        config,
+                        focus=focus,
+                        drone_lmd_value=drone_val,
+                        auto_factory_split=True,
+                    )
             else:
-                shift_hours = 12.0 if schedule == "3x12h" else 8.0
-                self._result_queue.put(("status", f"Solving Full Base (3×{int(shift_hours)}h cyclic)..."))
-                ev = optimize_cyclic_three_shifts(
-                    owned_ops, config, shift_hours=shift_hours, gold_mode=gold_mode, focus=focus, drone_lmd_value=drone_val
+                drone_val = (
+                    compute_drone_value(config, focus=focus)
+                    if (scope == "full_base" and value_drones)
+                    else 0.0
                 )
-                report = build_cyclic_text_report(
-                    source, len(owned_ops), ev, config, gold_mode, focus=focus, drone_lmd_value=drone_val
-                )
+                if scope == "tp_factory":
+                    self._result_queue.put(("status", "Solving TP + Factory Only (2-shift)..."))
+                    ev = optimize_two_shifts(
+                        owned_ops, config, mode=mode, focus=focus
+                    )
+                    report = build_text_report(source, len(owned_ops), ev, config, mode, focus=focus)
+                elif schedule == "2shift":
+                    self._result_queue.put(("status", "Solving Full Base (2-shift)..."))
+                    ev = optimize_two_shifts_stage2(
+                        owned_ops, config, mode=mode, focus=focus, drone_lmd_value=drone_val
+                    )
+                    report = build_full_text_report(
+                        source, len(owned_ops), ev, config, mode, focus=focus, drone_lmd_value=drone_val
+                    )
+                else:
+                    shift_hours = 12.0 if schedule == "3x12h" else 8.0
+                    self._result_queue.put(("status", f"Solving Full Base (3×{int(shift_hours)}h cyclic)..."))
+                    ev = optimize_cyclic_three_shifts(
+                        owned_ops, config, shift_hours=shift_hours, focus=focus, drone_lmd_value=drone_val
+                    )
+                    report = build_cyclic_text_report(
+                        source, len(owned_ops), ev, config, focus=focus, drone_lmd_value=drone_val
+                    )
 
-            self._result_queue.put(("ok", (source, len(owned_ops), ev, config, report, focus, drone_val, active_profile_name)))
+            self._result_queue.put(
+                ("ok", (source, len(owned_ops), ev, config, report, focus, drone_val, auto_factory_split, active_profile_name))
+            )
         except Exception as exc:  # noqa: BLE001
             self._result_queue.put(("err", str(exc)))
 
@@ -1615,11 +1676,12 @@ class OptimizerApp(tk.Tk):
                 messagebox.showerror("Optimization Failed", payload)
                 return
 
-            source, owned_count, ev, config, report, focus, drone_val, active_profile_name = payload
+            source, owned_count, ev, config, report, focus, drone_val, auto_factory_split, active_profile_name = payload
             self._last_eval = ev
             self._last_config = config
             self._last_focus = focus
             self._last_drone_lmd_value = drone_val
+            self._last_auto_factory_split = auto_factory_split
             self.export_btn.configure(state="normal")
             self._refresh_profile_dropdown(select_name=active_profile_name)
             self._populate_results(source, owned_count, ev, config, report)
@@ -1877,6 +1939,7 @@ class OptimizerApp(tk.Tk):
                         self._last_config,
                         focus=self._last_focus,
                         drone_lmd_value=self._last_drone_lmd_value,
+                        auto_factory_split=self._last_auto_factory_split,
                     ),
                     f,
                     indent=2,
@@ -1905,8 +1968,13 @@ def main() -> None:
             or pywraplp.Solver.CreateSolver("HIGHS")
         ) is None:
             sys.exit(3)
-        # Ensure full-base, cyclic optimizer, and profile store modules are bundled and importable
-        if optimize_two_shifts_stage2 is None or optimize_cyclic_three_shifts is None or ProfileStore is None:
+        # Ensure full-base, cyclic optimizer, split optimizer, and profile store modules are bundled and importable
+        if (
+            optimize_two_shifts_stage2 is None
+            or optimize_cyclic_three_shifts is None
+            or optimize_with_auto_factory_split is None
+            or ProfileStore is None
+        ):
             sys.exit(4)
         cfg = resolve_resource("config/base_config.json")
         db = resolve_resource("data/operators_base_skills.json")

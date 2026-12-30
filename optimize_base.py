@@ -31,6 +31,7 @@ from src.layout import (
 from src.optimizer import optimize_two_shifts
 from src.roster import OwnedOperator, generate_roster_template, load_roster
 from src.skills import DORM_RECOVERY_BY_LEVEL
+from src.split_optimizer import optimize_with_auto_factory_split
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = PROJECT_ROOT / "config" / "base_config.json"
@@ -85,12 +86,13 @@ def _format_op_list(
 
 def _format_room_output(r: Any, drone_rate_per_hour: float = 0.0, num_power_plants: int = 1) -> tuple[str, str]:
     """Return (efficiency_str, output_str) for any RoomEvaluation."""
+    cap_tag = f" [CAP {r.hours_to_cap:.1f}h]" if getattr(r, "capped_by_storage", False) else ""
     if r.room_type == "TRADING":
-        return f"{r.efficiency_pct:+6.1f}%", f"{r.lmd_per_hour:,.1f} LMD/hr ({r.gold_consumed_per_hour:.2f} Gold/hr)"
+        return f"{r.efficiency_pct:+6.1f}%", f"{r.lmd_per_hour:,.1f} LMD/hr ({r.gold_consumed_per_hour:.2f} Gold/hr){cap_tag}"
     if r.room_type == "MANUFACTURE":
         if r.product == "F_GOLD":
-            return f"{r.efficiency_pct:+6.1f}%", f"{r.gold_produced_per_hour:.2f} Gold/hr ({r.gold_lmd_equiv_per_hour:,.1f} LMD-eq/hr)"
-        return f"{r.efficiency_pct:+6.1f}%", f"{r.exp_per_hour:,.1f} EXP/hr"
+            return f"{r.efficiency_pct:+6.1f}%", f"{r.gold_produced_per_hour:.2f} Gold/hr ({r.gold_lmd_equiv_per_hour:,.1f} LMD-eq/hr){cap_tag}"
+        return f"{r.efficiency_pct:+6.1f}%", f"{r.exp_per_hour:,.1f} EXP/hr{cap_tag}"
     if r.room_type == "POWER":
         room_drone = 10.0 * (1.0 + r.efficiency_pct / 100.0)
         return f"{r.efficiency_pct:+6.1f}%", f"{room_drone:.1f} drones/hr"
@@ -153,7 +155,7 @@ def _serialize_room_map(
         if fid not in rooms:
             continue
         r = rooms[fid]
-        rooms_out[fid] = {
+        entry: dict[str, Any] = {
             "name": fac["name"],
             "room_type": r.room_type,
             "level": r.level,
@@ -173,6 +175,12 @@ def _serialize_room_map(
                 for op, d in zip(r.operators, r.drains_per_hour)
             ],
         }
+        if r.room_type in ("TRADING", "MANUFACTURE"):
+            entry["capped_by_storage"] = bool(getattr(r, "capped_by_storage", False))
+            htc = getattr(r, "hours_to_cap", 0.0)
+            if isinstance(htc, (int, float)) and htc > 0.0 and htc != float("inf"):
+                entry["hours_to_cap"] = round(htc, 2)
+        rooms_out[fid] = entry
     return rooms_out
 
 
@@ -180,6 +188,7 @@ def _eval_to_dict(
     ev: TwoShiftEvaluation,
     config: dict[str, Any],
     focus: str = "parity",
+    auto_factory_split: bool = False,
 ) -> dict[str, Any]:
     all_facs = list(config["facilities"]["trading_posts"]) + list(config["facilities"]["factories"])
 
@@ -198,6 +207,7 @@ def _eval_to_dict(
         "schedule": "2shift",
         "layout": format_layout_summary(config),
         "focus": focus,
+        "auto_factory_split": bool(auto_factory_split),
         "timing": {
             "shift_a_hours": round(ev.shift_a_hours, 3),
             "shift_b_hours": round(ev.shift_b_hours, 3),
@@ -250,6 +260,7 @@ def _full_eval_to_dict(
     config: dict[str, Any],
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
+    auto_factory_split: bool = False,
 ) -> dict[str, Any]:
     all_facs = _ordered_full_facilities(config)
     return {
@@ -258,6 +269,7 @@ def _full_eval_to_dict(
         "layout": format_layout_summary(config),
         "power": config.get("power"),
         "focus": focus,
+        "auto_factory_split": bool(auto_factory_split),
         "value_drones": drone_lmd_value > 0.0,
         "drone_lmd_value": round(drone_lmd_value, 3),
         "timing": {
@@ -283,6 +295,8 @@ def _full_eval_to_dict(
             "exp_per_hour": round(ev.avg_exp_per_hour, 2),
             "exp_per_day": round(ev.avg_exp_per_hour * 24.0, 1),
             "drone_rate_per_hour": round(ev.avg_drone_rate_per_hour, 2),
+            "drone_bonus_per_hour": round(getattr(ev, "drone_bonus_per_hour", 0.0), 2),
+            "drone_target_summary": getattr(ev, "drone_target_summary", ""),
             "objective_per_hour": round(ev.objective_per_hour, 2),
         },
         "shift_a": _serialize_full_shift(ev.shift_a, all_facs),
@@ -295,6 +309,7 @@ def _cyclic_eval_to_dict(
     config: dict[str, Any],
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
+    auto_factory_split: bool = False,
 ) -> dict[str, Any]:
     all_facs = _ordered_full_facilities(config)
     return {
@@ -303,6 +318,7 @@ def _cyclic_eval_to_dict(
         "layout": format_layout_summary(config),
         "power": config.get("power"),
         "focus": focus,
+        "auto_factory_split": bool(auto_factory_split),
         "value_drones": drone_lmd_value > 0.0,
         "drone_lmd_value": round(drone_lmd_value, 3),
         "timing": {
@@ -324,6 +340,8 @@ def _cyclic_eval_to_dict(
             "exp_per_hour": round(ev.avg_exp_per_hour, 2),
             "exp_per_day": round(ev.avg_exp_per_hour * 24.0, 1),
             "drone_rate_per_hour": round(ev.avg_drone_rate_per_hour, 2),
+            "drone_bonus_per_hour": round(getattr(ev, "drone_bonus_per_hour", 0.0), 2),
+            "drone_target_summary": getattr(ev, "drone_target_summary", ""),
             "objective_per_hour": round(ev.objective_per_hour, 2),
         },
         "shifts": [_serialize_full_shift(sh, all_facs) for sh in ev.shifts],
@@ -335,12 +353,17 @@ def _serialize_any_eval(
     config: dict[str, Any],
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
+    auto_factory_split: bool = False,
 ) -> dict[str, Any]:
     if isinstance(ev, FullCyclicEvaluation):
-        return _cyclic_eval_to_dict(ev, config, focus=focus, drone_lmd_value=drone_lmd_value)
+        return _cyclic_eval_to_dict(
+            ev, config, focus=focus, drone_lmd_value=drone_lmd_value, auto_factory_split=auto_factory_split
+        )
     if isinstance(ev, FullTwoShiftEvaluation):
-        return _full_eval_to_dict(ev, config, focus=focus, drone_lmd_value=drone_lmd_value)
-    return _eval_to_dict(ev, config, focus=focus)
+        return _full_eval_to_dict(
+            ev, config, focus=focus, drone_lmd_value=drone_lmd_value, auto_factory_split=auto_factory_split
+        )
+    return _eval_to_dict(ev, config, focus=focus, auto_factory_split=auto_factory_split)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -388,12 +411,6 @@ def main(argv: list[str] | None = None) -> int:
         help="2-shift optimization mode: 'cycle_avg' or 'greedy_shift_a'.",
     )
     parser.add_argument(
-        "--gold-mode",
-        choices=("uncapped", "balanced"),
-        default="uncapped",
-        help="'uncapped' assumes reserves/drones cover deficits; 'balanced' penalizes TP LMD if gold runs dry.",
-    )
-    parser.add_argument(
         "--focus",
         choices=("parity", "gold", "exp"),
         default="parity",
@@ -401,9 +418,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--value-drones",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Price Power Plant drones into the optimization objective (3 min = 0.05 hr of base production per drone; on by default for full_base, disable with --no-value-drones).",
+    )
+    parser.add_argument(
+        "--auto-factory-split",
         action="store_true",
         default=False,
-        help="Price Power Plant drones into the optimization objective (3 min = 0.05 hr of base production per drone; off by default).",
+        help="Search all unique Gold/EXP assignments of your configured Factory levels to maximize the active objective (off by default).",
     )
     parser.add_argument("--dorm-recovery", type=float, help="Override dorm recovery rate (morale/hr).")
     parser.add_argument("--output", type=Path, help="Optional JSON path to save full optimization output.")
@@ -496,20 +519,47 @@ def main(argv: list[str] | None = None) -> int:
             sk_str = " ; ".join(f"[{s.room_type}] {s.buff_name}: {s.description}" for s in tf)
             print(f"  {op.name} (E{op.elite} Lv{op.level}): {sk_str}")
 
-    drone_val = (
-        compute_drone_value(config, focus=args.focus, gold_mode=args.gold_mode)
-        if (args.scope == "full_base" and args.value_drones)
-        else 0.0
-    )
+    split_res = None
+    if args.auto_factory_split:
+        split_res = optimize_with_auto_factory_split(
+            owned_ops,
+            config,
+            scope=args.scope,
+            schedule=args.schedule,
+            mode=args.mode,
+            focus=args.focus,
+            value_drones=args.value_drones,
+        )
+        ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation = split_res.evaluation
+        config = split_res.config
+        drone_val = split_res.drone_lmd_value
+    else:
+        drone_val = (
+            compute_drone_value(config, focus=args.focus)
+            if (args.scope == "full_base" and args.value_drones)
+            else 0.0
+        )
+
     drone_tag = f", value_drones=on ({drone_val:.2f}/drone)" if drone_val > 0.0 else ""
+    split_tag = ", auto_factory_split=on" if args.auto_factory_split else ""
+
+    def _split_line() -> str:
+        if split_res is None:
+            return ""
+        g_s = ",".join(str(x) for x in split_res.chosen_split[0]) if split_res.chosen_split[0] else "none"
+        e_s = ",".join(str(x) for x in split_res.chosen_split[1]) if split_res.chosen_split[1] else "none"
+        return f"  Auto Factory Split: Gold [{g_s}] | EXP [{e_s}] (best of {split_res.tested_splits} unique splits)\n"
 
     if args.scope == "tp_factory":
-        ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation = optimize_two_shifts(
-            owned_ops, config, mode=args.mode, gold_mode=args.gold_mode, focus=args.focus
-        )
+        if split_res is None:
+            ev = optimize_two_shifts(
+                owned_ops, config, mode=args.mode, focus=args.focus
+            )
         print(
-            f"\n=== {format_layout_summary(config)} Two-Shift Summary (scope=tp_factory, mode={args.mode}, gold_mode={args.gold_mode}, focus={args.focus}) ==="
+            f"\n=== {format_layout_summary(config)} Two-Shift Summary (scope=tp_factory, mode={args.mode}, focus={args.focus}{split_tag}) ==="
         )
+        if split_res is not None:
+            print(_split_line(), end="")
         print(
             f"  Shift A duration : {ev.shift_a_hours:.2f} hr ({100.0 * ev.shift_a_hours / ev.cycle_hours:.1f}% of cycle) "
             f"| Bottleneck: {', '.join(ev.bottleneck_operators_a) or 'None'}"
@@ -530,14 +580,17 @@ def main(argv: list[str] | None = None) -> int:
         _print_shift_table(f"Shift A (Run for {ev.shift_a_hours:.2f} hr)", ev.shift_a, config)
         _print_shift_table(f"Shift B (Run for {ev.shift_b_hours:.2f} hr)", ev.shift_b, config)
     elif args.schedule == "2shift":
-        ev = optimize_two_shifts_stage2(
-            owned_ops, config, mode=args.mode, gold_mode=args.gold_mode, focus=args.focus, drone_lmd_value=drone_val
-        )
+        if split_res is None:
+            ev = optimize_two_shifts_stage2(
+                owned_ops, config, mode=args.mode, focus=args.focus, drone_lmd_value=drone_val
+            )
         pwr = config["power"]
         print(
             f"\n=== {format_layout_summary(config)} Full-Base Two-Shift Summary "
-            f"(Power {pwr['power_used']}/{pwr['power_supply']}, mode={args.mode}, gold_mode={args.gold_mode}, focus={args.focus}{drone_tag}) ==="
+            f"(Power {pwr['power_used']}/{pwr['power_supply']}, mode={args.mode}, focus={args.focus}{drone_tag}{split_tag}) ==="
         )
+        if split_res is not None:
+            print(_split_line(), end="")
         print(
             f"  Shift A duration : {ev.shift_a_hours:.2f} hr ({100.0 * ev.shift_a_hours / ev.cycle_hours:.1f}% of cycle) "
             f"| Bottleneck: {', '.join(ev.bottleneck_operators_a) or 'None'}"
@@ -560,20 +613,28 @@ def main(argv: list[str] | None = None) -> int:
             f"\n    Pure Gold Used   : {ev.avg_gold_consumed_per_hour * 24.0:.2f} bars/day (Net: {ev.avg_net_gold_per_hour * 24.0:+.2f} bars/day)"
             f"\n    Battle Records   : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)"
             f"\n    Drones Generated : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)"
-            f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
+            + (
+                f"\n    Drone Allocation : +{ev.drone_bonus_per_hour:,.1f} value/hr ({ev.drone_target_summary})"
+                if drone_val > 0.0 and ev.drone_target_summary
+                else ""
+            )
+            + f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
         )
         _print_full_shift_table(f"Shift A (Run for {ev.shift_a_hours:.2f} hr)", ev.shift_a, config)
         _print_full_shift_table(f"Shift B (Run for {ev.shift_b_hours:.2f} hr)", ev.shift_b, config)
     else:
         shift_hours = 12.0 if args.schedule == "3x12h" else 8.0
-        ev = optimize_cyclic_three_shifts(
-            owned_ops, config, shift_hours=shift_hours, gold_mode=args.gold_mode, focus=args.focus, drone_lmd_value=drone_val
-        )
+        if split_res is None:
+            ev = optimize_cyclic_three_shifts(
+                owned_ops, config, shift_hours=shift_hours, focus=args.focus, drone_lmd_value=drone_val
+            )
         pwr = config["power"]
         print(
             f"\n=== {format_layout_summary(config)} Cyclic 3×{int(shift_hours)}h Summary "
-            f"(Power {pwr['power_used']}/{pwr['power_supply']}, gold_mode={args.gold_mode}, focus={args.focus}{drone_tag}) ==="
+            f"(Power {pwr['power_used']}/{pwr['power_supply']}, focus={args.focus}{drone_tag}{split_tag}) ==="
         )
+        if split_res is not None:
+            print(_split_line(), end="")
         print(
             f"  Cycle Structure  : {ev.num_shifts}×{ev.shift_hours:.0f}h ({ev.cycle_hours:.0f}h cycle) "
             f"| 10-Cycle Steady-State OK: {ev.steady_state_feasible} "
@@ -589,7 +650,12 @@ def main(argv: list[str] | None = None) -> int:
             f"\n    Pure Gold Used   : {ev.avg_gold_consumed_per_hour * 24.0:.2f} bars/day (Net: {ev.avg_net_gold_per_hour * 24.0:+.2f} bars/day)"
             f"\n    Battle Records   : {ev.avg_exp_per_hour * 24.0:,.0f} EXP/day ({ev.avg_exp_per_hour:,.1f}/hr)"
             f"\n    Drones Generated : {ev.avg_drone_rate_per_hour * 24.0:,.1f} drones/day ({ev.avg_drone_rate_per_hour:.1f}/hr)"
-            f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
+            + (
+                f"\n    Drone Allocation : +{ev.drone_bonus_per_hour:,.1f} value/hr ({ev.drone_target_summary})"
+                if drone_val > 0.0 and ev.drone_target_summary
+                else ""
+            )
+            + f"\n    Combined Score   : {ev.objective_per_hour:,.1f} value/hr"
         )
         for idx, sh in enumerate(ev.shifts, start=1):
             _print_full_shift_table(
@@ -599,7 +665,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("w", encoding="utf-8") as f:
-            json.dump(_serialize_any_eval(ev, config, focus=args.focus, drone_lmd_value=drone_val), f, indent=2)
+            json.dump(
+                _serialize_any_eval(
+                    ev,
+                    config,
+                    focus=args.focus,
+                    drone_lmd_value=drone_val,
+                    auto_factory_split=args.auto_factory_split,
+                ),
+                f,
+                indent=2,
+            )
         print(f"\nSaved full JSON schedule to: {args.output}")
 
     return 0

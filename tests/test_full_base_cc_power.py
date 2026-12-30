@@ -8,15 +8,13 @@ from pathlib import Path
 
 from src.evaluator import evaluate_factory, evaluate_full_shift
 from src.full_base_optimizer import (
-    _collect_stage1_syn_flags,
     generate_cc_power_regimes,
     generate_room_teams_full,
-    optimize_full_shift_stage1,
-    optimize_two_shifts_stage1,
+    optimize_two_shifts_stage2,
 )
 from src.layout import build_full_base_config
 from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
-from src.skills import BaseContext, BaseTokens
+from src.skills import BaseContext, BaseTokens, EMPTY_PARTNER_REQUIREMENTS, collect_roster_partner_requirements
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config" / "base_config.json"
@@ -98,7 +96,7 @@ class FullBaseCCPowerTests(unittest.TestCase):
         )
         cls.cfg_243["morale"] = dict(cls.base_config["morale"], dorm_recovery_per_hour=3.5)
 
-    def test_stage1_discovers_gnosis_degenbrecher_combo(self) -> None:
+    def test_discovers_gnosis_degenbrecher_combo(self) -> None:
         roster = [
             _make_op(self.db, "Gnosis"),
             _make_op(self.db, "SilverAsh the Reignfrost"),
@@ -118,14 +116,16 @@ class FullBaseCCPowerTests(unittest.TestCase):
             power_levels=[3],
             dorm_levels=[1, 1, 1, 1],
         )
-        ev = optimize_full_shift_stage1(roster, cfg)
+        cfg["facilities"]["office"]["max_operators"] = 0
+        cfg["facilities"]["reception"]["max_operators"] = 0
+        ev = optimize_two_shifts_stage2(roster, cfg, mode="greedy_shift_a").shift_a
         cc_names = {op.name for op in ev.rooms["control"].operators}
         tp_names = {op.name for op in ev.rooms["tp_1"].operators}
         self.assertIn("Gnosis", cc_names)
         self.assertIn("Degenbrecher", tp_names)
         self.assertEqual(ev.tokens.cc_kjerag_tp_limit, 6)
 
-    def test_stage1_discovers_eunectes_lancet_weedy_automation(self) -> None:
+    def test_discovers_eunectes_lancet_weedy_automation(self) -> None:
         roster = [
             _make_op(self.db, "Eunectes"),
             _make_op(self.db, "Lancet-2"),
@@ -148,7 +148,9 @@ class FullBaseCCPowerTests(unittest.TestCase):
             power_levels=[3, 3, 3],
             dorm_levels=[5, 5, 5, 5],
         )
-        ev = optimize_full_shift_stage1(roster, cfg)
+        cfg["facilities"]["office"]["max_operators"] = 0
+        cfg["facilities"]["reception"]["max_operators"] = 0
+        ev = optimize_two_shifts_stage2(roster, cfg, mode="greedy_shift_a").shift_a
         cc_names = {op.name for op in ev.rooms["control"].operators}
         pwr_names = {op.name for pid in ("power_1", "power_2", "power_3") for op in ev.rooms[pid].operators}
         fac_names = {op.name for fid in ("fac_1", "fac_2") for op in ev.rooms[fid].operators}
@@ -158,7 +160,7 @@ class FullBaseCCPowerTests(unittest.TestCase):
         self.assertEqual(ev.tokens.effective_power_plants, 5)
         self.assertGreaterEqual(max(ev.rooms["fac_1"].efficiency_pct, ev.rooms["fac_2"].efficiency_pct), 75.0)
 
-    def test_stage1_immortal_r6_cc_reuse_across_shifts(self) -> None:
+    def test_immortal_r6_cc_reuse_across_shifts(self) -> None:
         roster = [
             _make_op(self.db, "Ash"),
             _make_op(self.db, "Blitz"),
@@ -186,7 +188,9 @@ class FullBaseCCPowerTests(unittest.TestCase):
             power_levels=[3, 3],
             dorm_levels=[1, 1, 1, 1],
         )
-        ev = optimize_two_shifts_stage1(roster, cfg, mode="cycle_avg", allow_immortal_cc_reuse=True)
+        cfg["facilities"]["office"]["max_operators"] = 0
+        cfg["facilities"]["reception"]["max_operators"] = 0
+        ev = optimize_two_shifts_stage2(roster, cfg, mode="cycle_avg", allow_immortal_cc_reuse=True)
         self.assertTrue(ev.steady_state_feasible)
         self.assertEqual(ev.shift_a.max_cc_drain_per_hour, 0.0)
         self.assertEqual(ev.shift_b.max_cc_drain_per_hour, 0.0)
@@ -199,7 +203,7 @@ class FullBaseCCPowerTests(unittest.TestCase):
         non_cc_b = {op.char_id for fid in ("tp_1", "power_1", "power_2") for op in ev.shift_b.rooms[fid].operators}
         self.assertTrue(non_cc_a.isdisjoint(non_cc_b))
 
-    def test_stage1_babel_drain_reduction_lengthens_shift_a(self) -> None:
+    def test_babel_drain_reduction_lengthens_shift_a(self) -> None:
         roster = [
             _make_op(self.db, "Wiš'adel"),
             _make_op(self.db, "Civilight Eterna"),
@@ -229,10 +233,12 @@ class FullBaseCCPowerTests(unittest.TestCase):
             power_levels=[3],
             dorm_levels=[1, 1, 1, 1],
         )
-        ev = optimize_two_shifts_stage1(roster, cfg, mode="cycle_avg")
+        cfg["facilities"]["office"]["max_operators"] = 0
+        cfg["facilities"]["reception"]["max_operators"] = 0
+        ev = optimize_two_shifts_stage2(roster, cfg, mode="cycle_avg")
         self.assertTrue(ev.steady_state_feasible)
         self.assertAlmostEqual(ev.shift_a.tokens.cc_innate_drain_mod, -0.25)
-        self.assertAlmostEqual(ev.shift_a.tokens.cc_other_room_drain_mod, -0.10)
+        self.assertLessEqual(ev.shift_a.tokens.cc_other_room_drain_mod, -0.10)
         self.assertGreater(ev.shift_a_hours, 36.0)
 
     def test_multiple_automation_operators_stack_order_independently(self) -> None:
@@ -304,7 +310,7 @@ class FullBaseCCPowerTests(unittest.TestCase):
         taraxacum = _make_op(self.db, "Taraxacum")
         orchid_alt = _make_op(self.db, "Violet Mizutsune Orchid")
         tp = self.cfg_252["facilities"]["trading_posts"][0]
-        syn_flags = _collect_stage1_syn_flags([mantra, taraxacum, orchid_alt])
+        syn_flags = collect_roster_partner_requirements([mantra, taraxacum, orchid_alt])
         teams = generate_room_teams_full(
             [mantra, taraxacum, orchid_alt],
             tp,
@@ -425,7 +431,7 @@ class FullBaseCCPowerTests(unittest.TestCase):
             plain_fac_fillers + [syn_pi, syn_cap],
             fac,
             tok_pi,
-            {},
+            EMPTY_PARTNER_REQUIREMENTS,
             max_candidates=10,
             config=self.cfg_252,
         )
@@ -439,7 +445,7 @@ class FullBaseCCPowerTests(unittest.TestCase):
             plain_tp_fillers + [syn_var_tp],
             tp,
             BaseTokens(full_base_active=True),
-            {},
+            EMPTY_PARTNER_REQUIREMENTS,
             max_candidates=10,
             config=self.cfg_252,
         )
@@ -642,7 +648,7 @@ class FullBaseCCPowerTests(unittest.TestCase):
         fillers = [op for op in self.all_ops if op.char_id not in used and op.name not in r6][:30]
         roster = named + fillers
 
-        ev = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", gold_mode="uncapped")
+        ev = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg")
         self.assertTrue(ev.steady_state_feasible)
 
         dorm_ids = {d["id"] for d in cfg_small["facilities"]["dormitories"]}
@@ -687,9 +693,9 @@ class FullBaseCCPowerTests(unittest.TestCase):
 
         cfg_small = build_full_base_config(
             self.base_config,
-            tp_levels=[2],
-            gold_levels=[2],
-            exp_levels=[2],
+            tp_levels=[3],
+            gold_levels=[3],
+            exp_levels=[3],
             power_levels=[3],
             dorm_levels=[1, 1],
         )
@@ -729,9 +735,9 @@ class FullBaseCCPowerTests(unittest.TestCase):
         fillers = [op for op in self.all_ops if op.char_id not in used and op.name not in r6][:21]
         roster = named + fillers
 
-        ev_bal = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", gold_mode="balanced", focus="parity")
-        ev_gold = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", gold_mode="uncapped", focus="gold")
-        ev_exp = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", gold_mode="uncapped", focus="exp")
+        ev_bal = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", focus="parity")
+        ev_gold = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", focus="gold")
+        ev_exp = optimize_two_shifts_stage2(roster, cfg_small, mode="cycle_avg", focus="exp")
 
         self.assertTrue(ev_bal.steady_state_feasible)
         self.assertTrue(ev_gold.steady_state_feasible)

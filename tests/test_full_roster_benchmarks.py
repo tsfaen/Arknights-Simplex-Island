@@ -95,13 +95,12 @@ class FullRosterBenchmarkTests(unittest.TestCase):
         cls,
         label: str,
         mode: str = "cycle_avg",
-        gold_mode: str = "uncapped",
         focus: str = "parity",
     ) -> Any:
-        key = (label, mode, gold_mode, focus)
+        key = (label, mode, focus)
         if key not in cls._stage2_2shift_cache:
             cls._stage2_2shift_cache[key] = optimize_two_shifts_stage2(
-                cls.all_ops, cls._cfg(label), mode=mode, gold_mode=gold_mode, focus=focus
+                cls.all_ops, cls._cfg(label), mode=mode, focus=focus
             )
         return cls._stage2_2shift_cache[key]
 
@@ -110,20 +109,19 @@ class FullRosterBenchmarkTests(unittest.TestCase):
         cls,
         label: str,
         shift_hours: float,
-        gold_mode: str = "uncapped",
         focus: str = "parity",
     ) -> Any:
-        key = (label, shift_hours, gold_mode, focus)
+        key = (label, shift_hours, focus)
         if key not in cls._cyclic_cache:
             cls._cyclic_cache[key] = optimize_cyclic_three_shifts(
-                cls.all_ops, cls._cfg(label), shift_hours=shift_hours, gold_mode=gold_mode, focus=focus
+                cls.all_ops, cls._cfg(label), shift_hours=shift_hours, focus=focus
             )
         return cls._cyclic_cache[key]
 
     def test_stage2_dorm_disjointness_on_full_243(self) -> None:
         dorm_defs = self.cfg_243["facilities"]["dormitories"]
         power_ids = [p["id"] for p in self.cfg_243["facilities"]["power_plants"]]
-        res = self._get_stage2_2shift("2-4-3", mode="cycle_avg", gold_mode="uncapped")
+        res = self._get_stage2_2shift("2-4-3", mode="cycle_avg")
         self.assertTrue(res.steady_state_feasible)
         active_ids = (
             {f["id"] for f in self.cfg_243["facilities"]["trading_posts"]}
@@ -143,8 +141,8 @@ class FullRosterBenchmarkTests(unittest.TestCase):
                     dorm_ids.add(op.char_id)
 
     def test_stage2_greedy_shift_a_and_low_drain_office(self) -> None:
-        ev_cycle = self._get_stage2_2shift("2-4-3", mode="cycle_avg", gold_mode="uncapped")
-        ev_greedy = self._get_stage2_2shift("2-4-3", mode="greedy_shift_a", gold_mode="uncapped")
+        ev_cycle = self._get_stage2_2shift("2-4-3", mode="cycle_avg")
+        ev_greedy = self._get_stage2_2shift("2-4-3", mode="greedy_shift_a")
 
         self.assertTrue(ev_cycle.steady_state_feasible)
         self.assertTrue(ev_greedy.steady_state_feasible)
@@ -170,7 +168,7 @@ class FullRosterBenchmarkTests(unittest.TestCase):
             ("2-4-3", 5450.0),
         ):
             for sh in (12.0, 8.0):
-                c3 = self._get_cyclic(label, sh, gold_mode="uncapped")
+                c3 = self._get_cyclic(label, sh)
                 self.assertTrue(c3.steady_state_feasible, f"{label} 3x{sh:.0f}h must be steady-state feasible: {c3.morale_violations}")
                 self.assertLessEqual(c3.max_dorm_used, 20)
                 self.assertGreaterEqual(c3.min_morale_seen, -1e-6)
@@ -194,7 +192,7 @@ class FullRosterBenchmarkTests(unittest.TestCase):
         dorm_defs = self.cfg_243["facilities"]["dormitories"]
         dorm_cap = sum(int(d["max_operators"]) for d in dorm_defs)
         for sh in (12.0, 8.0):
-            ev = self._get_cyclic("2-4-3", sh, gold_mode="uncapped")
+            ev = self._get_cyclic("2-4-3", sh)
             self.assertTrue(ev.steady_state_feasible, f"3x{sh:.0f}h infeasible: {ev.morale_violations}")
             self.assertGreaterEqual(ev.min_morale_seen, -1e-6)
             self.assertLessEqual(ev.max_dorm_used, dorm_cap)
@@ -215,7 +213,7 @@ class FullRosterBenchmarkTests(unittest.TestCase):
                         seen_t.add(op.char_id)
 
     def test_cyclic_enables_operator_reuse_across_shifts_and_facilities(self) -> None:
-        ev = self._get_cyclic("2-5-2", 12.0, gold_mode="uncapped")
+        ev = self._get_cyclic("2-5-2", 12.0)
         self.assertTrue(ev.steady_state_feasible)
         prod_ids = {f["id"] for f in self.cfg_252["facilities"]["trading_posts"]} | {
             f["id"] for f in self.cfg_252["facilities"]["factories"]
@@ -230,7 +228,7 @@ class FullRosterBenchmarkTests(unittest.TestCase):
 
     def test_cyclic_low_recovery_staggered_support_drops_cleanly(self) -> None:
         cfg_15 = dict(self.cfg_252, morale=dict(self.cfg_252["morale"], dorm_recovery_per_hour=1.5))
-        ev = optimize_cyclic_three_shifts(self.all_ops, cfg_15, shift_hours=12.0, gold_mode="uncapped")
+        ev = optimize_cyclic_three_shifts(self.all_ops, cfg_15, shift_hours=12.0)
         self.assertTrue(ev.steady_state_feasible, f"2-5-2 dorm_rec=1.5/hr failed: {ev.morale_violations}")
         self.assertLessEqual(ev.max_dorm_used, 20)
         self.assertGreaterEqual(ev.min_morale_seen, -1e-6)

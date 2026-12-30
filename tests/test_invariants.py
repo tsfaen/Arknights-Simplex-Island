@@ -15,7 +15,6 @@ from src.evaluator import (
 )
 from src.full_base_optimizer import (
     _clean_full_base_context,
-    _collect_stage1_syn_flags,
     _compute_stage2_team_extras,
     _evaluate_stage2_regime,
     _evaluate_team_candidate_full,
@@ -28,6 +27,7 @@ from src.full_base_optimizer import (
 )
 from src.layout import build_full_base_config
 from src.roster import OwnedOperator, load_operator_db, resolve_active_skills
+from src.skills import collect_roster_partner_requirements
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = PROJECT_ROOT / "config" / "base_config.json"
@@ -302,7 +302,7 @@ class FullBaseInvariantTests(unittest.TestCase):
                 )
 
     def test_milp_surrogate_matches_exact_simulator_in_isolation(self) -> None:
-        syn_flags = _collect_stage1_syn_flags(self.all_ops)
+        syn_flags = collect_roster_partner_requirements(self.all_ops)
         regs = generate_cc_power_regimes(self.all_ops, self.cfg_243, max_regimes=10)
         wanted = {"global_babel", "karlan_global", "automation_eunectes", "sui_wp", "minimal_clean"}
         selected_regs = [r for r in regs if any(r.name.startswith(w) for w in wanted)]
@@ -361,7 +361,7 @@ class FullBaseInvariantTests(unittest.TestCase):
                     )
 
     def test_stage2_surrogate_and_dorm_disjointness_invariants(self) -> None:
-        syn_flags = _collect_stage1_syn_flags(self.all_ops)
+        syn_flags = collect_roster_partner_requirements(self.all_ops)
         regs = generate_stage2_regimes(self.all_ops, self.cfg_243, max_regimes=6)
         fac_by_id = {
             f["id"]: f
@@ -555,6 +555,136 @@ class FullBaseInvariantTests(unittest.TestCase):
                     for op in room.operators:
                         self.assertNotIn(op.char_id, seen_t, f"3x{sh:.0f}h shift {t}: duplicate {op.name} in {fid}")
                         seen_t.add(op.char_id)
+
+    def test_team_eval_cache_is_exact(self) -> None:
+        syn = collect_roster_partner_requirements(self.all_ops)
+        regs = generate_stage2_regimes(self.all_ops, self.cfg_243, max_regimes=2)
+        eval_cache: dict[tuple, object] = {}
+        for fid in ("tp_1", "fac_1", "fac_3"):
+            fac = next(
+                f
+                for f in self.cfg_243["facilities"]["trading_posts"] + self.cfg_243["facilities"]["factories"]
+                if f["id"] == fid
+            )
+            for reg in regs:
+                uncached = generate_room_teams_full(
+                    self.all_ops,
+                    fac,
+                    reg.tokens,
+                    self.cfg_243,
+                    syn,
+                    excluded_ids=reg.reserved_ids,
+                    duration_hours=12.0,
+                    max_teams=80,
+                    regime_elite_facs=reg.regime_elite_facs,
+                    regime_sui_facs=reg.regime_sui_facs,
+                    cap_window_hours=12.0,
+                )
+                cached = generate_room_teams_full(
+                    self.all_ops,
+                    fac,
+                    reg.tokens,
+                    self.cfg_243,
+                    syn,
+                    excluded_ids=reg.reserved_ids,
+                    duration_hours=12.0,
+                    max_teams=80,
+                    regime_elite_facs=reg.regime_elite_facs,
+                    regime_sui_facs=reg.regime_sui_facs,
+                    cap_window_hours=12.0,
+                    eval_cache=eval_cache,  # type: ignore[arg-type]
+                )
+                self.assertEqual(len(uncached), len(cached))
+                for u, c in zip(uncached, cached):
+                    self.assertEqual(u.op_ids, c.op_ids)
+                    self.assertEqual(u.lmd_per_hour, c.lmd_per_hour)
+                    self.assertEqual(u.gold_prod_per_hour, c.gold_prod_per_hour)
+                    self.assertEqual(u.exp_per_hour, c.exp_per_hour)
+                    self.assertEqual(u.max_drain, c.max_drain)
+
+    def test_cyclic_milp_dedup_cache_is_exact(self) -> None:
+        from unittest.mock import patch
+        import src.cyclic_optimizer as cyc
+        from src.layout import build_full_base_config
+
+        cfg_small = build_full_base_config(
+            self.cfg_243,
+            tp_levels=[2],
+            gold_levels=[2],
+            exp_levels=[2],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        names = [
+            "Jessica the Liberated", "Ascalon", "Mon3tr", "Raidian", "Heavyrain",
+            "Dobermann", "Scavenger", "Kestrel", "Amiya", "Civilight Eterna",
+            "Kroos the Keen Glint", "Goldenglow", "Greyy", "Lucilla", "Aciddrop",
+            "Ines", "Ch'en the Dawnstreak", "Saria", "Proviso", "Quartz",
+            "Exusiai", "Lemuen", "Closure", "Texas", "Lappland",
+            "Purestream", "Gravel", "Nasti", "Spot", "Haze",
+            "Vermeil", "Beanstalk", "Cuora", "Popukar", "Perfumer",
+            "Steward", "Vanilla", "Jessica", "Vigna", "Noir Corne",
+        ]
+        roster = [self.by_name[n] for n in names if n in self.by_name]
+
+        calls_cached = [0]
+        orig_solve = cyc._solve_cyclic_milp_model
+
+        def _counting_solve(*args, **kwargs):
+            calls_cached[0] += 1
+            return orig_solve(*args, **kwargs)
+
+        with patch.object(cyc, "_solve_cyclic_milp_model", side_effect=_counting_solve):
+            ev_cached = cyc.optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, max_regimes=4)
+
+        self.assertTrue(ev_cached.steady_state_feasible)
+        self.assertLessEqual(ev_cached.max_dorm_used, ev_cached.dorm_capacity)
+
+        # Verify against uncached MILP calls by forcing cache miss via monkeypatched key helper
+        calls_uncached = [0]
+        orig_key = cyc._build_cyclic_milp_cache_key
+
+        def _unique_key(*args, **kwargs):
+            key, perm, shared, pure = orig_key(*args, **kwargs)
+            calls_uncached[0] += 1
+            return (calls_uncached[0], key), perm, shared, pure
+
+        with patch.object(cyc, "_build_cyclic_milp_cache_key", side_effect=_unique_key):
+            ev_uncached = cyc.optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, max_regimes=4)
+
+        self.assertAlmostEqual(ev_cached.objective_per_hour, ev_uncached.objective_per_hour, places=4)
+        self.assertLessEqual(calls_cached[0], calls_uncached[0])
+
+    def test_cyclic_parallel_matches_sequential_exactly(self) -> None:
+        import src.cyclic_optimizer as cyc
+        from src.layout import build_full_base_config
+
+        cfg_small = build_full_base_config(
+            self.cfg_243,
+            tp_levels=[2],
+            gold_levels=[2],
+            exp_levels=[2],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        names = [
+            "Jessica the Liberated", "Ascalon", "Mon3tr", "Raidian", "Heavyrain",
+            "Dobermann", "Scavenger", "Kestrel", "Amiya", "Civilight Eterna",
+            "Kroos the Keen Glint", "Goldenglow", "Greyy", "Lucilla", "Aciddrop",
+            "Ines", "Ch'en the Dawnstreak", "Saria", "Proviso", "Quartz",
+            "Exusiai", "Lemuen", "Closure", "Texas", "Lappland",
+            "Purestream", "Gravel", "Nasti", "Spot", "Haze",
+            "Vermeil", "Beanstalk", "Cuora", "Popukar", "Perfumer",
+            "Steward", "Vanilla", "Jessica", "Vigna", "Noir Corne",
+        ]
+        roster = [self.by_name[n] for n in names if n in self.by_name]
+
+        ev_seq = cyc.optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, max_regimes=4, max_workers=1)
+        ev_par = cyc.optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, max_regimes=4, max_workers=4)
+
+        self.assertTrue(ev_seq.steady_state_feasible)
+        self.assertTrue(ev_par.steady_state_feasible)
+        self.assertAlmostEqual(ev_par.objective_per_hour, ev_seq.objective_per_hour, places=4)
 
 
 if __name__ == "__main__":

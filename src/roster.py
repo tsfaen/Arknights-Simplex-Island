@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -43,17 +43,21 @@ class OwnedOperator:
     max_morale: float
     active_skills: tuple[ActiveSkill, ...]
     sub_profession: str = ""
+    trading_skills: tuple[ActiveSkill, ...] = field(init=False, repr=False, compare=False)
+    factory_skills: tuple[ActiveSkill, ...] = field(init=False, repr=False, compare=False)
+    _skills_by_room: dict[str, tuple[ActiveSkill, ...]] = field(init=False, repr=False, compare=False)
 
-    @property
-    def trading_skills(self) -> tuple[ActiveSkill, ...]:
-        return tuple(s for s in self.active_skills if s.room_type == "TRADING")
-
-    @property
-    def factory_skills(self) -> tuple[ActiveSkill, ...]:
-        return tuple(s for s in self.active_skills if s.room_type == "MANUFACTURE")
+    def __post_init__(self) -> None:
+        by_room: dict[str, list[ActiveSkill]] = {}
+        for sk in self.active_skills:
+            by_room.setdefault(sk.room_type, []).append(sk)
+        frozen_by_room = {rt: tuple(sks) for rt, sks in by_room.items()}
+        object.__setattr__(self, "_skills_by_room", frozen_by_room)
+        object.__setattr__(self, "trading_skills", frozen_by_room.get("TRADING", ()))
+        object.__setattr__(self, "factory_skills", frozen_by_room.get("MANUFACTURE", ()))
 
     def skills_for_room(self, room_type: str) -> tuple[ActiveSkill, ...]:
-        return tuple(s for s in self.active_skills if s.room_type == room_type)
+        return self._skills_by_room.get(room_type, ())
 
 
 def parse_elite(value: Any) -> int:

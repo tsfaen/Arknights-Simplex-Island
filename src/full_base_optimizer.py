@@ -7,6 +7,7 @@ from itertools import combinations
 from typing import Any
 
 from src.evaluator import (
+    EXCESS_TP_LMD_TIEBREAK,
     FullCyclicEvaluation,
     FullShiftEvaluation,
     FullTwoShiftEvaluation,
@@ -17,16 +18,17 @@ from src.evaluator import (
     evaluate_full_shift,
     evaluate_full_two_shift_schedule,
     evaluate_office,
+    evaluate_optimal_drone_allocation,
     evaluate_power_plant,
     evaluate_reception,
     evaluate_trading_post,
+    uses_balanced_gold,
 )
 from src.optimizer import (
     TIME_VARYING_BUFF_IDS,
     RoomTemplate,
     TeamCandidate,
     _add_shift_cross_room_terms,
-    _collect_roster_synergy_flags,
     _create_milp_solver,
     _fac_priority_weight,
     _fill_partial_rooms,
@@ -46,7 +48,10 @@ from src.skills import (
     TRADING_TIME_VARYING_BUFF_IDS,
     BaseContext,
     BaseTokens,
+    RosterPartnerRequirements,
+    collect_roster_partner_requirements,
     is_alter_operator,
+    operator_matches_active_cc_token,
     parse_control_skill,
     parse_dorm_skill,
     parse_office_skill,
@@ -94,6 +99,16 @@ FULL_BASE_SPECIAL_BUFF_PREFIXES: tuple[str, ...] = (
 )
 
 
+_SUI_CC_TAGS: frozenset[str] = frozenset({
+    "chongyue_wp",
+    "chongyue_solitary",
+    "ling_morale_bd",
+    "ling_sui_reset",
+    "dusk_wp",
+    "dusk_pi",
+})
+
+
 @dataclass(frozen=True)
 class CCPowerRegime:
     """One fixed Control Center + Power Plant assignment with precomputed BaseTokens."""
@@ -117,6 +132,71 @@ class CCPowerRegime:
     @property
     def combined_max_drain(self) -> float:
         return max(self.cc_max_drain, self.power_max_drain, self.support_max_drain)
+
+    def has_cc_tag(self, tag: str) -> bool:
+        return any(
+            parse_control_skill(sk).special_tag == tag
+            for op in self.cc_ops
+            for sk in op.skills_for_room("CONTROL")
+        )
+
+    def has_office_tag(self, tag: str) -> bool:
+        return any(
+            parse_office_skill(sk).special_tag == tag
+            for op in self.office_ops
+            for sk in op.skills_for_room("HIRE")
+        )
+
+    @property
+    def is_immortal_cc(self) -> bool:
+        return self.cc_max_drain == 0.0 and len(self.cc_ops) > 0
+
+    @property
+    def is_eunectes_automation(self) -> bool:
+        return self.has_cc_tag("eunectes_power_bot")
+
+    @property
+    def is_pudding_overclock(self) -> bool:
+        return self.has_cc_tag("pudding_overclock")
+
+    @property
+    def is_karlan(self) -> bool:
+        return self.tokens.cc_kjerag_tp_limit > 0 or self.tokens.cc_kjerag_3op_tp_eff > 0
+
+    @property
+    def is_sui_wp(self) -> bool:
+        return self.tokens.worldly_plight > 0 or any(
+            parse_control_skill(sk).special_tag in _SUI_CC_TAGS
+            for op in self.cc_ops
+            for sk in op.skills_for_room("CONTROL")
+        )
+
+    @property
+    def is_babel_drain(self) -> bool:
+        return self.tokens.cc_other_room_drain_mod < 0.0
+
+    @property
+    def has_global_buff(self) -> bool:
+        return self.tokens.cc_global_tp_eff > 0.0 or self.tokens.cc_global_fac_eff > 0.0
+
+    @property
+    def is_soundless_resonance(self) -> bool:
+        return self.tokens.soundless_resonance > 0 or self.has_office_tag("bassline_sr")
+
+    @property
+    def is_clean_baseline(self) -> bool:
+        return not (
+            self.is_immortal_cc
+            or self.is_eunectes_automation
+            or self.is_pudding_overclock
+            or self.is_karlan
+            or self.is_sui_wp
+            or self.is_babel_drain
+            or self.has_global_buff
+            or self.tokens.felvine > 0
+            or self.tokens.gladiia_cc_rate > 0.0
+            or self.is_soundless_resonance
+        )
 
 
 def _has_tf_skill(op: OwnedOperator) -> bool:
@@ -584,14 +664,7 @@ def _discover_cc_groups(pool: list[OwnedOperator]) -> dict[str, list[OwnedOperat
             or any(b.startswith(("control_mp_bd2", "control_mp_cost&bd2[010]", "control_token_tra_spd", "control_token_prod_spd2")) for b in ctrl_bids)
         ):
             _add("soubo", op)
-        if ctrl_tags & {
-            "chongyue_wp",
-            "chongyue_solitary",
-            "ling_morale_bd",
-            "ling_sui_reset",
-            "dusk_wp",
-            "dusk_pi",
-        }:
+        if ctrl_tags & _SUI_CC_TAGS:
             _add("sui", op)
         if (
             op.team_id == "mujica"
@@ -893,19 +966,25 @@ def generate_cc_power_regimes(
 
     # Always preserve key archetype representatives within max_regimes
     chosen: list[CCPowerRegime] = []
-    chosen_names: set[str] = set()
-    for must_prefix in ("r6_immortal", "minimal_clean", "karlan_", "automation_eunectes", "global_babel"):
+    chosen_ids: set[int] = set()
+    for pred in (
+        lambda r: r.is_immortal_cc,
+        lambda r: r.is_clean_baseline,
+        lambda r: r.is_karlan,
+        lambda r: r.is_eunectes_automation,
+        lambda r: r.is_babel_drain,
+    ):
         for _kf, r in all_regs:
-            if r.name.startswith(must_prefix) and r.name not in chosen_names:
+            if pred(r) and id(r) not in chosen_ids:
                 chosen.append(r)
-                chosen_names.add(r.name)
+                chosen_ids.add(id(r))
                 break
     for _kf, r in all_regs:
         if len(chosen) >= max_regimes:
             break
-        if r.name not in chosen_names:
+        if id(r) not in chosen_ids:
             chosen.append(r)
-            chosen_names.add(r.name)
+            chosen_ids.add(id(r))
 
     return chosen[:max_regimes]
 
@@ -915,48 +994,20 @@ def _is_stage1_special_operator(
     room_type: str,
     product: str,
     tokens: BaseTokens,
-    syn_flags: dict[str, bool],
+    partner_reqs: RosterPartnerRequirements,
 ) -> bool:
-    if _is_special_operator(op, room_type, product, syn_flags):
+    if _is_special_operator(op, room_type, product, partner_reqs):
+        return True
+    if operator_matches_active_cc_token(op, room_type, tokens):
         return True
     if room_type == "TRADING":
-        if any(sk.buff_id.startswith(FULL_BASE_SPECIAL_BUFF_PREFIXES) for sk in op.trading_skills):
+        return any(sk.buff_id.startswith(FULL_BASE_SPECIAL_BUFF_PREFIXES) for sk in op.trading_skills)
+    for sk in op.factory_skills:
+        if not skill_applies_to_product(sk.targets, product):
+            continue
+        if sk.buff_id.startswith(FULL_BASE_SPECIAL_BUFF_PREFIXES):
             return True
-        if tokens.cc_kjerag_tp_limit > 0 and op.nation_id == "kjerag":
-            return True
-        if tokens.cc_glasgow_tp_eff > 0 and op.group_id == "glasgow":
-            return True
-        if tokens.cc_siracusa_tp_eff > 0 and op.nation_id == "siracusa":
-            return True
-        if tokens.cc_hoederer_tp_limit > 0 and op.name == "Hoederer":
-            return True
-        if op.name in DURIN_OPERATOR_NAMES and syn_flags.get("need_pozemka"):
-            return True
-    else:
-        for sk in op.factory_skills:
-            if not skill_applies_to_product(sk.targets, product):
-                continue
-            if sk.buff_id.startswith(FULL_BASE_SPECIAL_BUFF_PREFIXES):
-                return True
-            if sk.buff_id.startswith("manu_prod_spd&power"):
-                return True
-        if tokens.cc_pinus_exp_eff != 0 and op.group_id == "pinus":
-            return True
-        if tokens.cc_knight_fac_eff > 0 and op.name in KNIGHT_OPERATOR_NAMES:
-            return True
-        if tokens.cc_blacksteel_fac_eff > 0 and op.group_id == "blacksteel" and not is_alter_operator(op.char_id):
-            return True
-        if tokens.wild_mane_fac_eff > 0 and op.name == "Wild Mane":
-            return True
-        if op.group_id == "rhine" and not is_alter_operator(op.char_id) and product == "F_GOLD" and syn_flags.get("need_nasti"):
-            return True
-        if (
-            tokens.gladiia_cc_rate > 0.0
-            and op.group_id == "abyssal"
-            and not is_alter_operator(op.char_id)
-        ):
-            return True
-        if op.name in DURIN_OPERATOR_NAMES and syn_flags.get("need_pozemka"):
+        if sk.buff_id.startswith("manu_prod_spd&power"):
             return True
     return False
 
@@ -967,10 +1018,10 @@ def _skill_structure_synergy_bonus(
     product: str,
     slots: int,
     tokens: BaseTokens,
-    syn_flags: dict[str, bool],
+    partner_reqs: RosterPartnerRequirements,
 ) -> float:
-    """Data-driven synergy potential from parsed skill mechanics (zero hardcoded operator names)."""
-    bonus = 0.0
+    """Data-driven synergy potential from parsed skill mechanics and declarative partner rules."""
+    bonus = partner_reqs.partner_ranking_bonus(op, room_type, product)
     if room_type == "TRADING":
         for sk in op.trading_skills:
             bid = sk.buff_id
@@ -999,18 +1050,6 @@ def _skill_structure_synergy_bonus(
                 bonus += 3.0 * TRADING_ORDER_LIMIT_MODS[bid]
         if tokens.cc_kjerag_tp_limit > 0 and op.nation_id == "kjerag":
             bonus += 25.0
-        if (
-            (op.name in ("Exusiai", "Exusiai the New Covenant") and syn_flags.get("need_exusiai"))
-            or (op.name == "Texas" and syn_flags.get("need_texas"))
-            or (op.name == "Lappland" and syn_flags.get("need_lappland"))
-            or (op.name == "Vigil" and syn_flags.get("need_vigil"))
-            or (op.name == "Siege" and syn_flags.get("need_siege_or_glasgow"))
-            or (op.name == "Gummy" and syn_flags.get("need_gummy"))
-            or (op.name == "Ines" and syn_flags.get("need_ines"))
-            or (op.name == "W" and syn_flags.get("need_w"))
-            or (op.name == "Ulpianus" and syn_flags.get("need_ulpianus"))
-        ):
-            bonus += 30.0
     else:
         for sk in op.factory_skills:
             if not skill_applies_to_product(sk.targets, product):
@@ -1035,15 +1074,6 @@ def _skill_structure_synergy_bonus(
                 bonus += 2.0 * FACTORY_CAPACITY_MODS[bid]
         if tokens.gladiia_cc_rate > 0.0 and op.group_id == "abyssal" and not is_alter_operator(op.char_id):
             bonus += 3.0 * tokens.gladiia_cc_rate
-        if (
-            (op.name == "Warmy" and syn_flags.get("need_warmy"))
-            or (op.name == "Tragodia" and syn_flags.get("need_tragodia"))
-            or (op.name == "Ines" and syn_flags.get("need_ines"))
-            or (op.name == "W" and syn_flags.get("need_w"))
-            or (op.name == "Ulpianus" and syn_flags.get("need_ulpianus"))
-            or (op.name == "Vigil" and syn_flags.get("need_vigil"))
-        ):
-            bonus += 30.0
     return bonus
 
 
@@ -1052,7 +1082,7 @@ def _estimate_op_candidate_potential(
     facility: dict[str, Any],
     clean_ctx: BaseContext | None,
     config: dict[str, Any] | None,
-    syn_flags: dict[str, bool],
+    partner_reqs: RosterPartnerRequirements,
     duration_hours: float = 24.0,
 ) -> float:
     """Rank special candidates by exact solo evaluator output + skill-structure synergy potential."""
@@ -1079,7 +1109,7 @@ def _estimate_op_candidate_potential(
     else:
         solo_pct = _solo_eff_estimate(op, room_type, product, tokens)
 
-    return solo_pct + _skill_structure_synergy_bonus(op, room_type, product, slots, tokens, syn_flags)
+    return solo_pct + _skill_structure_synergy_bonus(op, room_type, product, slots, tokens, partner_reqs)
 
 
 def _solo_eff_estimate(
@@ -1115,7 +1145,7 @@ def select_candidates_for_facility_full(
     owned_ops: list[OwnedOperator],
     facility: dict[str, Any],
     tokens: BaseTokens,
-    syn_flags: dict[str, bool],
+    partner_reqs: RosterPartnerRequirements,
     excluded_ids: frozenset[str] = frozenset(),
     max_candidates: int = 40,
     config: dict[str, Any] | None = None,
@@ -1145,7 +1175,7 @@ def select_candidates_for_facility_full(
     for op in owned_ops:
         if op.char_id in excluded_ids:
             continue
-        if _is_stage1_special_operator(op, room_type, product, tokens, syn_flags):
+        if _is_stage1_special_operator(op, room_type, product, tokens, partner_reqs):
             specials.append(op)
             continue
 
@@ -1173,7 +1203,7 @@ def select_candidates_for_facility_full(
     specials.sort(
         key=lambda op: (
             -_estimate_op_candidate_potential(
-                op, facility, clean_ctx, config, syn_flags, duration_hours=duration_hours
+                op, facility, clean_ctx, config, partner_reqs, duration_hours=duration_hours
             ),
             -op.rarity,
             op.name,
@@ -1219,6 +1249,78 @@ def select_candidates_for_facility_full(
             filler_added += 1
 
     return chosen
+
+
+def _fast_update_tokens(tok: BaseTokens, **updates: Any) -> BaseTokens:
+    """Create an updated BaseTokens copy without dataclasses.replace() reflection overhead."""
+    d = tok.__dict__.copy()
+    d.update(updates)
+    return BaseTokens(**d)
+
+
+def _room_token_cache_key(room_type: str, tok: BaseTokens) -> tuple[Any, ...]:
+    """Exact subset of BaseTokens fields read by room evaluators and _build_local_team_context."""
+    if room_type == "TRADING":
+        return (
+            tok.full_base_active,
+            tok.cc_global_tp_eff,
+            tok.cc_glasgow_tp_eff,
+            tok.cc_siracusa_tp_eff,
+            tok.cc_kjerag_tp_eff,
+            tok.cc_kjerag_tp_limit,
+            tok.cc_kjerag_3op_tp_eff,
+            tok.cc_hoederer_tp_limit,
+            tok.cc_innate_drain_mod,
+            tok.cc_other_room_drain_mod,
+            tok.cc_support_room_drain_mod,
+            tok.has_chongyue_solitary,
+            tok.perception_info,
+            tok.soundless_resonance,
+            tok.worldly_plight,
+            tok.felvine,
+            tok.monster_meal,
+            tok.blacksteel_in_base,
+            tok.rhine_in_base,
+            tok.durin_in_base,
+            tok.sui_non_dorm,
+            tok.abyssal_in_facs,
+            tok.total_dorm_levels,
+            tok.dorm_operators_count,
+            tok.reception_level,
+            tok.ebenholz_converts_pi,
+        )
+    return (
+        tok.full_base_active,
+        tok.cc_global_fac_eff,
+        tok.cc_global_gold_eff,
+        tok.cc_blacksteel_fac_eff,
+        tok.cc_pinus_exp_eff,
+        tok.cc_pinus_gold_eff,
+        tok.cc_knight_fac_eff,
+        tok.cc_innate_drain_mod,
+        tok.cc_other_room_drain_mod,
+        tok.cc_support_room_drain_mod,
+        tok.has_chongyue_solitary,
+        tok.wild_mane_fac_eff,
+        tok.gladiia_cc_rate,
+        tok.effective_power_plants,
+        tok.power_operation_platforms,
+        tok.perception_info,
+        tok.worldly_plight,
+        tok.felvine,
+        tok.ursus_beverage,
+        tok.monster_meal,
+        tok.blacksteel_in_base,
+        tok.rhine_in_base,
+        tok.durin_in_base,
+        tok.sui_non_dorm,
+        tok.abyssal_in_facs,
+        tok.total_dorm_levels,
+        tok.dorm_operators_count,
+        tok.training_level,
+        tok.total_building_levels,
+        tok.ebenholz_converts_pi,
+    )
 
 
 def _clean_full_base_context(
@@ -1299,7 +1401,13 @@ def _build_local_team_context(
         or local_wp != tok.worldly_plight
         or local_ebenholz != tok.ebenholz_converts_pi
     ):
-        local_tok = replace(
+        local_other_drain = tok.cc_other_room_drain_mod
+        local_support_drain = tok.cc_support_room_drain_mod
+        if local_wp != tok.worldly_plight and tok.has_chongyue_solitary:
+            chongyue_val = -(0.05 + 0.05 * (local_wp // 20))
+            local_other_drain = min(local_other_drain, chongyue_val)
+            local_support_drain = min(local_support_drain, chongyue_val)
+        local_tok = _fast_update_tokens(
             tok,
             blacksteel_in_base=tok.blacksteel_in_base + combo_bs,
             rhine_in_base=tok.rhine_in_base + combo_rhine,
@@ -1309,6 +1417,8 @@ def _build_local_team_context(
             perception_info=local_pi,
             worldly_plight=local_wp,
             ebenholz_converts_pi=local_ebenholz,
+            cc_other_room_drain_mod=local_other_drain,
+            cc_support_room_drain_mod=local_support_drain,
         )
     else:
         local_tok = tok
@@ -1350,6 +1460,7 @@ def _evaluate_team_candidate_full(
     base_ctx: BaseContext,
     config: dict[str, Any],
     duration_hours: float,
+    cap_window_hours: float | None = None,
 ) -> TeamCandidate:
     weights = config["economics"]["weights"]
     room_type = facility["room_type"]
@@ -1358,7 +1469,9 @@ def _evaluate_team_candidate_full(
     local_tok = local_ctx.tokens
 
     if room_type == "TRADING":
-        ev: RoomEvaluation = evaluate_trading_post(facility, combo, local_ctx, config, duration_hours=duration_hours)
+        ev: RoomEvaluation = evaluate_trading_post(
+            facility, combo, local_ctx, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+        )
         primary_val = float(weights["trading_lmd"]) * ev.lmd_per_hour
         has_tv = any(
             sk.buff_id in TRADING_TIME_VARYING_BUFF_IDS
@@ -1366,7 +1479,9 @@ def _evaluate_team_candidate_full(
             for sk in op.trading_skills
         )
     else:
-        ev = evaluate_factory(facility, combo, local_ctx, config, duration_hours=duration_hours)
+        ev = evaluate_factory(
+            facility, combo, local_ctx, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+        )
         if ev.product == "F_GOLD":
             primary_val = float(weights["factory_gold_lmd_equiv"]) * ev.gold_lmd_equiv_per_hour
         else:
@@ -1408,7 +1523,9 @@ def _evaluate_team_candidate_full(
                 avg_orders_queued=base_ctx.avg_orders_queued,
                 tokens=local_tok,
             )
-            ev_gl = evaluate_trading_post(facility, combo, ctx_gl, config, duration_hours=duration_hours)
+            ev_gl = evaluate_trading_post(
+                facility, combo, ctx_gl, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+            )
             gold_line_delta_lmd = max(0.0, ev_gl.lmd_per_hour - ev.lmd_per_hour)
             gold_line_delta_gold = max(0.0, ev_gl.gold_consumed_per_hour - ev.gold_consumed_per_hour)
 
@@ -1426,7 +1543,9 @@ def _evaluate_team_candidate_full(
                 avg_orders_queued=local_ctx.avg_orders_queued,
                 tokens=local_tok,
             )
-            ev_p = evaluate_trading_post(facility, combo, ctx_p, config, duration_hours=duration_hours)
+            ev_p = evaluate_trading_post(
+                facility, combo, ctx_p, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+            )
             return (
                 max(0.0, ev_p.lmd_per_hour - ev.lmd_per_hour),
                 max(0.0, ev_p.gold_consumed_per_hour - ev.gold_consumed_per_hour),
@@ -1456,7 +1575,9 @@ def _evaluate_team_candidate_full(
                 avg_orders_queued=local_ctx.avg_orders_queued,
                 tokens=local_tok,
             )
-            ev_g = evaluate_factory(facility, combo, ctx_g, config, duration_hours=duration_hours)
+            ev_g = evaluate_factory(
+                facility, combo, ctx_g, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+            )
             zima_gummy_delta_exp = max(0.0, ev_g.exp_per_hour - ev.exp_per_hour)
 
     return TeamCandidate(
@@ -1487,6 +1608,8 @@ def _evaluate_team_candidate_full(
         ulpianus_delta_gold_cons=ulpianus_delta_gold,
         vigil_delta_lmd=vigil_delta_lmd,
         vigil_delta_gold_cons=vigil_delta_gold,
+        drone_lmd_per_drone=ev.drone_lmd_per_drone,
+        drone_gold_per_drone=ev.drone_gold_per_drone,
     )
 
 
@@ -1495,13 +1618,15 @@ def generate_room_teams_full(
     facility: dict[str, Any],
     tokens: BaseTokens,
     config: dict[str, Any],
-    syn_flags: dict[str, bool],
+    partner_reqs: RosterPartnerRequirements,
     excluded_ids: frozenset[str] = frozenset(),
     duration_hours: float = 24.0,
     max_teams: int = 140,
     regime_elite_facs: int = 0,
     regime_sui_facs: int = 0,
     max_candidates: int | None = None,
+    cap_window_hours: float | None = None,
+    eval_cache: dict[tuple[Any, ...], TeamCandidate] | None = None,
 ) -> list[TeamCandidate]:
     """Generate candidate teams for one room template under fixed CC/Power BaseTokens."""
     cand_kwargs: dict[str, Any] = {
@@ -1517,7 +1642,7 @@ def generate_room_teams_full(
         owned_ops,
         facility,
         tokens,
-        syn_flags,
+        partner_reqs,
         **cand_kwargs,
     )
     slots = int(facility["max_operators"])
@@ -1540,10 +1665,43 @@ def generate_room_teams_full(
     clean_ctx = _clean_full_base_context(
         config, tokens, regime_elite_facs=regime_elite_facs, regime_sui_facs=regime_sui_facs
     )
-    scored: list[TeamCandidate] = [
-        _evaluate_team_candidate_full(facility, combo, clean_ctx, config, duration_hours)
-        for combo in combinations(candidates, team_size)
-    ]
+    if eval_cache is not None:
+        room_type = facility["room_type"]
+        base_key = (
+            room_type,
+            int(facility["level"]),
+            facility.get("product", "LMD"),
+            int(facility["max_operators"]),
+            int(facility.get("order_limit", 0)),
+            int(facility.get("output_capacity", 0)),
+            clean_ctx.num_trading_posts,
+            clean_ctx.num_gold_factories,
+            clean_ctx.num_recipe_types,
+            clean_ctx.num_elite_facilities,
+            clean_ctx.num_sui_facilities,
+            clean_ctx.total_gold_production_lines,
+            clean_ctx.avg_orders_queued,
+            _room_token_cache_key(room_type, tokens),
+            duration_hours,
+            cap_window_hours,
+        )
+        scored = []
+        for combo in combinations(candidates, team_size):
+            ckey = (base_key, tuple(sorted(op.char_id for op in combo)))
+            tc = eval_cache.get(ckey)
+            if tc is None:
+                tc = _evaluate_team_candidate_full(
+                    facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+                )
+                eval_cache[ckey] = tc
+            scored.append(tc)
+    else:
+        scored = [
+            _evaluate_team_candidate_full(
+                facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+            )
+            for combo in combinations(candidates, team_size)
+        ]
     other_room = "MANUFACTURE" if facility["room_type"] == "TRADING" else "TRADING"
     scored.sort(
         key=lambda t: (
@@ -1610,26 +1768,22 @@ def _reevaluate_teams_full(
     duration_hours: float,
     regime_elite_facs: int = 0,
     regime_sui_facs: int = 0,
+    cap_window_hours: float | None = None,
+    force_all: bool = False,
 ) -> list[TeamCandidate]:
-    if not any(t.has_time_varying for t in teams):
+    if not force_all and not any(t.has_time_varying for t in teams):
         return teams
     clean_ctx = _clean_full_base_context(
         config, tokens, regime_elite_facs=regime_elite_facs, regime_sui_facs=regime_sui_facs
     )
     return [
-        _evaluate_team_candidate_full(facility, t.operators, clean_ctx, config, duration_hours)
-        if t.has_time_varying
+        _evaluate_team_candidate_full(
+            facility, t.operators, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+        )
+        if (force_all or t.has_time_varying)
         else t
         for t in teams
     ]
-
-
-def _collect_stage1_syn_flags(owned_ops: list[OwnedOperator]) -> dict[str, bool]:
-    flags = _collect_roster_synergy_flags(owned_ops)
-    all_buffs = {sk.buff_id for op in owned_ops for sk in op.active_skills}
-    flags["need_pozemka"] = "trade_ord_line_durin[010]" in all_buffs
-    flags["need_nasti"] = "manu_formula_spd&cost_bd[100]" in all_buffs
-    return flags
 
 
 def _merge_regime_and_prod(
@@ -1649,494 +1803,161 @@ def _merge_regime_and_prod(
 def _single_shift_score(
     ev: FullShiftEvaluation,
     config: dict[str, Any],
-    gold_mode: str,
     drone_lmd_value: float,
 ) -> float:
     weights = config["economics"]["weights"]
-    if gold_mode == "balanced":
+    drone_bonus = (
+        evaluate_optimal_drone_allocation([ev], [1.0], config)[0]
+        if drone_lmd_value > 0.0
+        else 0.0
+    )
+    if uses_balanced_gold(config):
         eff_lmd = ev.trading_lmd_per_hour
         if ev.gold_consumed_per_hour > ev.gold_produced_per_hour and ev.gold_consumed_per_hour > 1e-9:
             eff_lmd *= ev.gold_produced_per_hour / ev.gold_consumed_per_hour
+        excess = max(0.0, ev.trading_lmd_per_hour - eff_lmd)
         surplus = max(0.0, ev.gold_produced_per_hour - ev.gold_consumed_per_hour)
         tie = 0.05 * float(config["economics"]["lmd_per_gold_bar"]) * surplus
         return (
-            float(weights["factory_gold_lmd_equiv"]) * (eff_lmd + tie)
+            float(weights["factory_gold_lmd_equiv"]) * (eff_lmd + EXCESS_TP_LMD_TIEBREAK * excess + tie)
             + float(weights["factory_exp"]) * ev.exp_per_hour
-            + drone_lmd_value * ev.drone_rate_per_hour
+            + drone_bonus
         )
-    return ev.instant_value_per_hour + drone_lmd_value * ev.drone_rate_per_hour
+    return ev.instant_value_per_hour + drone_bonus
 
 
-def optimize_full_shift_stage1(
-    owned_ops: list[OwnedOperator],
+def _add_milp_drone_valuation_terms(
+    solver: Any,
+    shift_tag: str,
+    rvars: dict[str, list[tuple[TeamCandidate, Any]]],
+    tpl_by_key: dict[str, RoomTemplate],
+    pwr_vars: list[tuple[SupportPowerCand, Any]],
+    reg_t: CCPowerRegime | None,
     config: dict[str, Any],
-    duration_hours: float = 24.0,
-    gold_mode: str = "uncapped",
-    focus: str = "parity",
-    drone_lmd_value: float = 0.0,
-    max_regimes: int = 16,
-) -> FullShiftEvaluation:
-    """Find the best single-shift assignment across Control Center, Power, TP, and Factories."""
-    if gold_mode not in ("uncapped", "balanced"):
-        raise ValueError(f"Unknown gold_mode '{gold_mode}'. Use 'uncapped' or 'balanced'.")
-    effective_config = apply_focus_weights(config, focus)
-    weights = effective_config["economics"]["weights"]
-    facilities = list(effective_config["facilities"]["trading_posts"]) + list(
-        effective_config["facilities"]["factories"]
-    )
-    facilities_ordered = sorted(
-        facilities,
-        key=lambda f: (-_fac_priority_weight(f, weights), -int(f["max_operators"]), -int(f["level"]), f["id"]),
-    )
-    templates = _group_room_templates(facilities_ordered)
-    syn_flags = _collect_stage1_syn_flags(owned_ops)
-    regimes = generate_cc_power_regimes(owned_ops, effective_config, max_regimes=max_regimes)
+    sw: float,
+    drone_lmd_value: float,
+) -> tuple[list[Any], list[Any], list[Any], list[Any], list[Any]]:
+    """Couple Power Plant drone output to actual staffed TP/Factory drone yields inside MILP."""
+    lmd_terms: list[Any] = []
+    gold_prod_terms: list[Any] = []
+    gold_cons_terms: list[Any] = []
+    exp_terms: list[Any] = []
+    drone_val_terms: list[Any] = []
+    if drone_lmd_value <= 0.0 or reg_t is None or sw <= 0.0:
+        return lmd_terms, gold_prod_terms, gold_cons_terms, exp_terms, drone_val_terms
 
-    best_eval: FullShiftEvaluation | None = None
-    best_score = -1.0
-
-    for reg in regimes:
-        teams_by_tpl = {
-            tpl.key: generate_room_teams_full(
-                owned_ops,
-                tpl.representative,
-                reg.tokens,
-                effective_config,
-                syn_flags,
-                excluded_ids=reg.reserved_ids,
-                duration_hours=duration_hours,
-                regime_elite_facs=reg.regime_elite_facs,
-                regime_sui_facs=reg.regime_sui_facs,
-            )
-            for tpl in templates
-        }
-        solved = _solve_milp_model(
-            templates,
-            teams_by_tpl,
-            teams_by_tpl,
-            w_a=1.0,
-            w_b=0.0,
-            config=effective_config,
-            gold_mode=gold_mode,
-            solve_a=True,
-            solve_b=False,
-        )
-        prod_assign = solved[0] if solved else {f["id"]: () for f in facilities_ordered}
-        used = set(reg.reserved_ids) | {op.char_id for ops in prod_assign.values() for op in ops}
-        prod_assign = _fill_partial_rooms(prod_assign, facilities_ordered, owned_ops, used)
-        full_assign = _merge_regime_and_prod(reg, prod_assign, effective_config)
-        ev = evaluate_full_shift(full_assign, effective_config, duration_hours=duration_hours)
-        sc = _single_shift_score(ev, effective_config, gold_mode, drone_lmd_value)
-        if best_eval is None or sc > best_score + 1e-6:
-            best_eval = ev
-            best_score = sc
-
-    if best_eval is None:
-        return evaluate_full_shift({}, effective_config, duration_hours=duration_hours)
-    return best_eval
-
-
-def _build_shift_b_regimes(
-    reg_a: CCPowerRegime,
-    owned_ops: list[OwnedOperator],
-    config: dict[str, Any],
-    allow_immortal_cc_reuse: bool,
-) -> list[CCPowerRegime]:
+    econ = config["economics"]
     facs = config["facilities"]
+    weights = econ["weights"]
+    w_tr = float(weights["trading_lmd"])
+    w_gold = float(weights["factory_gold_lmd_equiv"])
+    w_exp = float(weights["factory_exp"])
+    lmd_per_gold = float(econ["lmd_per_gold_bar"])
     power_list = facs.get("power_plants", [])
-
-    if allow_immortal_cc_reuse and reg_a.cc_max_drain == 0.0 and len(reg_a.cc_ops) > 0:
-        pool_b = [op for op in owned_ops if op.char_id not in reg_a.reserved_ids]
-        pa_b = _pick_power_preset(pool_b, power_list, "max_drone")
-        if pa_b is None:
-            pa_b = {p["id"]: () for p in power_list}
-        reg_b = _evaluate_regime(f"{reg_a.name}_immortal_b", reg_a.cc_ops, pa_b, config)
-        return [reg_b]
-
-    b_regs = generate_cc_power_regimes(
-        owned_ops, config, forbidden_ids=reg_a.reserved_ids, max_regimes=8
+    has_gold_fac = any(f.get("product") == "F_GOLD" for f in facs.get("factories", []))
+    gold_pd = (0.05 * float(econ["gold_factory_base_bars_per_hour"])) if has_gold_fac else 0.0
+    exp_base_map = econ["exp_factory_base_exp_per_hour"]
+    exp_facs = [f for f in facs.get("factories", []) if f.get("product") != "F_GOLD"]
+    exp_pd = (
+        max(0.05 * float(exp_base_map[str(int(f["level"]))]) for f in exp_facs)
+        if exp_facs
+        else 0.0
     )
-    if not b_regs:
-        empty_pwr = {p["id"]: () for p in power_list}
-        return [_evaluate_regime("empty_b", (), empty_pwr, config)]
+    tp_list = facs.get("trading_posts", [])
 
-    # Prefer Shift B regimes with strong globals and low drain
-    def _b_rank(r: CCPowerRegime) -> tuple[float, float, float]:
-        t = r.tokens
-        sc = (
-            t.cc_global_tp_eff
-            + t.cc_global_fac_eff * 2.5
-            + (8.0 if t.cc_kjerag_tp_limit > 0 else 0.0)
-            + (6.0 if t.effective_power_plants > len(power_list) else 0.0)
-            + (-t.cc_other_room_drain_mod * 20.0)
-        )
-        return (-sc, r.combined_max_drain, -r.drone_rate_per_hour)
-
-    b_regs.sort(key=_b_rank)
-    return b_regs[:1]
-
-
-def optimize_two_shifts_stage1(
-    owned_ops: list[OwnedOperator],
-    config: dict[str, Any],
-    mode: str = "cycle_avg",
-    gold_mode: str = "uncapped",
-    focus: str = "parity",
-    drone_lmd_value: float = 0.0,
-    allow_immortal_cc_reuse: bool = True,
-    max_regimes: int = 12,
-) -> FullTwoShiftEvaluation:
-    """Jointly optimize two rotating shifts across Control Center, Power, TP, and Factories."""
-    if mode not in ("cycle_avg", "greedy_shift_a"):
-        raise ValueError(f"Unknown mode '{mode}'. Use 'cycle_avg' or 'greedy_shift_a'.")
-    if gold_mode not in ("uncapped", "balanced"):
-        raise ValueError(f"Unknown gold_mode '{gold_mode}'. Use 'uncapped' or 'balanced'.")
-
-    effective_config = apply_focus_weights(config, focus)
-    weights = effective_config["economics"]["weights"]
-    facilities = list(effective_config["facilities"]["trading_posts"]) + list(
-        effective_config["facilities"]["factories"]
+    d_expr = reg_t.drone_rate_per_hour + (
+        solver.Sum([pc.drone_delta * vp for pc, vp in pwr_vars]) if pwr_vars else 0.0
     )
-    facilities_ordered = sorted(
-        facilities,
-        key=lambda f: (-_fac_priority_weight(f, weights), -int(f["max_operators"]), -int(f["level"]), f["id"]),
-    )
-    templates = _group_room_templates(facilities_ordered)
-    syn_flags = _collect_stage1_syn_flags(owned_ops)
+    d_max = max(reg_t.drone_rate_per_hour + 50.0, 10.0 * len(power_list) * 1.6)
 
-    max_morale = float(effective_config["morale"]["max_morale"])
-    dorm_rec = float(effective_config["morale"]["dorm_recovery_per_hour"])
-    t_b = max_morale / dorm_rec
+    if not uses_balanced_gold(config):
+        base_cands: list[float] = []
+        if has_gold_fac:
+            base_cands.append(w_gold * gold_pd * lmd_per_gold)
+        if exp_facs:
+            base_cands.append(w_exp * exp_pd)
+        for tp in tp_list:
+            tp_cfg = econ["trading_post_base"][str(int(tp["level"]))]
+            probs = tp_cfg["order_probs"]
+            hrs = tp_cfg["base_hours"]
+            e_lmd = sum(float(p) * int(b) * lmd_per_gold for b, p in probs.items())
+            e_hr = sum(float(p) * float(hrs[b]) for b, p in probs.items())
+            if e_hr > 0:
+                base_cands.append(w_tr * 0.05 * (e_lmd / e_hr))
+        v_base = max(base_cands, default=0.0)
+        drone_val_terms.append((sw * v_base) * d_expr)
 
-    # Phase 1: generate Shift A regimes and shortlist top distinct options via fast 24h MILP
-    regimes_a = generate_cc_power_regimes(owned_ops, effective_config, max_regimes=max_regimes)
-    scored_regimes: list[tuple[float, CCPowerRegime]] = []
-    for reg in regimes_a:
-        teams_a_fast = {
-            tpl.key: generate_room_teams_full(
-                owned_ops,
-                tpl.representative,
-                reg.tokens,
-                effective_config,
-                syn_flags,
-                excluded_ids=reg.reserved_ids,
-                duration_hours=24.0,
-                max_teams=100,
-                regime_elite_facs=reg.regime_elite_facs,
-                regime_sui_facs=reg.regime_sui_facs,
-            )
-            for tpl in templates
-        }
-        solved = _solve_milp_model(
-            templates,
-            teams_a_fast,
-            teams_a_fast,
-            w_a=1.0,
-            w_b=0.0,
-            config=effective_config,
-            gold_mode=gold_mode,
-            solve_a=True,
-            solve_b=False,
-            time_limit_ms=2500,
-        )
-        prod_a = solved[0] if solved else {f["id"]: () for f in facilities_ordered}
-        used = set(reg.reserved_ids) | {op.char_id for ops in prod_a.values() for op in ops}
-        prod_a = _fill_partial_rooms(prod_a, facilities_ordered, owned_ops, used)
-        ev_fast = evaluate_full_shift(_merge_regime_and_prod(reg, prod_a, effective_config), effective_config, 24.0)
-        # Weight slightly by expected Shift A length so Babel drain-reduction regimes make the shortlist
-        d_est = max(ev_fast.max_production_drain_per_hour, reg.combined_max_drain, 0.25)
-        t_a_est = max_morale / d_est
-        w_a_est = t_a_est / (t_a_est + t_b)
-        rank_sc = _single_shift_score(ev_fast, effective_config, gold_mode, drone_lmd_value) * (0.5 + 0.5 * w_a_est)
-        scored_regimes.append((rank_sc, reg))
-
-    scored_regimes.sort(key=lambda x: -x[0])
-    shortlist: list[CCPowerRegime] = []
-    shortlist_names: set[str] = set()
-    for _sc, r in scored_regimes:
-        if len(shortlist) >= 4:
-            break
-        shortlist.append(r)
-        shortlist_names.add(r.name)
-    # Preserve r6_immortal when immortal CC reuse is enabled (max 5 total)
-    if allow_immortal_cc_reuse:
-        for _sc, r in scored_regimes:
-            if r.name.startswith("r6_immortal") and r.name not in shortlist_names:
-                shortlist.append(r)
-                shortlist_names.add(r.name)
-                break
-
-    # Phase 2: solve exact two-shift cycle for each shortlisted (Shift A, Shift B) regime pair
-    best_eval: FullTwoShiftEvaluation | None = None
-
-    for reg_a in shortlist:
-        b_regimes = _build_shift_b_regimes(reg_a, owned_ops, effective_config, allow_immortal_cc_reuse)
-        for reg_b in b_regimes:
-            prod_excluded = reg_a.reserved_ids | reg_b.reserved_ids
-            teams_a_base = {
-                tpl.key: generate_room_teams_full(
-                    owned_ops,
-                    tpl.representative,
-                    reg_a.tokens,
-                    effective_config,
-                    syn_flags,
-                    excluded_ids=prod_excluded,
-                    duration_hours=24.0,
-                    regime_elite_facs=reg_a.regime_elite_facs,
-                    regime_sui_facs=reg_a.regime_sui_facs,
-                )
-                for tpl in templates
-            }
-            teams_b_base = {
-                tpl.key: generate_room_teams_full(
-                    owned_ops,
-                    tpl.representative,
-                    reg_b.tokens,
-                    effective_config,
-                    syn_flags,
-                    excluded_ids=prod_excluded,
-                    duration_hours=t_b,
-                    regime_elite_facs=reg_b.regime_elite_facs,
-                    regime_sui_facs=reg_b.regime_sui_facs,
-                )
-                for tpl in templates
-            }
-
-            if mode == "greedy_shift_a":
-                solved_a = _solve_milp_model(
-                    templates,
-                    teams_a_base,
-                    teams_b_base,
-                    w_a=1.0,
-                    w_b=0.0,
-                    config=effective_config,
-                    gold_mode=gold_mode,
-                    solve_a=True,
-                    solve_b=False,
-                    time_limit_ms=2500,
-                )
-                prod_a = solved_a[0] if solved_a else {f["id"]: () for f in facilities_ordered}
-                used_a = set(prod_excluded) | {op.char_id for ops in prod_a.values() for op in ops}
-                prod_a = _fill_partial_rooms(prod_a, facilities_ordered, owned_ops, used_a)
-                shift_a_full = _merge_regime_and_prod(reg_a, prod_a, effective_config)
-                empty_b_full = _merge_regime_and_prod(reg_b, {f["id"]: () for f in facilities_ordered}, effective_config)
-                init_ev = evaluate_full_two_shift_schedule(
-                    shift_a_full,
-                    empty_b_full,
-                    effective_config,
-                    gold_mode=gold_mode,
-                    drone_lmd_value=drone_lmd_value,
-                    allow_immortal_cc_reuse=allow_immortal_cc_reuse,
-                )
-                max_b_drain = min(max_morale / t_b, (dorm_rec * init_ev.shift_a_hours) / t_b)
-                if reg_b.combined_max_drain > max_b_drain + 1e-6:
-                    continue
-                teams_b_feas = {
-                    k: [t for t in opts if t.max_drain <= max_b_drain + 1e-6]
-                    for k, opts in teams_b_base.items()
-                }
-                solved_b = _solve_milp_model(
-                    templates,
-                    teams_a_base,
-                    teams_b_feas,
-                    w_a=0.0,
-                    w_b=1.0,
-                    config=effective_config,
-                    gold_mode=gold_mode,
-                    forbidden_a=frozenset(op.char_id for ops in prod_a.values() for op in ops),
-                    solve_a=False,
-                    solve_b=True,
-                    time_limit_ms=2500,
-                )
-                prod_b = solved_b[1] if solved_b else {f["id"]: () for f in facilities_ordered}
-                used_all = set(used_a) | {op.char_id for ops in prod_b.values() for op in ops}
-                prod_b = _fill_partial_rooms(prod_b, facilities_ordered, owned_ops, used_all)
-                shift_b_full = _merge_regime_and_prod(reg_b, prod_b, effective_config)
-                ev = evaluate_full_two_shift_schedule(
-                    shift_a_full,
-                    shift_b_full,
-                    effective_config,
-                    gold_mode=gold_mode,
-                    drone_lmd_value=drone_lmd_value,
-                    allow_immortal_cc_reuse=allow_immortal_cc_reuse,
-                )
-                if ev.steady_state_feasible and (
-                    best_eval is None or ev.objective_per_hour > best_eval.objective_per_hour + 1e-6
-                ):
-                    best_eval = ev
+        tiers: dict[float, list[Any]] = {}
+        for k, pairs in rvars.items():
+            if tpl_by_key[k].representative["room_type"] != "TRADING":
                 continue
+            for tc, x in pairs:
+                dv_q = round(w_tr * tc.drone_lmd_per_drone - v_base, 2)
+                if dv_q > 0.01:
+                    tiers.setdefault(dv_q, []).append(x)
+        if tiers:
+            y_tiers: list[Any] = []
+            d_tiers: list[Any] = []
+            for t_idx, (dv_q, t_vars) in enumerate(sorted(tiers.items(), reverse=True)):
+                y_t = solver.NumVar(0.0, 1.0, f"{shift_tag}_dr_yu_{t_idx}")
+                d_t = solver.NumVar(0.0, d_max, f"{shift_tag}_dr_du_{t_idx}")
+                solver.Add(y_t <= solver.Sum(t_vars))
+                solver.Add(d_t <= d_max * y_t)
+                y_tiers.append(y_t)
+                d_tiers.append(d_t)
+                drone_val_terms.append((sw * dv_q) * d_t)
+            solver.Add(solver.Sum(y_tiers) <= 1.0)
+            solver.Add(solver.Sum(d_tiers) <= d_expr)
+        return lmd_terms, gold_prod_terms, gold_cons_terms, exp_terms, drone_val_terms
 
-            # cycle_avg mode: sweep attainable Shift A drain caps for this (reg_a, reg_b) pair
-            if mode == "greedy_shift_a":
-                solved_a = _solve_milp_model_stage2(
-                    templates,
-                    teams_a_base,
-                    teams_b_base,
-                    extras_a_base,
-                    extras_b_base,
-                    w_a=1.0,
-                    w_b=0.0,
-                    config=effective_config,
-                    gold_mode=gold_mode,
-                    solve_a=True,
-                    solve_b=False,
-                    time_limit_ms=2500,
-                )
-                prod_a = solved_a[0] if solved_a else {f["id"]: () for f in facilities_ordered}
-                used_a = set(prod_excluded) | {op.char_id for ops in prod_a.values() for op in ops}
-                prod_a = _fill_partial_rooms(prod_a, facilities_ordered, owned_ops, used_a)
-                shift_a_init = _merge_stage2_assignment(reg_a, prod_a, owned_ops, effective_config)
-                empty_b_full = _merge_stage2_assignment(
-                    reg_b, {f["id"]: () for f in facilities_ordered}, owned_ops, effective_config
-                )
-                init_ev = evaluate_full_two_shift_schedule(
-                    shift_a_init,
-                    empty_b_full,
-                    effective_config,
-                    gold_mode=gold_mode,
-                    drone_lmd_value=drone_lmd_value,
-                    allow_immortal_cc_reuse=allow_immortal_cc_reuse,
-                )
-                max_b_drain = min(max_morale / t_b, (dorm_rec * init_ev.shift_a_hours) / t_b)
-                if reg_b.combined_max_drain > max_b_drain + 1e-6:
-                    continue
-                teams_b_feas = {
-                    k: [t for t in opts if t.max_drain <= max_b_drain + 1e-6]
-                    for k, opts in teams_b_base.items()
-                }
-                solved_b = _solve_milp_model_stage2(
-                    templates,
-                    teams_a_base,
-                    teams_b_feas,
-                    extras_a_base,
-                    extras_b_base,
-                    w_a=0.0,
-                    w_b=1.0,
-                    config=effective_config,
-                    gold_mode=gold_mode,
-                    forbidden_a=frozenset(op.char_id for ops in prod_a.values() for op in ops),
-                    solve_a=False,
-                    solve_b=True,
-                    time_limit_ms=2500,
-                )
-                prod_b = solved_b[1] if solved_b else {f["id"]: () for f in facilities_ordered}
-                used_all = set(used_a) | {op.char_id for ops in prod_b.values() for op in ops}
-                prod_b = _fill_partial_rooms(prod_b, facilities_ordered, owned_ops, used_all)
+    # Balanced Gold mode: route shift drones across Gold Fac, EXP Fac, vanilla TP, and boosted TP tiers
+    alloc_vars: list[Any] = []
+    if has_gold_fac:
+        d_gold = solver.NumVar(0.0, d_max, f"{shift_tag}_dr_bg")
+        alloc_vars.append(d_gold)
+        gold_prod_terms.append((sw * gold_pd) * d_gold)
+    if exp_facs:
+        d_exp = solver.NumVar(0.0, d_max, f"{shift_tag}_dr_be")
+        alloc_vars.append(d_exp)
+        exp_terms.append((sw * exp_pd) * d_exp)
 
-                work_a_ops = [op for ops in prod_a.values() for op in ops] + list(reg_a.cc_ops) + list(reg_a.office_ops) + list(reg_a.reception_ops) + [op for ops in reg_a.power_assignments.values() for op in ops]
-                work_b_ops = [op for ops in prod_b.values() for op in ops] + list(reg_b.cc_ops) + list(reg_b.office_ops) + list(reg_b.reception_ops) + [op for ops in reg_b.power_assignments.values() for op in ops]
+    best_van_lmd_pd = 0.0
+    best_van_gold_pd = 0.0
+    for tp in tp_list:
+        tp_cfg = econ["trading_post_base"][str(int(tp["level"]))]
+        probs = tp_cfg["order_probs"]
+        hrs = tp_cfg["base_hours"]
+        e_lmd = sum(float(p) * int(b) * lmd_per_gold for b, p in probs.items())
+        e_gold = sum(float(p) * int(b) for b, p in probs.items())
+        e_hr = sum(float(p) * float(hrs[b]) for b, p in probs.items())
+        if e_hr > 0 and 0.05 * (e_lmd / e_hr) > best_van_lmd_pd:
+            best_van_lmd_pd = 0.05 * (e_lmd / e_hr)
+            best_van_gold_pd = 0.05 * (e_gold / e_hr)
+    if tp_list and best_van_lmd_pd > 0.0:
+        d_tp_base = solver.NumVar(0.0, d_max, f"{shift_tag}_dr_btp0")
+        alloc_vars.append(d_tp_base)
+        lmd_terms.append((sw * best_van_lmd_pd) * d_tp_base)
+        gold_cons_terms.append((sw * best_van_gold_pd) * d_tp_base)
 
-                shift_a_full = _merge_stage2_assignment(reg_a, prod_a, owned_ops, effective_config, preferred_dorm_fillers=work_b_ops)
-                shift_b_full = _merge_stage2_assignment(reg_b, prod_b, owned_ops, effective_config, preferred_dorm_fillers=work_a_ops)
-                ev = evaluate_full_two_shift_schedule(
-                    shift_a_full,
-                    shift_b_full,
-                    effective_config,
-                    gold_mode=gold_mode,
-                    drone_lmd_value=drone_lmd_value,
-                    allow_immortal_cc_reuse=allow_immortal_cc_reuse,
-                )
-                if ev.steady_state_feasible and (
-                    best_eval is None or ev.objective_per_hour > best_eval.objective_per_hour + 1e-6
-                ):
-                    best_eval = ev
-                continue
+    tp_tiers: dict[tuple[float, float], list[Any]] = {}
+    for k, pairs in rvars.items():
+        if tpl_by_key[k].representative["room_type"] != "TRADING":
+            continue
+        for tc, x in pairs:
+            lq = round(tc.drone_lmd_per_drone, 2)
+            gq = round(tc.drone_gold_per_drone, 4)
+            if lq > best_van_lmd_pd + 0.01:
+                tp_tiers.setdefault((lq, gq), []).append(x)
+    for t_idx, ((lq, gq), t_vars) in enumerate(sorted(tp_tiers.items(), reverse=True)):
+        d_t = solver.NumVar(0.0, d_max, f"{shift_tag}_dr_btp_{t_idx}")
+        solver.Add(d_t <= d_max * solver.Sum(t_vars))
+        alloc_vars.append(d_t)
+        lmd_terms.append((sw * lq) * d_t)
+        gold_cons_terms.append((sw * gq) * d_t)
 
-            raw_caps = sorted({
-                round(max(t.max_drain, reg_a.combined_max_drain), 2)
-                for opts in teams_a_base.values()
-                for t in opts
-                if max(t.max_drain, reg_a.combined_max_drain) > 0
-            })
-            min_prod_cap = max(
-                (min((round(t.max_drain, 2) for t in opts if t.max_drain > 0), default=0.90) for opts in teams_a_base.values()),
-                default=0.90,
-            )
-            min_viable_cap = max(min_prod_cap, round(reg_a.combined_max_drain, 2))
-            drain_caps = [d for d in raw_caps if d >= min_viable_cap - 1e-6]
-            if not drain_caps:
-                drain_caps = [max(min_viable_cap, 1.0)]
-
-            for d_cap in drain_caps:
-                t_a = max_morale / d_cap
-                w_a = t_a / (t_a + t_b)
-                w_b = t_b / (t_a + t_b)
-                max_b_drain = min(max_morale / t_b, (dorm_rec * t_a) / t_b)
-                if reg_b.combined_max_drain > max_b_drain + 1e-6:
-                    continue
-
-                teams_a_cap: dict[str, list[TeamCandidate]] = {}
-                teams_b_cap: dict[str, list[TeamCandidate]] = {}
-                feasible_cap = True
-                for tpl in templates:
-                    k = tpl.key
-                    opts_a = [t for t in teams_a_base[k] if t.max_drain <= d_cap + 1e-6]
-                    if abs(t_a - 24.0) > 0.5:
-                        opts_a = _reevaluate_teams_full(
-                            opts_a,
-                            tpl.representative,
-                            reg_a.tokens,
-                            effective_config,
-                            t_a,
-                            regime_elite_facs=reg_a.regime_elite_facs,
-                            regime_sui_facs=reg_a.regime_sui_facs,
-                        )
-                    opts_b = [t for t in teams_b_base[k] if t.max_drain <= max_b_drain + 1e-6]
-                    if len(opts_a) < tpl.required_count or len(opts_b) < tpl.required_count:
-                        feasible_cap = False
-                        break
-                    teams_a_cap[k] = opts_a
-                    teams_b_cap[k] = opts_b
-
-                if not feasible_cap:
-                    continue
-
-                solved = _solve_milp_model(
-                    templates,
-                    teams_a_cap,
-                    teams_b_cap,
-                    w_a=w_a,
-                    w_b=w_b,
-                    config=effective_config,
-                    gold_mode=gold_mode,
-                    solve_a=True,
-                    solve_b=True,
-                    time_limit_ms=2500,
-                )
-                if solved is None:
-                    continue
-
-                prod_a, prod_b = solved
-                used_a = set(prod_excluded) | {op.char_id for ops in prod_a.values() for op in ops}
-                prod_a = _fill_partial_rooms(prod_a, facilities_ordered, owned_ops, used_a)
-                used_all = set(used_a) | {op.char_id for ops in prod_b.values() for op in ops}
-                prod_b = _fill_partial_rooms(prod_b, facilities_ordered, owned_ops, used_all)
-
-                ev = evaluate_full_two_shift_schedule(
-                    _merge_regime_and_prod(reg_a, prod_a, effective_config),
-                    _merge_regime_and_prod(reg_b, prod_b, effective_config),
-                    effective_config,
-                    gold_mode=gold_mode,
-                    drone_lmd_value=drone_lmd_value,
-                    allow_immortal_cc_reuse=allow_immortal_cc_reuse,
-                )
-                if not ev.steady_state_feasible:
-                    continue
-                if best_eval is None or ev.objective_per_hour > best_eval.objective_per_hour + 1e-6:
-                    best_eval = ev
-
-    if best_eval is None:
-        empty = {f["id"]: () for f in facilities_ordered}
-        return evaluate_full_two_shift_schedule(
-            empty,
-            empty,
-            effective_config,
-            gold_mode=gold_mode,
-            drone_lmd_value=drone_lmd_value,
-            allow_immortal_cc_reuse=allow_immortal_cc_reuse,
-        )
-
-    return best_eval
+    if alloc_vars:
+        solver.Add(solver.Sum(alloc_vars) <= d_expr)
+    return lmd_terms, gold_prod_terms, gold_cons_terms, exp_terms, drone_val_terms
 
 
 # ---------------------------------------------------------------------------
@@ -2425,6 +2246,8 @@ def _evaluate_stage2_regime(
     dorm_dedicated: list[OwnedOperator],
     assumed_dorm_count: int,
     config: dict[str, Any],
+    duration_hours: float = 24.0,
+    op_start_morale: dict[str, float] | None = None,
 ) -> CCPowerRegime:
     facs = config["facilities"]
     cc_def = facs.get("control_center")
@@ -2453,7 +2276,12 @@ def _evaluate_stage2_regime(
         assignments[reception_def["id"]] = reception_ops
     assignments.update(temp_dorms)
 
-    base_ctx = build_full_base_context(assignments, config, duration_hours=24.0)
+    base_ctx = build_full_base_context(
+        assignments,
+        config,
+        duration_hours=duration_hours,
+        op_start_morale=op_start_morale,
+    )
     cc_max_drain = evaluate_control_center(cc_def, cc_ops, base_ctx, config).max_drain_per_hour if (cc_def and cc_ops) else 0.0
     power_max_drain = 0.0
     for p_def in facs.get("power_plants", []):
@@ -2461,7 +2289,7 @@ def _evaluate_stage2_regime(
         if p_ops:
             power_max_drain = max(
                 power_max_drain,
-                evaluate_power_plant(p_def, p_ops, base_ctx, config, duration_hours=24.0).max_drain_per_hour,
+                evaluate_power_plant(p_def, p_ops, base_ctx, config, duration_hours=duration_hours).max_drain_per_hour,
             )
     support_max_drain = 0.0
     if office_def and office_ops:
@@ -2472,7 +2300,7 @@ def _evaluate_stage2_regime(
     if reception_def and reception_ops:
         support_max_drain = max(
             support_max_drain,
-            evaluate_reception(reception_def, reception_ops, base_ctx, config, duration_hours=24.0).max_drain_per_hour,
+            evaluate_reception(reception_def, reception_ops, base_ctx, config, duration_hours=duration_hours).max_drain_per_hour,
         )
 
     num_pp = len(facs.get("power_plants", []))
@@ -2605,31 +2433,31 @@ def generate_stage2_regimes(
     has_sui_in_s1 = False
 
     for sr in s1_regs:
-        if sr.name.startswith("sui_wp"):
+        if sr.is_sui_wp:
             has_sui_in_s1 = True
             off_tag = "mulberry_wp" if "wp" in demand else ""
-        elif sr.name.startswith("minimal_clean"):
+        elif sr.is_clean_baseline:
             off_tag = ""
         else:
             off_tag = "whisperain_pi" if "pi" in demand else ""
         rec_prefs: tuple[str, ...] = ()
 
         inherited_specs.append((sr.name, sr.cc_ops, sr.power_assignments, off_tag, rec_prefs, bool(active_dorm_holders)))
-        if top_eun_sr is None and sr.name.startswith("automation_eunectes"):
+        if top_eun_sr is None and sr.is_eunectes_automation:
             top_eun_sr = sr
-        if top_karlan_sr is None and sr.name.startswith("karlan_"):
+        if top_karlan_sr is None and sr.is_karlan:
             top_karlan_sr = sr
 
     # Ensure WP (Mulberry + Sui) is always represented even if Stage 1 ranked sui_wp outside top 8
     if sui and not has_sui_in_s1 and "wp" in demand:
         base_global_cc = next(
-            (list(sr.cc_ops) for sr in s1_regs if sr.name.startswith(("global_babel", "global_no_babel"))),
+            (list(sr.cc_ops) for sr in s1_regs if sr.has_global_buff or sr.is_babel_drain),
             [],
         )
         specs.append(("wp_sui_mulberry", sui + base_global_cc, default_pwr, "mulberry_wp", (), bool(active_dorm_holders)))
     if sui and eunectes and "wp" in demand:
         base_global_cc = next(
-            (list(sr.cc_ops) for sr in s1_regs if sr.name.startswith(("global_babel", "global_no_babel"))),
+            (list(sr.cc_ops) for sr in s1_regs if sr.has_global_buff or sr.is_babel_drain),
             [],
         )
         specs.append(("wp_eunectes_mulberry", sui + eunectes + base_global_cc[:2], eun_pwr, "mulberry_wp", (), bool(active_dorm_holders)))
@@ -2647,7 +2475,7 @@ def generate_stage2_regimes(
         specs.append(("ave_mujica_passion", ave_mujica, default_pwr, pi_tag, (), bool(active_dorm_holders)))
 
     # Clean fallback
-    if not any(sr.name.startswith("minimal_clean") for sr in s1_regs):
+    if not any(sr.is_clean_baseline for sr in s1_regs):
         specs.append(("minimal_clean_support", [], default_pwr, "", (), len(active_dorm_holders) > 0))
 
     built: list[CCPowerRegime] = []
@@ -2742,26 +2570,26 @@ def generate_stage2_regimes(
     if max_regimes is None:
         return built
     chosen: list[CCPowerRegime] = []
-    chosen_names: set[str] = set()
-    for must_prefixes in (
-        ("r6_immortal",),
-        ("automation_eunectes",),
-        ("karlan_",),
-        ("wp_sui_mulberry", "sui_wp"),
-        ("sr_bassline",),
-        ("minimal_clean",),
+    chosen_ids: set[int] = set()
+    for pred in (
+        lambda r: r.is_immortal_cc,
+        lambda r: r.is_eunectes_automation,
+        lambda r: r.is_karlan,
+        lambda r: r.is_sui_wp,
+        lambda r: r.is_soundless_resonance,
+        lambda r: r.is_clean_baseline,
     ):
         for r in built:
-            if any(r.name.startswith(p) for p in must_prefixes) and r.name not in chosen_names:
+            if pred(r) and id(r) not in chosen_ids:
                 chosen.append(r)
-                chosen_names.add(r.name)
+                chosen_ids.add(id(r))
                 break
     for r in built:
         if len(chosen) >= max_regimes:
             break
-        if r.name not in chosen_names:
+        if id(r) not in chosen_ids:
             chosen.append(r)
-            chosen_names.add(r.name)
+            chosen_ids.add(id(r))
     return chosen[:max_regimes]
 
 
@@ -2803,6 +2631,7 @@ def _compute_stage2_team_extras(
     duration_hours: float,
     regime_elite_facs: int = 0,
     regime_sui_facs: int = 0,
+    cap_window_hours: float | None = None,
 ) -> dict[frozenset[str], Stage2TeamExtras]:
     """Compute exact Rosmontis<->Ebenholz and Mr. Nothing->WP cross-room deltas for kept teams."""
     if tokens.dorm_operators_count <= 0:
@@ -2857,7 +2686,9 @@ def _compute_stage2_team_extras(
                     avg_orders_queued=clean_ctx.avg_orders_queued,
                     tokens=tok_override,
                 )
-                return evaluate_factory(facility, combo, ctx_o, config, duration_hours=duration_hours)
+                return evaluate_factory(
+                    facility, combo, ctx_o, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+                )
 
             ros_gp = ros_gl = ros_exp = 0.0
             wp_gp = wp_gl = wp_exp = 0.0
@@ -2941,7 +2772,9 @@ def _compute_stage2_team_extras(
                     avg_orders_queued=clean_ctx.avg_orders_queued,
                     tokens=tok_plus,
                 )
-                ev_plus = evaluate_trading_post(facility, combo, ctx_plus, config, duration_hours=duration_hours)
+                ev_plus = evaluate_trading_post(
+                    facility, combo, ctx_plus, config, duration_hours=duration_hours, cap_window_hours=cap_window_hours
+                )
                 eben_lmd = max(0.0, ev_plus.lmd_per_hour - tc.lmd_per_hour)
                 eben_gc = max(0.0, ev_plus.gold_consumed_per_hour - tc.gold_cons_per_hour)
 
@@ -3291,9 +3124,9 @@ def _add_support_faction_terms(
     config: dict[str, Any],
     shift_hours: float,
     sw: float,
-    gold_mode: str,
     n_free_power_slots: int,
     w_drone: float = 0.05,
+    cap_window_hours: float | None = None,
 ) -> tuple[list[Any], list[Any], list[Any], list[Any], list[Any], list[Any]]:
     """Couple cross-room faction tags, Durin/Pozëmka/Tuye lines, Muelsyse Rhine, and Gladiia AH across rooms."""
     lmd_terms: list[Any] = []
@@ -3497,7 +3330,9 @@ def _add_support_faction_terms(
                 if not (has_mantra or has_tarax or has_poz_line or has_tuye_e2 or has_tuye_e0):
                     continue
                 local_ctx = _build_local_team_context(facility, tc.operators, clean_ctx)
-                ev0 = evaluate_trading_post(facility, tc.operators, local_ctx, config, duration_hours=shift_hours)
+                ev0 = evaluate_trading_post(
+                    facility, tc.operators, local_ctx, config, duration_hours=shift_hours, cap_window_hours=cap_window_hours
+                )
 
                 if has_mantra and s_elite is not None:
                     self_el = 1 if any(op.group_id == "elite" for op in tc.operators) else 0
@@ -3509,6 +3344,7 @@ def _add_support_faction_terms(
                             replace(local_ctx, num_elite_facilities=local_ctx.num_elite_facilities + 1),
                             config,
                             duration_hours=shift_hours,
+                            cap_window_hours=cap_window_hours,
                         )
                         dlmd = max(0.0, ev1.lmd_per_hour - ev0.lmd_per_hour)
                         dgc = max(0.0, ev1.gold_consumed_per_hour - ev0.gold_consumed_per_hour)
@@ -3518,7 +3354,7 @@ def _add_support_faction_terms(
                             solver.Add(z <= float(rem) * x)
                             other_el = s_elite - (float(self_el) * x if self_el else 0.0)
                             solver.Add(z <= other_el)
-                            if gold_mode == "balanced" and dgc > 1e-6 and elite_upper <= rem:
+                            if uses_balanced_gold(config) and dgc > 1e-6 and elite_upper <= rem:
                                 solver.Add(z >= other_el - float(elite_upper) * (1.0 - x))
                             lmd_terms.append((sw * dlmd) * z)
                             if dgc > 1e-6:
@@ -3534,6 +3370,7 @@ def _add_support_faction_terms(
                             replace(local_ctx, num_sui_facilities=local_ctx.num_sui_facilities + 1),
                             config,
                             duration_hours=shift_hours,
+                            cap_window_hours=cap_window_hours,
                         )
                         dlmd = max(0.0, ev1.lmd_per_hour - ev0.lmd_per_hour)
                         dgc = max(0.0, ev1.gold_consumed_per_hour - ev0.gold_consumed_per_hour)
@@ -3543,7 +3380,7 @@ def _add_support_faction_terms(
                             solver.Add(z <= float(rem) * x)
                             other_sui = s_sui - (float(self_sui) * x if self_sui else 0.0)
                             solver.Add(z <= other_sui)
-                            if gold_mode == "balanced" and dgc > 1e-6 and sui_upper <= rem:
+                            if uses_balanced_gold(config) and dgc > 1e-6 and sui_upper <= rem:
                                 solver.Add(z >= other_sui - float(sui_upper) * (1.0 - x))
                             lmd_terms.append((sw * dlmd) * z)
                             if dgc > 1e-6:
@@ -3567,6 +3404,7 @@ def _add_support_faction_terms(
                                 replace(local_ctx, total_gold_production_lines=local_ctx.total_gold_production_lines + 1),
                                 config,
                                 duration_hours=shift_hours,
+                                cap_window_hours=cap_window_hours,
                             )
                             ev_p2 = evaluate_trading_post(
                                 facility,
@@ -3574,6 +3412,7 @@ def _add_support_faction_terms(
                                 replace(local_ctx, total_gold_production_lines=local_ctx.total_gold_production_lines + 2),
                                 config,
                                 duration_hours=shift_hours,
+                                cap_window_hours=cap_window_hours,
                             )
                             if has_tuye_e2:
                                 # When local_lines is odd, +1 crosses even threshold (+20%); when even, +1 gives +5%
@@ -3603,6 +3442,7 @@ def _add_support_faction_terms(
                                     replace(local_ctx, total_gold_production_lines=local_ctx.total_gold_production_lines + 4),
                                     config,
                                     duration_hours=shift_hours,
+                                    cap_window_hours=cap_window_hours,
                                 )
                                 dlmd_poz1 = max(0.0, ev_p1.lmd_per_hour - ev0.lmd_per_hour)
                                 dgc_poz1 = max(0.0, ev_p1.gold_consumed_per_hour - ev0.gold_consumed_per_hour)
@@ -3638,6 +3478,7 @@ def _add_support_faction_terms(
                                 replace(local_ctx, total_gold_production_lines=local_ctx.total_gold_production_lines + 2),
                                 config,
                                 duration_hours=shift_hours,
+                                cap_window_hours=cap_window_hours,
                             )
                             dlmd_step = max(0.0, ev_p2.lmd_per_hour - ev0.lmd_per_hour)
                             dgc_step = max(0.0, ev_p2.gold_consumed_per_hour - ev0.gold_consumed_per_hour)
@@ -3656,6 +3497,7 @@ def _add_support_faction_terms(
                                 replace(local_ctx, total_gold_production_lines=local_ctx.total_gold_production_lines + 4),
                                 config,
                                 duration_hours=shift_hours,
+                                cap_window_hours=cap_window_hours,
                             )
                             dlmd_step = max(0.0, ev_p4.lmd_per_hour - ev0.lmd_per_hour)
                             dgc_step = max(0.0, ev_p4.gold_consumed_per_hour - ev0.gold_consumed_per_hour)
@@ -3684,13 +3526,20 @@ def _add_support_faction_terms(
                 if not (has_bs_sk or has_rh_sk or has_bot_sk or c_ah > 0):
                     continue
                 local_ctx = _build_local_team_context(facility, tc.operators, clean_ctx)
-                ev0 = evaluate_factory(facility, tc.operators, local_ctx, config, duration_hours=shift_hours)
+                ev0 = evaluate_factory(
+                    facility, tc.operators, local_ctx, config, duration_hours=shift_hours, cap_window_hours=cap_window_hours
+                )
                 if has_bot_sk and s_bot is not None and not has_zero_others:
                     rem_bots = max(0, len(config["facilities"].get("power_plants", [])) - local_ctx.tokens.power_operation_platforms)
                     if rem_bots > 0:
                         tok1 = replace(local_ctx.tokens, power_operation_platforms=local_ctx.tokens.power_operation_platforms + 1)
                         ev1 = evaluate_factory(
-                            facility, tc.operators, replace(local_ctx, tokens=tok1), config, duration_hours=shift_hours
+                            facility,
+                            tc.operators,
+                            replace(local_ctx, tokens=tok1),
+                            config,
+                            duration_hours=shift_hours,
+                            cap_window_hours=cap_window_hours,
                         )
                         d_gp = max(0.0, ev1.gold_produced_per_hour - ev0.gold_produced_per_hour)
                         d_gl = max(0.0, ev1.gold_lmd_equiv_per_hour - ev0.gold_lmd_equiv_per_hour)
@@ -3709,7 +3558,12 @@ def _add_support_faction_terms(
                     if rem_bs > 0:
                         tok1 = replace(local_ctx.tokens, blacksteel_in_base=local_ctx.tokens.blacksteel_in_base + 1)
                         ev1 = evaluate_factory(
-                            facility, tc.operators, replace(local_ctx, tokens=tok1), config, duration_hours=shift_hours
+                            facility,
+                            tc.operators,
+                            replace(local_ctx, tokens=tok1),
+                            config,
+                            duration_hours=shift_hours,
+                            cap_window_hours=cap_window_hours,
                         )
                         d_gp = max(0.0, ev1.gold_produced_per_hour - ev0.gold_produced_per_hour)
                         d_gl = max(0.0, ev1.gold_lmd_equiv_per_hour - ev0.gold_lmd_equiv_per_hour)
@@ -3728,7 +3582,12 @@ def _add_support_faction_terms(
                     if rem_rh > 0:
                         tok1 = replace(local_ctx.tokens, rhine_in_base=local_ctx.tokens.rhine_in_base + 1)
                         ev1 = evaluate_factory(
-                            facility, tc.operators, replace(local_ctx, tokens=tok1), config, duration_hours=shift_hours
+                            facility,
+                            tc.operators,
+                            replace(local_ctx, tokens=tok1),
+                            config,
+                            duration_hours=shift_hours,
+                            cap_window_hours=cap_window_hours,
                         )
                         d_gp = max(0.0, ev1.gold_produced_per_hour - ev0.gold_produced_per_hour)
                         d_gl = max(0.0, ev1.gold_lmd_equiv_per_hour - ev0.gold_lmd_equiv_per_hour)
@@ -3748,7 +3607,12 @@ def _add_support_faction_terms(
                     if rem_other_ah > 0:
                         tok1 = replace(local_ctx.tokens, abyssal_in_facs=c_ah + 1)
                         ev1 = evaluate_factory(
-                            facility, tc.operators, replace(local_ctx, tokens=tok1), config, duration_hours=shift_hours
+                            facility,
+                            tc.operators,
+                            replace(local_ctx, tokens=tok1),
+                            config,
+                            duration_hours=shift_hours,
+                            cap_window_hours=cap_window_hours,
                         )
                         d_gp = max(0.0, ev1.gold_produced_per_hour - ev0.gold_produced_per_hour)
                         d_gl = max(0.0, ev1.gold_lmd_equiv_per_hour - ev0.gold_lmd_equiv_per_hour)
@@ -3779,11 +3643,8 @@ def _strip_unlocked_support(
     power_list = facs.get("power_plants", [])
     has_wild_mane = any(op.name == "Wild Mane" for op in owned_ops)
     is_eff_pp_boosted = reg.tokens.effective_power_plants > len(power_list)
-    has_pudding_in_cc = any(
-        parse_control_skill(sk).special_tag == "pudding_overclock"
-        for op in reg.cc_ops
-        for sk in op.skills_for_room("CONTROL")
-    )
+    has_pudding_in_cc = reg.is_pudding_overclock
+    is_robot_cc = reg.is_eunectes_automation or has_pudding_in_cc
 
     locked_off = tuple(
         op
@@ -3814,15 +3675,7 @@ def _strip_unlocked_support(
                 op.name in OPERATION_PLATFORM_NAMES
                 and (
                     (has_pudding_in_cc and reg.tokens.power_operation_platforms >= 2)
-                    or (
-                        is_eff_pp_boosted
-                        and reg.name.startswith((
-                            "automation_eunectes",
-                            "wp_eunectes",
-                            "sr_bassline_eunectes",
-                            "automation_pudding",
-                        ))
-                    )
+                    or (is_eff_pp_boosted and is_robot_cc)
                 )
             ):
                 kept.append(op)
@@ -3850,7 +3703,6 @@ def _solve_milp_model_stage2(
     w_a: float,
     w_b: float,
     config: dict[str, Any],
-    gold_mode: str,
     forbidden_a: frozenset[str] = frozenset(),
     solve_a: bool = True,
     solve_b: bool = True,
@@ -3888,7 +3740,6 @@ def _solve_milp_model_stage2(
             w_a=w_a,
             w_b=w_b,
             config=config,
-            gold_mode=gold_mode,
             forbidden_a=forbidden_a,
             solve_a=solve_a,
             solve_b=solve_b,
@@ -3912,7 +3763,7 @@ def _solve_milp_model_stage2(
         float,
     ] | None:
         solver = _create_milp_solver()
-        pass_limit_ms = max(10000, time_limit_ms // 2) if (gold_mode == "balanced" and solve_a and solve_b) else time_limit_ms
+        pass_limit_ms = max(10000, time_limit_ms // 2) if (uses_balanced_gold(config) and solve_a and solve_b) else time_limit_ms
         solver.SetTimeLimit(pass_limit_ms)
 
         vars_a: dict[str, list[tuple[TeamCandidate, Any]]] = {}
@@ -4018,6 +3869,7 @@ def _solve_milp_model_stage2(
         gold_cons_terms: list[Any] = []
         exp_terms: list[Any] = []
         sec_terms: list[Any] = []
+        drone_val_terms: list[Any] = []
         w_drone = drone_lmd_value if drone_lmd_value > 0 else 0.05
         w_office = 0.005
         w_rec = 0.005
@@ -4041,8 +3893,18 @@ def _solve_milp_model_stage2(
                     if t.exp_per_hour > 0:
                         exp_terms.append((sw * t.exp_per_hour) * v)
 
-            for pc, vp in pv:
-                sec_terms.append((sw * w_drone * pc.drone_delta) * vp)
+            if drone_lmd_value > 0.0 and reg_t is not None:
+                dl_t, dgp_t, dgc_t, de_t, dv_t = _add_milp_drone_valuation_terms(
+                    solver, shift_tag, rvars, tpl_by_key, pv, reg_t, config, sw, drone_lmd_value
+                )
+                lmd_terms.extend(dl_t)
+                gold_prod_terms.extend(dgp_t)
+                gold_cons_terms.extend(dgc_t)
+                exp_terms.extend(de_t)
+                drone_val_terms.extend(dv_t)
+            else:
+                for pc, vp in pv:
+                    sec_terms.append((sw * w_drone * pc.drone_delta) * vp)
             for oc, vo in ov:
                 sec_terms.append((sw * (w_office * oc.contact_speed_pct + w_rec * oc.office_clue_speed_pct + 0.0005)) * vo)
             for rc, vr in rv:
@@ -4093,9 +3955,9 @@ def _solve_milp_model_stage2(
                     config=config,
                     shift_hours=dur_t,
                     sw=sw,
-                    gold_mode=gold_mode,
                     n_free_power_slots=len(fp_slots) if fp_slots else 0,
                     w_drone=w_drone,
+                    cap_window_hours=min(dur_t, 12.0),
                 )
                 lmd_terms.extend(sf_lmd)
                 gold_prod_terms.extend(sf_gp)
@@ -4116,8 +3978,9 @@ def _solve_milp_model_stage2(
         g_cons_expr = solver.Sum(gold_cons_terms) if gold_cons_terms else 0.0
         exp_expr = solver.Sum(exp_terms) if exp_terms else 0.0
         sec_expr = solver.Sum(sec_terms) if sec_terms else 0.0
+        drone_val_expr = solver.Sum(drone_val_terms) if drone_val_terms else 0.0
 
-        if gold_mode == "balanced" and solve_a and solve_b:
+        if uses_balanced_gold(config):
             eff_lmd = solver.NumVar(0.0, 50_000.0, "eff_lmd")
             solver.Add(eff_lmd <= lmd_expr)
             ratio = ratio_override if ratio_override is not None else lmd_per_gold
@@ -4125,15 +3988,23 @@ def _solve_milp_model_stage2(
 
             surplus_gold = solver.NumVar(0.0, 500.0, "surplus_gold")
             has_surplus = solver.BoolVar("has_surplus")
-            big_m = 200.0
+            big_m = 25.0
             solver.Add(surplus_gold <= g_prod_expr - g_cons_expr + big_m * (1.0 - has_surplus))
             solver.Add(surplus_gold <= big_m * has_surplus)
 
             solver.Maximize(
-                w_gold * (eff_lmd + 0.05 * lmd_per_gold * surplus_gold) + w_exp * exp_expr + sec_expr
+                w_gold
+                * (
+                    (1.0 - EXCESS_TP_LMD_TIEBREAK) * eff_lmd
+                    + EXCESS_TP_LMD_TIEBREAK * lmd_expr
+                    + 0.05 * lmd_per_gold * surplus_gold
+                )
+                + w_exp * exp_expr
+                + drone_val_expr
+                + sec_expr
             )
         else:
-            solver.Maximize(w_tr * lmd_expr + w_gold * g_lmd_eq_expr + w_exp * exp_expr + sec_expr)
+            solver.Maximize(w_tr * lmd_expr + w_gold * g_lmd_eq_expr + w_exp * exp_expr + drone_val_expr + sec_expr)
 
         status = solver.Solve()
         if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
@@ -4178,17 +4049,42 @@ def _solve_milp_model_stage2(
         lmd_val = float(lmd_expr.solution_value()) if hasattr(lmd_expr, "solution_value") else float(lmd_expr)
         gp_val = float(g_prod_expr.solution_value()) if hasattr(g_prod_expr, "solution_value") else float(g_prod_expr)
         gc_val = float(g_cons_expr.solution_value()) if hasattr(g_cons_expr, "solution_value") else float(g_cons_expr)
-        return out_a, out_b, sup_a, sup_b, lmd_val, gp_val, gc_val
+        exp_val = float(exp_expr.solution_value()) if hasattr(exp_expr, "solution_value") else float(exp_expr)
+        dv_val = float(drone_val_expr.solution_value()) if hasattr(drone_val_expr, "solution_value") else float(drone_val_expr)
+        sec_val = float(sec_expr.solution_value()) if hasattr(sec_expr, "solution_value") else float(sec_expr)
+        return out_a, out_b, sup_a, sup_b, lmd_val, gp_val, gc_val, exp_val, dv_val + sec_val
+
+    weights_outer = config["economics"]["weights"]
+    w_gold_outer = float(weights_outer["factory_gold_lmd_equiv"])
+    w_exp_outer = float(weights_outer["factory_exp"])
+    lmd_per_gold_outer = float(config["economics"]["lmd_per_gold_bar"])
+
+    def _true_bal_score(lmd_v: float, gp_v: float, gc_v: float, exp_v: float, extra_v: float) -> float:
+        eff = lmd_v if (gc_v <= gp_v + 1e-9 or gc_v <= 1e-9) else lmd_v * (gp_v / gc_v)
+        excess = max(0.0, lmd_v - eff)
+        surp = max(0.0, gp_v - gc_v)
+        return (
+            w_gold_outer * (eff + EXCESS_TP_LMD_TIEBREAK * excess + 0.05 * lmd_per_gold_outer * surp)
+            + w_exp_outer * exp_v
+            + extra_v
+        )
 
     res = _build_and_solve(ratio_override=None)
     if res is None:
         return None
-    out_a, out_b, sup_a, sup_b, lmd_val, gp_val, gc_val = res
+    out_a, out_b, sup_a, sup_b, lmd_val, gp_val, gc_val, exp_val, extra_val = res
 
-    if gold_mode == "balanced" and solve_a and solve_b and gc_val > gp_val + 1e-6 and gc_val > 1e-6:
+    if (
+        uses_balanced_gold(config)
+        and gc_val > 1e-6
+        and abs((lmd_val / gc_val) - lmd_per_gold_outer) > 1e-3
+    ):
         res2 = _build_and_solve(ratio_override=lmd_val / gc_val)
         if res2 is not None:
-            out_a, out_b, sup_a, sup_b = res2[0], res2[1], res2[2], res2[3]
+            sc1 = _true_bal_score(lmd_val, gp_val, gc_val, exp_val, extra_val)
+            sc2 = _true_bal_score(res2[4], res2[5], res2[6], res2[7], res2[8])
+            if sc2 >= sc1 - 1e-6:
+                out_a, out_b, sup_a, sup_b = res2[0], res2[1], res2[2], res2[3]
 
     if return_support:
         return out_a, out_b, sup_a, sup_b
@@ -4232,91 +4128,6 @@ def _merge_stage2_assignment(
         packed_dorms = _pack_dormitories(dorm_list, dedicated, fillers)
         out.update(packed_dorms)
     return out
-
-
-def optimize_full_shift_stage2(
-    owned_ops: list[OwnedOperator],
-    config: dict[str, Any],
-    duration_hours: float = 24.0,
-    gold_mode: str = "uncapped",
-    focus: str = "parity",
-    drone_lmd_value: float = 0.0,
-    max_regimes: int | None = None,
-) -> FullShiftEvaluation:
-    """Optimize a single shift across CC, Power, Office, Reception, Dormitories, TP, and Factories."""
-    if gold_mode not in ("uncapped", "balanced"):
-        raise ValueError(f"Unknown gold_mode '{gold_mode}'. Use 'uncapped' or 'balanced'.")
-    effective_config = apply_focus_weights(config, focus)
-    weights = effective_config["economics"]["weights"]
-    facilities = list(effective_config["facilities"]["trading_posts"]) + list(
-        effective_config["facilities"]["factories"]
-    )
-    facilities_ordered = sorted(
-        facilities,
-        key=lambda f: (-_fac_priority_weight(f, weights), -int(f["max_operators"]), -int(f["level"]), f["id"]),
-    )
-    templates = _group_room_templates(facilities_ordered)
-    syn_flags = _collect_stage1_syn_flags(owned_ops)
-    regimes = generate_stage2_regimes(owned_ops, effective_config, max_regimes=max_regimes)
-
-    best_eval: FullShiftEvaluation | None = None
-    best_score = -1.0
-
-    for reg in regimes:
-        teams_by_tpl = {
-            tpl.key: generate_room_teams_full(
-                owned_ops,
-                tpl.representative,
-                reg.tokens,
-                effective_config,
-                syn_flags,
-                excluded_ids=reg.reserved_ids,
-                duration_hours=duration_hours,
-                max_teams=120,
-                regime_elite_facs=reg.regime_elite_facs,
-                regime_sui_facs=reg.regime_sui_facs,
-            )
-            for tpl in templates
-        }
-        extras_by_tpl = {
-            tpl.key: _compute_stage2_team_extras(
-                teams_by_tpl[tpl.key],
-                tpl.representative,
-                reg.tokens,
-                effective_config,
-                duration_hours=duration_hours,
-                regime_elite_facs=reg.regime_elite_facs,
-                regime_sui_facs=reg.regime_sui_facs,
-            )
-            for tpl in templates
-        }
-        solved = _solve_milp_model_stage2(
-            templates,
-            teams_by_tpl,
-            teams_by_tpl,
-            extras_by_tpl,
-            extras_by_tpl,
-            w_a=1.0,
-            w_b=0.0,
-            config=effective_config,
-            gold_mode=gold_mode,
-            solve_a=True,
-            solve_b=False,
-            time_limit_ms=2500,
-        )
-        prod_assign = solved[0] if solved else {f["id"]: () for f in facilities_ordered}
-        used = set(reg.reserved_ids) | {op.char_id for ops in prod_assign.values() for op in ops}
-        prod_assign = _fill_partial_rooms(prod_assign, facilities_ordered, owned_ops, used)
-        full_assign = _merge_stage2_assignment(reg, prod_assign, owned_ops, effective_config)
-        ev = evaluate_full_shift(full_assign, effective_config, duration_hours=duration_hours)
-        sc = _single_shift_score(ev, effective_config, gold_mode, drone_lmd_value)
-        if best_eval is None or sc > best_score + 1e-6:
-            best_eval = ev
-            best_score = sc
-
-    if best_eval is None:
-        return evaluate_full_shift({}, effective_config, duration_hours=duration_hours)
-    return best_eval
 
 
 def _build_shift_b_stage2_regimes(
@@ -4429,7 +4240,6 @@ def _refine_two_shift_support(
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     *,
-    gold_mode: str,
     drone_lmd_value: float,
     allow_immortal_cc_reuse: bool,
 ) -> FullTwoShiftEvaluation:
@@ -4448,7 +4258,6 @@ def _refine_two_shift_support(
         cur_a,
         cur_b,
         config,
-        gold_mode=gold_mode,
         drone_lmd_value=drone_lmd_value,
         allow_immortal_cc_reuse=allow_immortal_cc_reuse,
     )
@@ -4505,7 +4314,6 @@ def _refine_two_shift_support(
                         trial_map if is_a else cur_a,
                         cur_b if is_a else trial_map,
                         config,
-                        gold_mode=gold_mode,
                         drone_lmd_value=drone_lmd_value,
                         allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                     )
@@ -4531,7 +4339,6 @@ def _refine_two_shift_support(
                     trial_map if is_a else cur_a,
                     cur_b if is_a else trial_map,
                     config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 )
@@ -4574,7 +4381,6 @@ def _refine_two_shift_support(
                     trial_map if is_a else cur_a,
                     cur_b if is_a else trial_map,
                     config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 )
@@ -4589,17 +4395,15 @@ def optimize_two_shifts_stage2(
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     mode: str = "cycle_avg",
-    gold_mode: str = "uncapped",
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
     allow_immortal_cc_reuse: bool = True,
     max_regimes: int | None = None,
+    eval_cache: dict[tuple[Any, ...], TeamCandidate] | None = None,
 ) -> FullTwoShiftEvaluation:
     """Jointly optimize two rotating shifts across CC, Power, Office, Reception, Dorms, TP, and Factories."""
     if mode not in ("cycle_avg", "greedy_shift_a"):
         raise ValueError(f"Unknown mode '{mode}'. Use 'cycle_avg' or 'greedy_shift_a'.")
-    if gold_mode not in ("uncapped", "balanced"):
-        raise ValueError(f"Unknown gold_mode '{gold_mode}'. Use 'uncapped' or 'balanced'.")
 
     effective_config = apply_focus_weights(config, focus)
     weights = effective_config["economics"]["weights"]
@@ -4611,7 +4415,7 @@ def optimize_two_shifts_stage2(
         key=lambda f: (-_fac_priority_weight(f, weights), -int(f["max_operators"]), -int(f["level"]), f["id"]),
     )
     templates = _group_room_templates(facilities_ordered)
-    syn_flags = _collect_stage1_syn_flags(owned_ops)
+    syn_flags = collect_roster_partner_requirements(owned_ops)
     demand = _owned_token_demand(owned_ops)
     facs_cfg = effective_config["facilities"]
     power_list_cfg = facs_cfg.get("power_plants", [])
@@ -4623,6 +4427,8 @@ def optimize_two_shifts_stage2(
     t_b = max_morale / dorm_rec
 
     # Phase 1: score all distinct full-base CC+Power archetypes via 24h MILP and shortlist top 4 (+ immortal R6)
+    if eval_cache is None:
+        eval_cache = {}
     regimes_a = generate_stage2_regimes(owned_ops, effective_config, max_regimes=max_regimes)
     scored_regimes: list[tuple[float, CCPowerRegime]] = []
     for reg in regimes_a:
@@ -4638,6 +4444,8 @@ def optimize_two_shifts_stage2(
                 max_teams=90,
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
+                cap_window_hours=12.0,
+                eval_cache=eval_cache,
             )
             for tpl in templates
         }
@@ -4650,6 +4458,7 @@ def optimize_two_shifts_stage2(
                 duration_hours=24.0,
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
+                cap_window_hours=12.0,
             )
             for tpl in templates
         }
@@ -4662,7 +4471,6 @@ def optimize_two_shifts_stage2(
             w_a=1.0,
             w_b=0.0,
             config=effective_config,
-            gold_mode=gold_mode,
             solve_a=True,
             solve_b=False,
             time_limit_ms=8000,
@@ -4670,11 +4478,16 @@ def optimize_two_shifts_stage2(
         prod_a = solved[0] if solved else {f["id"]: () for f in facilities_ordered}
         used = set(reg.reserved_ids) | {op.char_id for ops in prod_a.values() for op in ops}
         prod_a = _fill_partial_rooms(prod_a, facilities_ordered, owned_ops, used)
-        ev_fast = evaluate_full_shift(_merge_stage2_assignment(reg, prod_a, owned_ops, effective_config), effective_config, 24.0)
+        ev_fast = evaluate_full_shift(
+            _merge_stage2_assignment(reg, prod_a, owned_ops, effective_config),
+            effective_config,
+            24.0,
+            cap_window_hours=12.0,
+        )
         d_est = max(ev_fast.max_production_drain_per_hour, reg.combined_max_drain, 0.25)
         t_a_est = max_morale / d_est
         w_a_est = t_a_est / (t_a_est + t_b)
-        rank_sc = _single_shift_score(ev_fast, effective_config, gold_mode, drone_lmd_value) * (0.5 + 0.5 * w_a_est)
+        rank_sc = _single_shift_score(ev_fast, effective_config, drone_lmd_value) * (0.5 + 0.5 * w_a_est)
         scored_regimes.append((rank_sc, reg))
 
     scored_regimes.sort(key=lambda x: -x[0])
@@ -4686,10 +4499,11 @@ def optimize_two_shifts_stage2(
         shortlist.append(r)
         shortlist_names.add(r.name)
     if allow_immortal_cc_reuse:
+        shortlist_ids = {id(r) for r in shortlist}
         for _sc, r in scored_regimes:
-            if r.name.startswith("r6_immortal") and r.name not in shortlist_names:
+            if r.is_immortal_cc and id(r) not in shortlist_ids:
                 shortlist.append(r)
-                shortlist_names.add(r.name)
+                shortlist_ids.add(id(r))
                 break
 
     # Phase 2: joint two-shift MILP across shortlisted regimes
@@ -4723,6 +4537,8 @@ def optimize_two_shifts_stage2(
                         max_teams=90,
                         regime_elite_facs=rb.regime_elite_facs,
                         regime_sui_facs=rb.regime_sui_facs,
+                        cap_window_hours=min(t_b, 12.0),
+                        eval_cache=eval_cache,
                     )
                     for tpl in templates
                 }
@@ -4735,6 +4551,7 @@ def optimize_two_shifts_stage2(
                         duration_hours=t_b,
                         regime_elite_facs=rb.regime_elite_facs,
                         regime_sui_facs=rb.regime_sui_facs,
+                        cap_window_hours=min(t_b, 12.0),
                     )
                     for tpl in templates
                 }
@@ -4747,7 +4564,6 @@ def optimize_two_shifts_stage2(
                     w_a=1.0,
                     w_b=0.0,
                     config=effective_config,
-                    gold_mode=gold_mode,
                     solve_a=True,
                     solve_b=False,
                     time_limit_ms=4000,
@@ -4759,8 +4575,9 @@ def optimize_two_shifts_stage2(
                     _merge_stage2_assignment(rb, prod_b_fast, owned_ops, effective_config),
                     effective_config,
                     t_b,
+                    cap_window_hours=min(t_b, 12.0),
                 )
-                sc_b = _single_shift_score(ev_b_fast, effective_config, gold_mode, drone_lmd_value)
+                sc_b = _single_shift_score(ev_b_fast, effective_config, drone_lmd_value)
                 scored_b.append((sc_b, rb))
 
             scored_b.sort(key=lambda x: -x[0])
@@ -4801,6 +4618,8 @@ def optimize_two_shifts_stage2(
                     max_teams=140,
                     regime_elite_facs=reg_a_work.regime_elite_facs,
                     regime_sui_facs=reg_a_work.regime_sui_facs,
+                    cap_window_hours=12.0,
+                    eval_cache=eval_cache,
                 )
                 for tpl in templates
             }
@@ -4816,6 +4635,8 @@ def optimize_two_shifts_stage2(
                     max_teams=140,
                     regime_elite_facs=reg_b_work.regime_elite_facs,
                     regime_sui_facs=reg_b_work.regime_sui_facs,
+                    cap_window_hours=min(t_b, 12.0),
+                    eval_cache=eval_cache,
                 )
                 for tpl in templates
             }
@@ -4828,6 +4649,7 @@ def optimize_two_shifts_stage2(
                     duration_hours=24.0,
                     regime_elite_facs=reg_a_work.regime_elite_facs,
                     regime_sui_facs=reg_a_work.regime_sui_facs,
+                    cap_window_hours=12.0,
                 )
                 for tpl in templates
             }
@@ -4840,6 +4662,7 @@ def optimize_two_shifts_stage2(
                     duration_hours=t_b,
                     regime_elite_facs=reg_b_work.regime_elite_facs,
                     regime_sui_facs=reg_b_work.regime_sui_facs,
+                    cap_window_hours=min(t_b, 12.0),
                 )
                 for tpl in templates
             }
@@ -4889,7 +4712,6 @@ def optimize_two_shifts_stage2(
                     w_a=1.0,
                     w_b=0.0,
                     config=effective_config,
-                    gold_mode=gold_mode,
                     solve_a=True,
                     solve_b=False,
                     time_limit_ms=2500,
@@ -4920,7 +4742,6 @@ def optimize_two_shifts_stage2(
                     shift_a_init,
                     empty_b_full,
                     effective_config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 )
@@ -4944,7 +4765,6 @@ def optimize_two_shifts_stage2(
                     w_a=0.0,
                     w_b=1.0,
                     config=effective_config,
-                    gold_mode=gold_mode,
                     forbidden_a=forbid_b,
                     solve_a=False,
                     solve_b=True,
@@ -4994,7 +4814,6 @@ def optimize_two_shifts_stage2(
                     shift_a_full,
                     shift_b_full,
                     effective_config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 )
@@ -5007,7 +4826,6 @@ def optimize_two_shifts_stage2(
                     reg_b_work,
                     owned_ops,
                     effective_config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 )
@@ -5042,7 +4860,8 @@ def optimize_two_shifts_stage2(
                 for tpl in templates:
                     k = tpl.key
                     opts_a = [t for t in teams_a_base[k] if t.max_drain <= d_cap + 1e-6]
-                    if abs(t_a - 24.0) > 0.5:
+                    cap_a = min(t_a, 12.0)
+                    if abs(t_a - 24.0) > 0.5 or abs(cap_a - 12.0) > 1e-6:
                         opts_a = _reevaluate_teams_full(
                             opts_a,
                             tpl.representative,
@@ -5051,6 +4870,8 @@ def optimize_two_shifts_stage2(
                             t_a,
                             regime_elite_facs=reg_a_work.regime_elite_facs,
                             regime_sui_facs=reg_a_work.regime_sui_facs,
+                            cap_window_hours=cap_a,
+                            force_all=(abs(cap_a - 12.0) > 1e-6),
                         )
                     opts_b = [t for t in teams_b_base[k] if t.max_drain <= max_b_drain + 1e-6]
                     if len(opts_a) < tpl.required_count or len(opts_b) < tpl.required_count:
@@ -5078,7 +4899,6 @@ def optimize_two_shifts_stage2(
                     w_a=w_a,
                     w_b=w_b,
                     config=effective_config,
-                    gold_mode=gold_mode,
                     solve_a=True,
                     solve_b=True,
                     time_limit_ms=30000,
@@ -5136,7 +4956,6 @@ def optimize_two_shifts_stage2(
                     shift_a_full,
                     shift_b_full,
                     effective_config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 )
@@ -5149,7 +4968,6 @@ def optimize_two_shifts_stage2(
                     reg_b_work,
                     owned_ops,
                     effective_config,
-                    gold_mode=gold_mode,
                     drone_lmd_value=drone_lmd_value,
                     allow_immortal_cc_reuse=allow_immortal_cc_reuse,
                 )
@@ -5162,7 +4980,6 @@ def optimize_two_shifts_stage2(
             empty,
             empty,
             effective_config,
-            gold_mode=gold_mode,
             drone_lmd_value=drone_lmd_value,
             allow_immortal_cc_reuse=allow_immortal_cc_reuse,
         )

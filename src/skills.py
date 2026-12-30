@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from src.roster import ActiveSkill
@@ -332,6 +332,7 @@ class BaseTokens:
     full_base_active: bool = False
     gladiia_cc_active: bool = False
     gladiia_cc_rate: float = 0.0
+    has_chongyue_solitary: bool = False
     fiammetta_in_dorm: bool = False
     ebenholz_converts_pi: bool = False
     logos_in_training: bool = False
@@ -949,3 +950,187 @@ def time_avg_jaye_e0_bonus(
         elapsed += chunk
         k += 1
     return weighted / duration_hours
+
+
+@dataclass(frozen=True)
+class PartnerSynergyRule:
+    """Declarative dependency mapping partner-triggering buff IDs to preserved operators/factions."""
+
+    trigger_buff_ids: frozenset[str]
+    room_types: frozenset[str]
+    products: frozenset[str] = frozenset()
+    partner_names: frozenset[str] = frozenset()
+    group_id: str = ""
+    nation_id: str = ""
+    team_id: str = ""
+    require_room_skill: bool = False
+    exclude_alters: bool = False
+    ranking_bonus: float = 0.0
+
+    def matches(self, op: Any, room_type: str, product: str) -> bool:
+        if room_type not in self.room_types:
+            return False
+        if self.products and product not in self.products:
+            return False
+        if self.exclude_alters and is_alter_operator(op.char_id):
+            return False
+        if self.require_room_skill and not op.skills_for_room(room_type):
+            return False
+        return (
+            (bool(self.partner_names) and op.name in self.partner_names)
+            or (bool(self.group_id) and op.group_id == self.group_id)
+            or (bool(self.nation_id) and op.nation_id == self.nation_id)
+            or (bool(self.team_id) and op.team_id == self.team_id)
+        )
+
+
+PARTNER_SYNERGY_RULES: tuple[PartnerSynergyRule, ...] = (
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"trade_ord_limit&cost_P[010]", "trade_ord_spd&multiPar[100]"}),
+        room_types=frozenset({"TRADING"}),
+        partner_names=frozenset({"Exusiai", "Exusiai the New Covenant"}),
+        ranking_bonus=30.0,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"trade_ord_limit&cost_P[000]", "trade_ord_limit&cost_P[001]"}),
+        room_types=frozenset({"TRADING"}),
+        partner_names=frozenset({"Texas"}),
+        ranking_bonus=30.0,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"trade_ord_spd&cost_P[000]"}),
+        room_types=frozenset({"TRADING"}),
+        partner_names=frozenset({"Lappland"}),
+        ranking_bonus=30.0,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"trade_ord_limit&cost_P[020]", "trade_ord_spd_ext[020]", "trade_ord_spd_ext[021]"}),
+        room_types=frozenset({"TRADING", "MANUFACTURE"}),
+        partner_names=frozenset({"Vigil"}),
+        ranking_bonus=30.0,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"trade_ord_spd_par[000]", "trade_ord_spd&par[001]"}),
+        room_types=frozenset({"TRADING"}),
+        partner_names=frozenset({"Siege"}),
+        ranking_bonus=30.0,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"trade_ord_spd_par[000]", "trade_ord_spd&par[001]"}),
+        room_types=frozenset({"TRADING"}),
+        group_id="glasgow",
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"trade_ord_spd_par[001]"}),
+        room_types=frozenset({"TRADING"}),
+        nation_id="laterano",
+        require_room_skill=True,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"manu_formula_spd_P[000]"}),
+        room_types=frozenset({"TRADING"}),
+        partner_names=frozenset({"Gummy"}),
+        ranking_bonus=30.0,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"trade_ord_par&per[000]", "trade_ord_par&per[001]"}),
+        room_types=frozenset({"TRADING", "MANUFACTURE"}),
+        partner_names=frozenset({"Ines"}),
+        ranking_bonus=30.0,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"trade_ord_par&per[001]"}),
+        room_types=frozenset({"TRADING", "MANUFACTURE"}),
+        partner_names=frozenset({"W"}),
+        ranking_bonus=30.0,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"trade_ord_spd_ext[000]", "trade_ord_spd_ext[001]"}),
+        room_types=frozenset({"TRADING", "MANUFACTURE"}),
+        partner_names=frozenset({"Ulpianus"}),
+        ranking_bonus=30.0,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"manu_prod_spd_double[000]"}),
+        room_types=frozenset({"MANUFACTURE"}),
+        partner_names=frozenset({"Warmy"}),
+        ranking_bonus=30.0,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"manu_prod_spd_double[100]"}),
+        room_types=frozenset({"MANUFACTURE"}),
+        partner_names=frozenset({"Tragodia"}),
+        ranking_bonus=30.0,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"manu_formula_spd&bd[001]"}),
+        room_types=frozenset({"MANUFACTURE"}),
+        products=frozenset({"F_EXP"}),
+        team_id="student",
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"manu_prod_spd&fraction[000]"}),
+        room_types=frozenset({"MANUFACTURE"}),
+        team_id="reserve1",
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"trade_ord_line_durin[010]"}),
+        room_types=frozenset({"TRADING", "MANUFACTURE"}),
+        partner_names=DURIN_OPERATOR_NAMES,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"manu_formula_spd&cost_bd[100]"}),
+        room_types=frozenset({"MANUFACTURE"}),
+        products=frozenset({"F_GOLD"}),
+        group_id="rhine",
+        exclude_alters=True,
+    ),
+)
+
+
+@dataclass(frozen=True)
+class RosterPartnerRequirements:
+    """Active partner/faction preservation rules derived from owned operators' skills."""
+
+    active_rules: tuple[PartnerSynergyRule, ...] = ()
+
+    def matches_operator(self, op: Any, room_type: str, product: str) -> bool:
+        return any(rule.matches(op, room_type, product) for rule in self.active_rules)
+
+    def partner_ranking_bonus(self, op: Any, room_type: str, product: str) -> float:
+        return max(
+            (rule.ranking_bonus for rule in self.active_rules if rule.ranking_bonus > 0.0 and rule.matches(op, room_type, product)),
+            default=0.0,
+        )
+
+
+EMPTY_PARTNER_REQUIREMENTS = RosterPartnerRequirements()
+
+
+def collect_roster_partner_requirements(owned_ops: list[Any]) -> RosterPartnerRequirements:
+    """Return the active partner/faction dependency rules triggered by owned_ops."""
+    all_buffs = {sk.buff_id for op in owned_ops for sk in op.active_skills}
+    if not all_buffs:
+        return EMPTY_PARTNER_REQUIREMENTS
+    active = tuple(rule for rule in PARTNER_SYNERGY_RULES if all_buffs & rule.trigger_buff_ids)
+    return RosterPartnerRequirements(active_rules=active)
+
+
+def operator_matches_active_cc_token(op: Any, room_type: str, tokens: BaseTokens) -> bool:
+    """Return True if op is targeted by an active Control Center buff/token for room_type."""
+    if room_type == "TRADING":
+        return (
+            (tokens.cc_kjerag_tp_limit > 0 and op.nation_id == "kjerag")
+            or (tokens.cc_glasgow_tp_eff > 0 and op.group_id == "glasgow")
+            or (tokens.cc_siracusa_tp_eff > 0 and op.nation_id == "siracusa")
+            or (tokens.cc_hoederer_tp_limit > 0 and op.name == "Hoederer")
+        )
+    if room_type == "MANUFACTURE":
+        return (
+            (tokens.cc_pinus_exp_eff != 0 and op.group_id == "pinus")
+            or (tokens.cc_knight_fac_eff > 0 and op.name in KNIGHT_OPERATOR_NAMES)
+            or (tokens.cc_blacksteel_fac_eff > 0 and op.group_id == "blacksteel" and not is_alter_operator(op.char_id))
+            or (tokens.wild_mane_fac_eff > 0 and op.name == "Wild Mane")
+            or (tokens.gladiia_cc_rate > 0.0 and op.group_id == "abyssal" and not is_alter_operator(op.char_id))
+        )
+    return False

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from itertools import combinations
+from itertools import combinations, permutations
 import math
+import os
 from typing import Any
 
 from ortools.linear_solver import pywraplp
 
 from src.evaluator import (
+    EXCESS_TP_LMD_TIEBREAK,
     FullCyclicEvaluation,
     build_full_base_context,
     compute_room_drains,
@@ -21,6 +24,7 @@ from src.evaluator import (
     evaluate_power_plant,
     evaluate_reception,
     evaluate_trading_post,
+    uses_balanced_gold,
 )
 from src.full_base_optimizer import (
     CCPowerRegime,
@@ -29,6 +33,7 @@ from src.full_base_optimizer import (
     SupportPowerCand,
     SupportReceptionCand,
     _TOKEN_OFFICE_TAG_TO_DEMAND,
+    _add_milp_drone_valuation_terms,
     _add_stage2_cross_room_terms,
     _add_support_faction_terms,
     _build_free_support_candidates,
@@ -36,11 +41,11 @@ from src.full_base_optimizer import (
     _cc_only_token_signature,
     _clean_full_base_context,
     _collect_locked_stationed_names,
-    _collect_stage1_syn_flags,
     _compute_stage2_team_extras,
     _discover_cc_groups,
     _discover_dorm_token_ops,
     _discover_office_op,
+    _room_token_cache_key,
     _discover_reception_ops,
     _eval_power_op_score,
     _evaluate_stage2_regime,
@@ -73,11 +78,10 @@ from src.skills import (
     OPERATION_PLATFORM_NAMES,
     BaseContext,
     BaseTokens,
+    collect_roster_partner_requirements,
     is_alter_operator,
     parse_control_skill,
     parse_office_skill,
-    parse_reception_skill,
-    reception_operator_innate_pct,
 )
 
 
@@ -156,63 +160,6 @@ def _compute_regime_support_drains(
         for op, d in zip(ev.operators, ev.drains_per_hour):
             drains[op.char_id] = d
     return drains
-
-
-def _pick_staggered_reception(
-    pool: list[OwnedOperator],
-    rec_slots: int,
-    prefer_names: tuple[str, ...],
-    exclude_ids: set[str],
-) -> tuple[tuple[OwnedOperator, ...], tuple[OwnedOperator, ...], tuple[OwnedOperator, ...]]:
-    """Build 3 Reception rosters, rotating 3 ops 2-on/1-off when rec_slots == 2."""
-    if rec_slots <= 0:
-        return ((), (), ())
-    avail = [op for op in pool if op.char_id not in exclude_ids and op.skills_for_room("MEETING")]
-    if not avail:
-        return ((), (), ())
-
-    def _rec_key(op: OwnedOperator) -> tuple[bool, bool, float, int, str]:
-        infos = [parse_reception_skill(sk) for sk in op.skills_for_room("MEETING")]
-        has_bad_drain = any(i.self_drain_mod > 0 for i in infos)
-        spd = reception_operator_innate_pct(op.rarity, op.elite) + sum(
-            27.5 if i.special_tag == "ines_ramp" else i.clue_speed_pct for i in infos
-        )
-        return (has_bad_drain, _has_tf_skill(op), -spd, -op.rarity, op.name)
-
-    chosen: list[OwnedOperator] = []
-    used: set[str] = set()
-    by_name = {op.name: op for op in avail}
-    need_total = 3 if rec_slots == 2 else min(len(avail), max(rec_slots * 2, rec_slots))
-    for nm in prefer_names:
-        if len(chosen) >= need_total:
-            break
-        op = by_name.get(nm)
-        if op is not None and op.char_id not in used and not _has_tf_skill(op):
-            chosen.append(op)
-            used.add(op.char_id)
-    for op in sorted(avail, key=_rec_key):
-        if len(chosen) >= need_total:
-            break
-        if op.char_id not in used and not _has_tf_skill(op):
-            chosen.append(op)
-            used.add(op.char_id)
-    if len(chosen) < need_total:
-        for op in sorted(avail, key=_rec_key):
-            if len(chosen) >= need_total:
-                break
-            if op.char_id not in used:
-                chosen.append(op)
-                used.add(op.char_id)
-
-    if rec_slots == 2 and len(chosen) >= 3:
-        r0, r1, r2 = chosen[0], chosen[1], chosen[2]
-        return ((r0, r1), (r1, r2), (r2, r0))
-    if len(chosen) >= 2 * rec_slots:
-        a = tuple(chosen[:rec_slots])
-        b = tuple(chosen[rec_slots : 2 * rec_slots])
-        return (a, a, b)
-    a = tuple(chosen[:rec_slots])
-    return (a, a, ())
 
 
 def _pick_staggered_power(
@@ -397,7 +344,6 @@ def _backfill_cyclic_free_support(
     config: dict[str, Any],
     *,
     shift_hours: float,
-    gold_mode: str,
     drone_lmd_value: float,
 ) -> list[dict[str, tuple[OwnedOperator, ...]]]:
     """Deterministically fill open Power, Office, and Reception slots when 10-cycle safe and strictly improving."""
@@ -414,7 +360,6 @@ def _backfill_cyclic_free_support(
         cur_shifts,
         shift_hours=shift_hours,
         config=config,
-        gold_mode=gold_mode,
         drone_lmd_value=drone_lmd_value,
         sim_cycles=10,
     )
@@ -521,7 +466,6 @@ def _backfill_cyclic_free_support(
             trial,
             shift_hours=shift_hours,
             config=config,
-            gold_mode=gold_mode,
             drone_lmd_value=drone_lmd_value,
             sim_cycles=10,
         )
@@ -670,7 +614,6 @@ def _backfill_cyclic_cc(
     config: dict[str, Any],
     *,
     shift_hours: float,
-    gold_mode: str,
     drone_lmd_value: float,
     triple: tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime] | None = None,
 ) -> list[dict[str, tuple[OwnedOperator, ...]]]:
@@ -686,7 +629,7 @@ def _backfill_cyclic_cc(
     n_shifts = len(full_shifts)
     cur_shifts = [dict(s) for s in full_shifts]
     cur_ev = evaluate_full_cyclic_schedule(
-        cur_shifts, shift_hours=shift_hours, config=config, gold_mode=gold_mode, drone_lmd_value=drone_lmd_value, sim_cycles=10
+        cur_shifts, shift_hours=shift_hours, config=config, drone_lmd_value=drone_lmd_value, sim_cycles=10
     )
     if not cur_ev.steady_state_feasible:
         return full_shifts
@@ -768,7 +711,6 @@ def _backfill_cyclic_cc(
             trial,
             shift_hours=shift_hours,
             config=config,
-            gold_mode=gold_mode,
             drone_lmd_value=drone_lmd_value,
             sim_cycles=10,
         )
@@ -981,9 +923,7 @@ def _build_cyclic_support_triples(
         # Rank Shift B CC archetypes strictly by CC-only synergy value (Power is staggered separately)
         def _alt_cc_rank(r: CCPowerRegime) -> tuple[bool, bool, float, float, float]:
             t = r.tokens
-            is_unbacked_eun = (not has_lancet_in_main) and r.name.startswith(
-                ("automation_eunectes", "sr_bassline_eunectes", "wp_eunectes")
-            )
+            is_unbacked_eun = (not has_lancet_in_main) and r.is_eunectes_automation
             has_karlan = (t.cc_kjerag_tp_limit > 0) or (t.cc_kjerag_3op_tp_eff > 0)
             cc_val = (
                 (25.0 if t.cc_kjerag_tp_limit > 0 else 0.0)
@@ -1161,7 +1101,7 @@ def _build_cyclic_support_triples(
                     kept.append(op)
                 elif op.name == "'Justice Knight'" and has_wild_mane:
                     kept.append(op)
-                elif is_eun_robot_reg and op.name in OPERATION_PLATFORM_NAMES and reg_main.name.startswith(("automation_eunectes", "wp_eunectes", "sr_bassline_eunectes")):
+                elif is_eun_robot_reg and op.name in OPERATION_PLATFORM_NAMES and reg_main.is_eunectes_automation:
                     kept.append(op)
             out[pid] = tuple(kept)
 
@@ -1266,6 +1206,7 @@ def _build_cyclic_support_triples(
                     active_dorm,
                     assumed_dorm_count,
                     config,
+                    duration_hours=shift_hours,
                 )
             )
 
@@ -1305,6 +1246,7 @@ def _build_cyclic_support_triples(
                 active_dorm,
                 assumed_dorm_count,
                 config,
+                duration_hours=shift_hours,
             )
             s_drains[t] = _compute_regime_support_drains(regs[t], config, shift_hours)
 
@@ -1360,6 +1302,7 @@ def _build_cyclic_support_triples(
                         active_dorm,
                         assumed_dorm_count,
                         config,
+                        duration_hours=shift_hours,
                     )
                     sd_try = _compute_regime_support_drains(trial_reg, config, shift_hours)
                     cand_d = sd_try.get(cand.char_id, 0.0)
@@ -1380,6 +1323,30 @@ def _build_cyclic_support_triples(
                     regs[t] = trial_reg
                     s_drains[t] = sd_try
                     forbidden_pad.add(cand.char_id)
+
+        # Pass-2 carry-over morale for consecutive support shifts (e.g., Dusk/Ling 12-morale threshold)
+        for t in range(3):
+            prev_t = (t - 1) % 3
+            start_m_t: dict[str, float] = {}
+            for cid in s_drains[t]:
+                if cid in s_drains[prev_t]:
+                    d_prev = s_drains[prev_t][cid]
+                    if d_prev > 1e-9:
+                        start_m_t[cid] = max(0.0, max_morale - shift_hours * d_prev)
+            if start_m_t:
+                rt = regs[t]
+                regs[t] = _evaluate_stage2_regime(
+                    rt.name,
+                    rt.cc_ops,
+                    rt.power_assignments,
+                    rt.office_ops,
+                    rt.reception_ops,
+                    active_dorm,
+                    assumed_dorm_count,
+                    config,
+                    duration_hours=shift_hours,
+                    op_start_morale=start_m_t,
+                )
 
         triples_out.append((regs[0], regs[1], regs[2]))
 
@@ -1415,7 +1382,6 @@ def _solve_cyclic_milp_model(
     support_drains_by_t: list[dict[str, float]],
     dorm_free_cap_by_t: list[int],
     config: dict[str, Any],
-    gold_mode: str,
     time_limit_ms: int = 30000,
     free_power_by_t: list[list[SupportPowerCand]] | None = None,
     free_power_slots_by_t: list[list[str]] | None = None,
@@ -1423,6 +1389,8 @@ def _solve_cyclic_milp_model(
     free_rec_by_t: list[list[SupportReceptionCand]] | None = None,
     drone_lmd_value: float = 0.0,
     regimes_by_t: list[CCPowerRegime] | None = None,
+    initial_ratio: float | None = None,
+    realized_ratio_out: list[float] | None = None,
 ) -> tuple[
     list[dict[str, tuple[OwnedOperator, ...]]],
     list[set[str]],
@@ -1446,9 +1414,11 @@ def _solve_cyclic_milp_model(
         float,
         float,
         float,
+        float,
+        float,
     ] | None:
         solver = _create_milp_solver()
-        pass_limit_ms = max(10000, time_limit_ms // 2) if gold_mode == "balanced" else time_limit_ms
+        pass_limit_ms = max(10000, time_limit_ms // 2) if uses_balanced_gold(config) else time_limit_ms
         solver.SetTimeLimit(pass_limit_ms)
 
         vars_by_t: list[dict[str, list[tuple[TeamCandidate, Any]]]] = []
@@ -1605,6 +1575,7 @@ def _solve_cyclic_milp_model(
         gold_cons_terms: list[Any] = []
         exp_terms: list[Any] = []
         sec_terms: list[Any] = []
+        drone_val_terms: list[Any] = []
         sw = 1.0 / num_shifts
         w_drone = drone_lmd_value if drone_lmd_value > 0 else 0.05
         w_office = 0.005
@@ -1625,8 +1596,19 @@ def _solve_cyclic_milp_model(
                     if tc.exp_per_hour > 0:
                         exp_terms.append((sw * tc.exp_per_hour) * v)
 
-            for pc, vp in pwr_vars_by_t[t]:
-                sec_terms.append((sw * w_drone * pc.drone_delta) * vp)
+            reg_t_cur = regimes_by_t[t] if (regimes_by_t is not None and t < len(regimes_by_t)) else None
+            if drone_lmd_value > 0.0 and reg_t_cur is not None:
+                dl_t, dgp_t, dgc_t, de_t, dv_t = _add_milp_drone_valuation_terms(
+                    solver, f"c{t}", rvars, tpl_by_key, pwr_vars_by_t[t], reg_t_cur, config, sw, drone_lmd_value
+                )
+                lmd_terms.extend(dl_t)
+                gold_prod_terms.extend(dgp_t)
+                gold_cons_terms.extend(dgc_t)
+                exp_terms.extend(de_t)
+                drone_val_terms.extend(dv_t)
+            else:
+                for pc, vp in pwr_vars_by_t[t]:
+                    sec_terms.append((sw * w_drone * pc.drone_delta) * vp)
             for oc, vo in off_vars_by_t[t]:
                 sec_terms.append((sw * (w_office * oc.contact_speed_pct + w_rec * oc.office_clue_speed_pct + 0.0005)) * vo)
             for rc, vr in rec_vars_by_t[t]:
@@ -1682,9 +1664,9 @@ def _solve_cyclic_milp_model(
                     config=config,
                     shift_hours=shift_hours,
                     sw=sw,
-                    gold_mode=gold_mode,
                     n_free_power_slots=n_fp,
                     w_drone=w_drone,
+                    cap_window_hours=shift_hours,
                 )
                 lmd_terms.extend(sf_lmd)
                 gold_prod_terms.extend(sf_gp)
@@ -1706,7 +1688,8 @@ def _solve_cyclic_milp_model(
         exp_expr = solver.Sum(exp_terms) if exp_terms else 0.0
 
         sec_expr = solver.Sum(sec_terms) if sec_terms else 0.0
-        if gold_mode == "balanced":
+        drone_val_expr = solver.Sum(drone_val_terms) if drone_val_terms else 0.0
+        if uses_balanced_gold(config):
             eff_lmd = solver.NumVar(0.0, 50_000.0, "eff_lmd")
             solver.Add(eff_lmd <= lmd_expr)
             ratio = ratio_override if ratio_override is not None else lmd_per_gold
@@ -1714,15 +1697,23 @@ def _solve_cyclic_milp_model(
 
             surplus_gold = solver.NumVar(0.0, 500.0, "surplus_gold")
             has_surplus = solver.BoolVar("has_surplus")
-            big_m = 200.0
+            big_m = 25.0
             solver.Add(surplus_gold <= g_prod_expr - g_cons_expr + big_m * (1.0 - has_surplus))
             solver.Add(surplus_gold <= big_m * has_surplus)
 
             solver.Maximize(
-                w_gold * (eff_lmd + 0.05 * lmd_per_gold * surplus_gold) + w_exp * exp_expr + sec_expr
+                w_gold
+                * (
+                    (1.0 - EXCESS_TP_LMD_TIEBREAK) * eff_lmd
+                    + EXCESS_TP_LMD_TIEBREAK * lmd_expr
+                    + 0.05 * lmd_per_gold * surplus_gold
+                )
+                + w_exp * exp_expr
+                + drone_val_expr
+                + sec_expr
             )
         else:
-            solver.Maximize(w_tr * lmd_expr + w_gold * g_lmd_eq_expr + w_exp * exp_expr + sec_expr)
+            solver.Maximize(w_tr * lmd_expr + w_gold * g_lmd_eq_expr + w_exp * exp_expr + drone_val_expr + sec_expr)
 
         status = solver.Solve()
         if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
@@ -1762,17 +1753,56 @@ def _solve_cyclic_milp_model(
         lmd_val = float(lmd_expr.solution_value()) if hasattr(lmd_expr, "solution_value") else float(lmd_expr)
         gp_val = float(g_prod_expr.solution_value()) if hasattr(g_prod_expr, "solution_value") else float(g_prod_expr)
         gc_val = float(g_cons_expr.solution_value()) if hasattr(g_cons_expr, "solution_value") else float(g_cons_expr)
-        return out_assigns, rest_by_t, sup_assigns, lmd_val, gp_val, gc_val
+        exp_val = float(exp_expr.solution_value()) if hasattr(exp_expr, "solution_value") else float(exp_expr)
+        dv_val = float(drone_val_expr.solution_value()) if hasattr(drone_val_expr, "solution_value") else float(drone_val_expr)
+        sec_val = float(sec_expr.solution_value()) if hasattr(sec_expr, "solution_value") else float(sec_expr)
+        return out_assigns, rest_by_t, sup_assigns, lmd_val, gp_val, gc_val, exp_val, dv_val + sec_val
 
-    res = _build_and_solve(ratio_override=None)
+    weights_outer = config["economics"]["weights"]
+    w_gold_outer = float(weights_outer["factory_gold_lmd_equiv"])
+    w_exp_outer = float(weights_outer["factory_exp"])
+    lmd_per_gold_outer = float(config["economics"]["lmd_per_gold_bar"])
+
+    def _true_bal_score(lmd_v: float, gp_v: float, gc_v: float, exp_v: float, extra_v: float) -> float:
+        eff = lmd_v if (gc_v <= gp_v + 1e-9 or gc_v <= 1e-9) else lmd_v * (gp_v / gc_v)
+        excess = max(0.0, lmd_v - eff)
+        surp = max(0.0, gp_v - gc_v)
+        return (
+            w_gold_outer * (eff + EXCESS_TP_LMD_TIEBREAK * excess + 0.05 * lmd_per_gold_outer * surp)
+            + w_exp_outer * exp_v
+            + extra_v
+        )
+
+    seed_ratio = (
+        initial_ratio
+        if (initial_ratio is not None and initial_ratio > 1e-6)
+        else lmd_per_gold_outer
+    )
+    res = _build_and_solve(ratio_override=seed_ratio)
     if res is None:
         return None
-    out_assigns, rest_by_t, sup_assigns, lmd_val, gp_val, gc_val = res
+    out_assigns, rest_by_t, sup_assigns, lmd_val, gp_val, gc_val, exp_val, extra_val = res
 
-    if gold_mode == "balanced" and gc_val > gp_val + 1e-6 and gc_val > 1e-6:
-        res2 = _build_and_solve(ratio_override=lmd_val / gc_val)
+    realized_ratio = (lmd_val / gc_val) if gc_val > 1e-6 else lmd_per_gold_outer
+    final_ratio = realized_ratio
+    need_pass2 = (
+        uses_balanced_gold(config)
+        and gc_val > 1e-6
+        and abs(realized_ratio - seed_ratio) > 0.25
+        and not (gp_val >= gc_val - 1e-6 and seed_ratio >= realized_ratio - 1e-3)
+    )
+    if need_pass2:
+        res2 = _build_and_solve(ratio_override=realized_ratio)
         if res2 is not None:
-            out_assigns, rest_by_t, sup_assigns = res2[0], res2[1], res2[2]
+            sc1 = _true_bal_score(lmd_val, gp_val, gc_val, exp_val, extra_val)
+            sc2 = _true_bal_score(res2[3], res2[4], res2[5], res2[6], res2[7])
+            if sc2 >= sc1 - 1e-6:
+                out_assigns, rest_by_t, sup_assigns = res2[0], res2[1], res2[2]
+                if res2[5] > 1e-6:
+                    final_ratio = res2[3] / res2[5]
+
+    if realized_ratio_out is not None:
+        realized_ratio_out.append(final_ratio)
 
     return out_assigns, rest_by_t, sup_assigns
 
@@ -1864,21 +1894,180 @@ def _cyclic_shortlist_signature(
     return (cc_ids, locked_off_ids, has_lancet, has_greyy_alt, has_pudding_2bots, eff_pp_boosted)
 
 
+_LOCKED_CROSS_ROOM_NAMES: frozenset[str] = frozenset({"Ines", "W", "Ulpianus", "Vigil"})
+
+
+def _pure_support_rest_pattern(
+    cid: str,
+    perm: tuple[int, int, int],
+    support_drains_by_t: list[dict[str, float]],
+    shift_hours: float,
+    max_morale: float,
+    dorm_gain_per_period: float,
+) -> tuple[tuple[int, ...], int] | None:
+    """Return canonical (worked_indices, required_rest_periods) for a pure support operator, or None if 0-drain."""
+    total_burn = sum(support_drains_by_t[p].get(cid, 0.0) * shift_hours for p in perm)
+    if total_burn <= 1e-9:
+        return None
+    worked_idx = tuple(idx for idx, p in enumerate(perm) if cid in support_drains_by_t[p])
+    if total_burn > max_morale + 1e-6:
+        req_rest = 99
+    else:
+        req_rest = (
+            int(math.ceil((total_burn - 1e-9) / dorm_gain_per_period))
+            if dorm_gain_per_period > 1e-9
+            else 99
+        )
+    return (worked_idx, req_rest)
+
+
+def _build_cyclic_milp_cache_key(
+    triple: tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime],
+    templates: list[RoomTemplate],
+    teams_by_t: list[dict[str, list[TeamCandidate]]],
+    free_power_by_t: list[list[SupportPowerCand]],
+    free_power_slots_by_t: list[list[str]],
+    free_office_by_t: list[list[SupportOfficeCand]],
+    free_rec_by_t: list[list[SupportReceptionCand]],
+    support_drains_by_t: list[dict[str, float]],
+    dorm_free_cap_by_t: list[int],
+    shift_hours: float,
+    max_morale: float,
+    dorm_gain_per_period: float,
+) -> tuple[tuple[Any, ...], tuple[int, int, int], set[str], list[str]]:
+    """Build a canonical 6-permutation cache key for an exact 3-period cyclic MILP subproblem."""
+    all_var_cids: set[str] = set()
+    for t in range(3):
+        for tpl in templates:
+            for tc in teams_by_t[t][tpl.key]:
+                all_var_cids.update(tc.op_ids)
+        for pc in free_power_by_t[t]:
+            all_var_cids.add(pc.op.char_id)
+        for oc in free_office_by_t[t]:
+            all_var_cids.add(oc.op.char_id)
+        for rc in free_rec_by_t[t]:
+            for op in rc.ops:
+                all_var_cids.add(op.char_id)
+
+    gladiia_cids = {
+        op.char_id
+        for reg_t in triple
+        for op in reg_t.cc_ops
+        if any(sk.buff_id == "control_mp_aegir1[000]" for sk in op.skills_for_room("CONTROL"))
+    }
+    shared_cids = all_var_cids | gladiia_cids
+
+    period_fp: list[tuple[Any, ...]] = []
+    for t in range(3):
+        reg_t = triple[t]
+        locked_cross = tuple(sorted(_collect_locked_stationed_names(reg_t) & _LOCKED_CROSS_ROOM_NAMES))
+        has_gladiia = any(
+            any(sk.buff_id == "control_mp_aegir1[000]" for sk in op.skills_for_room("CONTROL"))
+            for op in reg_t.cc_ops
+        )
+        period_fp.append(
+            (
+                _room_token_cache_key("TRADING", reg_t.tokens),
+                _room_token_cache_key("MANUFACTURE", reg_t.tokens),
+                round(reg_t.drone_rate_per_hour, 4),
+                reg_t.regime_elite_facs,
+                reg_t.regime_sui_facs,
+                locked_cross,
+                has_gladiia,
+                dorm_free_cap_by_t[t],
+                tuple(
+                    (
+                        tpl.key,
+                        tuple(
+                            (
+                                tuple(sorted(tc.op_ids)),
+                                round(tc.lmd_per_hour, 4),
+                                round(tc.gold_prod_per_hour, 5),
+                                round(tc.gold_cons_per_hour, 5),
+                                round(tc.exp_per_hour, 4),
+                                round(tc.max_drain, 4),
+                            )
+                            for tc in teams_by_t[t][tpl.key]
+                        ),
+                    )
+                    for tpl in templates
+                ),
+                len(free_power_slots_by_t[t]),
+                tuple(
+                    (pc.op.char_id, round(pc.drone_delta, 4), round(pc.drain_per_hour, 4))
+                    for pc in free_power_by_t[t]
+                ),
+                tuple(
+                    (
+                        oc.op.char_id,
+                        round(oc.contact_speed_pct, 2),
+                        round(oc.office_clue_speed_pct, 2),
+                        round(oc.drain_per_hour, 4),
+                    )
+                    for oc in free_office_by_t[t]
+                ),
+                tuple(
+                    (
+                        tuple(o.char_id for o in rc.ops),
+                        round(rc.clue_speed_pct, 2),
+                        tuple(round(d, 4) for d in rc.drains_per_hour),
+                    )
+                    for rc in free_rec_by_t[t]
+                ),
+            )
+        )
+
+    all_support_cids = {cid for sd in support_drains_by_t for cid in sd}
+    shared_sup_cids = sorted(all_support_cids & shared_cids)
+    pure_sup_cids = sorted(all_support_cids - shared_cids)
+
+    best_key: tuple[Any, ...] | None = None
+    best_perm: tuple[int, int, int] = (0, 1, 2)
+    for perm in permutations((0, 1, 2)):
+        p_fps = tuple(period_fp[p] for p in perm)
+        shared_sup_fp = tuple(
+            (cid, tuple(round(support_drains_by_t[p].get(cid, -1.0), 4) for p in perm))
+            for cid in shared_sup_cids
+        )
+        pure_sup_patterns: list[tuple[tuple[int, ...], int]] = []
+        for cid in pure_sup_cids:
+            pat = _pure_support_rest_pattern(
+                cid, perm, support_drains_by_t, shift_hours, max_morale, dorm_gain_per_period
+            )
+            if pat is not None:
+                pure_sup_patterns.append(pat)
+        cand_key = (p_fps, shared_sup_fp, tuple(sorted(pure_sup_patterns)))
+        if best_key is None or cand_key < best_key:
+            best_key = cand_key
+            best_perm = perm
+
+    assert best_key is not None
+    return best_key, best_perm, shared_cids, pure_sup_cids
+
+
+def _resolve_worker_count(max_workers: int | None, task_count: int) -> int:
+    if task_count <= 1:
+        return 1
+    if max_workers is not None:
+        return max(1, min(int(max_workers), task_count))
+    avail = max(1, (os.cpu_count() or 1) - 1)
+    return max(1, min(8, avail, task_count))
+
+
 def optimize_cyclic_three_shifts(
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     shift_hours: float = 12.0,
-    gold_mode: str = "uncapped",
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
     allow_immortal_cc_reuse: bool = True,
     max_regimes: int | None = None,
+    eval_cache: dict[tuple[Any, ...], TeamCandidate] | None = None,
+    max_workers: int | None = None,
 ) -> FullCyclicEvaluation:
     """Optimize a 3-period cyclic full-base schedule (e.g. 3x12h or 3x8h) with exact 20-slot Dorm cap."""
     if shift_hours <= 0:
         raise ValueError("shift_hours must be > 0.")
-    if gold_mode not in ("uncapped", "balanced"):
-        raise ValueError(f"Unknown gold_mode '{gold_mode}'. Use 'uncapped' or 'balanced'.")
 
     effective_config = apply_focus_weights(config, focus)
     weights = effective_config["economics"]["weights"]
@@ -1890,11 +2079,15 @@ def optimize_cyclic_three_shifts(
         key=lambda f: (-_fac_priority_weight(f, weights), -int(f["max_operators"]), -int(f["level"]), f["id"]),
     )
     templates = _group_room_templates(facilities_ordered)
-    syn_flags = _collect_stage1_syn_flags(owned_ops)
+    syn_flags = collect_roster_partner_requirements(owned_ops)
     dorm_list = effective_config["facilities"].get("dormitories", [])
     total_dorm_slots = sum(int(d["max_operators"]) for d in dorm_list)
 
     # Phase 1: score all distinct full-base CC+Power archetypes at shift_hours and shortlist top 6 (+ immortal R6)
+    if eval_cache is None:
+        eval_cache = {}
+    lmd_per_gold_cfg = float(effective_config["economics"]["lmd_per_gold_bar"])
+    phase1_ratio_by_reg_id: dict[int, float] = {}
     regimes_a = generate_stage2_regimes(owned_ops, effective_config, max_regimes=max_regimes)
     scored_regimes: list[tuple[float, CCPowerRegime]] = []
     for reg in regimes_a:
@@ -1910,6 +2103,8 @@ def optimize_cyclic_three_shifts(
                 max_teams=100,
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
+                cap_window_hours=shift_hours,
+                eval_cache=eval_cache,
             )
             for tpl in templates
         }
@@ -1922,6 +2117,7 @@ def optimize_cyclic_three_shifts(
                 duration_hours=shift_hours,
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
+                cap_window_hours=shift_hours,
             )
             for tpl in templates
         }
@@ -1934,7 +2130,6 @@ def optimize_cyclic_three_shifts(
             w_a=1.0,
             w_b=0.0,
             config=effective_config,
-            gold_mode=gold_mode,
             solve_a=True,
             solve_b=False,
             time_limit_ms=8000,
@@ -1943,8 +2138,15 @@ def optimize_cyclic_three_shifts(
         used = set(reg.reserved_ids) | {op.char_id for ops in prod_a.values() for op in ops}
         prod_a = _fill_partial_rooms(prod_a, facilities_ordered, owned_ops, used)
         full_a = _pack_cyclic_period_assignment(reg, prod_a, set(), owned_ops, effective_config)
-        ev_fast = evaluate_full_shift(full_a, effective_config, duration_hours=shift_hours)
-        sc = _single_shift_score(ev_fast, effective_config, gold_mode, drone_lmd_value)
+        ev_fast = evaluate_full_shift(full_a, effective_config, duration_hours=shift_hours, cap_window_hours=shift_hours)
+        if ev_fast.gold_consumed_per_hour > 1e-6:
+            r1 = ev_fast.trading_lmd_per_hour / ev_fast.gold_consumed_per_hour
+            phase1_ratio_by_reg_id[id(reg)] = (
+                lmd_per_gold_cfg + (2.0 / 3.0) * (r1 - lmd_per_gold_cfg)
+                if r1 > lmd_per_gold_cfg + 1e-3
+                else lmd_per_gold_cfg
+            )
+        sc = _single_shift_score(ev_fast, effective_config, drone_lmd_value)
         scored_regimes.append((sc, reg))
 
     demand = _owned_token_demand(owned_ops)
@@ -1965,10 +2167,11 @@ def optimize_cyclic_three_shifts(
         shortlist_names.add(r.name)
         shortlist_sigs.add(rsig)
     if allow_immortal_cc_reuse:
+        shortlist_ids = {id(r) for r in shortlist}
         for _sc, r in scored_regimes:
-            if r.name.startswith("r6_immortal") and r.name not in shortlist_names:
+            if r.is_immortal_cc and id(r) not in shortlist_ids:
                 shortlist.append(r)
-                shortlist_names.add(r.name)
+                shortlist_ids.add(id(r))
                 break
 
     # Cache team generation, extras, and per-op drains per unique (tokens, reserved_ids, elite_facs, sui_facs)
@@ -2002,6 +2205,8 @@ def optimize_cyclic_three_shifts(
                 max_teams=130,
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
+                cap_window_hours=shift_hours,
+                eval_cache=eval_cache,
             )
             for tpl in templates
         }
@@ -2014,6 +2219,7 @@ def optimize_cyclic_three_shifts(
                 duration_hours=shift_hours,
                 regime_elite_facs=reg.regime_elite_facs,
                 regime_sui_facs=reg.regime_sui_facs,
+                cap_window_hours=shift_hours,
             )
             for tpl in templates
         }
@@ -2059,6 +2265,8 @@ def optimize_cyclic_three_shifts(
                 max_candidates=28,
                 regime_elite_facs=reg_t.regime_elite_facs,
                 regime_sui_facs=reg_t.regime_sui_facs,
+                cap_window_hours=shift_hours,
+                eval_cache=eval_cache,
             )
             for tpl in templates
         }
@@ -2071,6 +2279,7 @@ def optimize_cyclic_three_shifts(
                 duration_hours=shift_hours,
                 regime_elite_facs=reg_t.regime_elite_facs,
                 regime_sui_facs=reg_t.regime_sui_facs,
+                cap_window_hours=shift_hours,
             )
             for tpl in templates
         }
@@ -2083,7 +2292,6 @@ def optimize_cyclic_three_shifts(
             w_a=1.0,
             w_b=0.0,
             config=effective_config,
-            gold_mode=gold_mode,
             solve_a=True,
             solve_b=False,
             time_limit_ms=2000,
@@ -2092,12 +2300,35 @@ def optimize_cyclic_three_shifts(
         used_fast = set(reg_t.reserved_ids) | {op.char_id for ops in prod_fast.values() for op in ops}
         prod_fast = _fill_partial_rooms(prod_fast, facilities_ordered, owned_ops, used_fast)
         full_fast = _pack_cyclic_period_assignment(reg_t, prod_fast, set(), owned_ops, effective_config)
-        ev_t = evaluate_full_shift(full_fast, effective_config, duration_hours=shift_hours)
-        sc_t = _single_shift_score(ev_t, effective_config, gold_mode, drone_lmd_value)
+        ev_t = evaluate_full_shift(full_fast, effective_config, duration_hours=shift_hours, cap_window_hours=shift_hours)
+        sc_t = _single_shift_score(ev_t, effective_config, drone_lmd_value)
         single_period_score_cache[ckey] = sc_t
         return sc_t
 
     seen_triple_sigs: set[tuple[Any, ...]] = set()
+    max_morale_cfg = float(effective_config["morale"]["max_morale"])
+    dorm_gain_per_period_cfg = dorm_rec * shift_hours
+    collected_entries: list[
+        tuple[
+            tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime],
+            list[dict[str, float]],
+            tuple[Any, ...],
+            tuple[int, int, int],
+            list[str],
+        ]
+    ] = []
+    unique_milp_tasks: dict[tuple[Any, ...], dict[str, Any]] = {}
+    milp_cache: dict[
+        tuple[Any, ...],
+        tuple[
+            tuple[int, int, int],
+            list[dict[str, tuple[OwnedOperator, ...]]],
+            list[set[str]],
+            dict[tuple[tuple[int, ...], int], list[tuple[int, ...]]],
+            list[dict[str, tuple[OwnedOperator, ...]]],
+        ]
+        | None,
+    ] = {}
 
     for reg_idx, reg_main in enumerate(shortlist):
         target_k = 2 if reg_idx < 2 else 1
@@ -2287,85 +2518,212 @@ def optimize_cyclic_three_shifts(
                     free_office_by_t.append(oc)
                     free_rec_by_t.append(rc)
 
-                solved = _solve_cyclic_milp_model(
-                    shift_hours=shift_hours,
+                m_key, m_perm, shared_cids, pure_sup_cids = _build_cyclic_milp_cache_key(
+                    triple=triple,
                     templates=templates,
                     teams_by_t=teams_by_t,
-                    extras_by_t=extras_by_t,
-                    op_drains_by_t=op_drains_by_t,
-                    support_drains_by_t=support_drains_by_t,
-                    dorm_free_cap_by_t=dorm_free_cap_by_t,
-                    config=effective_config,
-                    gold_mode=gold_mode,
-                    time_limit_ms=30000,
                     free_power_by_t=free_power_by_t,
                     free_power_slots_by_t=free_power_slots_by_t,
                     free_office_by_t=free_office_by_t,
                     free_rec_by_t=free_rec_by_t,
-                    drone_lmd_value=drone_lmd_value,
-                    regimes_by_t=list(triple),
+                    support_drains_by_t=support_drains_by_t,
+                    dorm_free_cap_by_t=dorm_free_cap_by_t,
+                    shift_hours=shift_hours,
+                    max_morale=max_morale_cfg,
+                    dorm_gain_per_period=dorm_gain_per_period_cfg,
                 )
-                if solved is None:
-                    continue
-
-                prod_assigns, rest_by_t, sup_assigns = solved
-                full_shifts: list[dict[str, tuple[OwnedOperator, ...]]] = []
-                for t in range(3):
-                    reg_t = triple[t]
-                    prod_t = prod_assigns[t]
-                    sup_t = sup_assigns[t]
-                    other_work_ids = {
-                        op.char_id
-                        for t2 in range(3)
-                        if t2 != t
-                        for d_map in (prod_assigns[t2], sup_assigns[t2])
-                        for ops in d_map.values()
-                        for op in ops
+                collected_entries.append((triple, support_drains_by_t, m_key, m_perm, pure_sup_cids))
+                if m_key not in unique_milp_tasks:
+                    unique_milp_tasks[m_key] = {
+                        "triple": triple,
+                        "teams_by_t": teams_by_t,
+                        "extras_by_t": extras_by_t,
+                        "op_drains_by_t": op_drains_by_t,
+                        "support_drains_by_t": support_drains_by_t,
+                        "dorm_free_cap_by_t": dorm_free_cap_by_t,
+                        "free_power_by_t": free_power_by_t,
+                        "free_power_slots_by_t": free_power_slots_by_t,
+                        "free_office_by_t": free_office_by_t,
+                        "free_rec_by_t": free_rec_by_t,
+                        "m_perm": m_perm,
+                        "shared_cids": shared_cids,
+                        "pure_sup_cids": pure_sup_cids,
+                        "seed_ratio": phase1_ratio_by_reg_id.get(id(reg_main)),
                     }
-                    used_t = (
-                        set(reg_t.reserved_ids)
-                        | set(rest_by_t[t])
-                        | other_work_ids
-                        | {op.char_id for ops in prod_t.values() for op in ops}
-                        | {op.char_id for ops in sup_t.values() for op in ops}
-                    )
-                    prod_t = _fill_partial_rooms(prod_t, facilities_ordered, owned_ops, used_t)
-                    packed_t = _pack_cyclic_period_assignment(
-                        reg_t, prod_t, rest_by_t[t], owned_ops, effective_config, extra_support=sup_t
-                    )
-                    full_shifts.append(packed_t)
 
-                full_shifts = _backfill_cyclic_free_support(
-                    full_shifts,
-                    triple,
-                    owned_ops,
-                    effective_config,
-                    shift_hours=shift_hours,
-                    gold_mode=gold_mode,
-                    drone_lmd_value=drone_lmd_value,
-                )
+    # Phase B: solve all unique cyclic MILPs (in parallel across CPU cores when workers > 1)
+    def _run_unique_task(
+        item: tuple[tuple[Any, ...], dict[str, Any]],
+        seed_override: float | None = None,
+        ratio_box: list[float] | None = None,
+    ) -> tuple[
+        tuple[Any, ...],
+        tuple[
+            tuple[int, int, int],
+            list[dict[str, tuple[OwnedOperator, ...]]],
+            list[set[str]],
+            dict[tuple[tuple[int, ...], int], list[tuple[int, ...]]],
+            list[dict[str, tuple[OwnedOperator, ...]]],
+        ]
+        | None,
+    ]:
+        m_key, task = item
+        solved = _solve_cyclic_milp_model(
+            shift_hours=shift_hours,
+            templates=templates,
+            teams_by_t=task["teams_by_t"],
+            extras_by_t=task["extras_by_t"],
+            op_drains_by_t=task["op_drains_by_t"],
+            support_drains_by_t=task["support_drains_by_t"],
+            dorm_free_cap_by_t=task["dorm_free_cap_by_t"],
+            config=effective_config,
+            time_limit_ms=30000,
+            free_power_by_t=task["free_power_by_t"],
+            free_power_slots_by_t=task["free_power_slots_by_t"],
+            free_office_by_t=task["free_office_by_t"],
+            free_rec_by_t=task["free_rec_by_t"],
+            drone_lmd_value=drone_lmd_value,
+            regimes_by_t=list(task["triple"]),
+            initial_ratio=seed_override if seed_override is not None else task["seed_ratio"],
+            realized_ratio_out=ratio_box,
+        )
+        if solved is None:
+            return m_key, None
+        prod_assigns, rest_by_t, sup_assigns = solved
+        t_perm = task["m_perm"]
+        t_shared = task["shared_cids"]
+        t_pure = task["pure_sup_cids"]
+        t_sup_drains = task["support_drains_by_t"]
+        c_rest_shared = [r & t_shared for r in rest_by_t]
+        c_pure_rest_by_pat: dict[tuple[tuple[int, ...], int], list[tuple[int, ...]]] = {}
+        for cid in t_pure:
+            pat = _pure_support_rest_pattern(
+                cid,
+                t_perm,
+                t_sup_drains,
+                shift_hours,
+                max_morale_cfg,
+                dorm_gain_per_period_cfg,
+            )
+            if pat is None:
+                continue
+            rest_idx_tuple = tuple(i for i in range(3) if cid in rest_by_t[t_perm[i]])
+            c_pure_rest_by_pat.setdefault(pat, []).append(rest_idx_tuple)
+        return (
+            m_key,
+            (
+                t_perm,
+                [dict(d) for d in prod_assigns],
+                c_rest_shared,
+                c_pure_rest_by_pat,
+                [dict(d) for d in sup_assigns],
+            ),
+        )
 
-                full_shifts = _backfill_cyclic_cc(
-                    full_shifts,
-                    owned_ops,
-                    effective_config,
-                    shift_hours=shift_hours,
-                    gold_mode=gold_mode,
-                    drone_lmd_value=drone_lmd_value,
-                    triple=triple,
-                )
+    unique_tasks_list = list(unique_milp_tasks.items())
+    workers = _resolve_worker_count(max_workers, len(unique_tasks_list))
+    if workers <= 1:
+        last_cyclic_ratio: float | None = None
+        for item in unique_tasks_list:
+            ratio_box: list[float] = []
+            m_key, packed = _run_unique_task(
+                item,
+                seed_override=last_cyclic_ratio,
+                ratio_box=ratio_box,
+            )
+            milp_cache[m_key] = packed
+            if packed is not None and ratio_box:
+                last_cyclic_ratio = ratio_box[-1]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for m_key, packed in ex.map(_run_unique_task, unique_tasks_list):
+                milp_cache[m_key] = packed
 
-                ev = evaluate_full_cyclic_schedule(
-                    full_shifts,
-                    shift_hours=shift_hours,
-                    config=effective_config,
-                    gold_mode=gold_mode,
-                    drone_lmd_value=drone_lmd_value,
-                    sim_cycles=10,
-                )
-                if ev.steady_state_feasible:
-                    if best_eval is None or _schedule_rank_key(ev) > _schedule_rank_key(best_eval):
-                        best_eval = ev
+    # Phase C: deterministic remap, post-processing, 10-cycle verification & ranking
+    for triple, support_drains_by_t, m_key, m_perm, pure_sup_cids in collected_entries:
+        cached_milp = milp_cache.get(m_key)
+        if cached_milp is None:
+            continue
+        cached_perm, c_prod, c_rest_shared, c_pure_rest_by_pat, c_sup = cached_milp
+        src_to_dst = {cached_perm[i]: m_perm[i] for i in range(3)}
+        prod_assigns = [{} for _ in range(3)]
+        sup_assigns = [{} for _ in range(3)]
+        rest_by_t = [set() for _ in range(3)]
+        for t_src in range(3):
+            t_dst = src_to_dst[t_src]
+            prod_assigns[t_dst] = dict(c_prod[t_src])
+            sup_assigns[t_dst] = dict(c_sup[t_src])
+            rest_by_t[t_dst].update(c_rest_shared[t_src])
+        avail_by_pat = {k: list(v) for k, v in c_pure_rest_by_pat.items()}
+        for cid in pure_sup_cids:
+            pat = _pure_support_rest_pattern(
+                cid,
+                m_perm,
+                support_drains_by_t,
+                shift_hours,
+                max_morale_cfg,
+                dorm_gain_per_period_cfg,
+            )
+            if pat is None:
+                continue
+            rest_idx_tuple = avail_by_pat[pat].pop()
+            for r_idx in rest_idx_tuple:
+                rest_by_t[m_perm[r_idx]].add(cid)
+
+        full_shifts: list[dict[str, tuple[OwnedOperator, ...]]] = []
+        for t in range(3):
+            reg_t = triple[t]
+            prod_t = prod_assigns[t]
+            sup_t = sup_assigns[t]
+            other_work_ids = {
+                op.char_id
+                for t2 in range(3)
+                if t2 != t
+                for d_map in (prod_assigns[t2], sup_assigns[t2])
+                for ops in d_map.values()
+                for op in ops
+            }
+            used_t = (
+                set(reg_t.reserved_ids)
+                | set(rest_by_t[t])
+                | other_work_ids
+                | {op.char_id for ops in prod_t.values() for op in ops}
+                | {op.char_id for ops in sup_t.values() for op in ops}
+            )
+            prod_t = _fill_partial_rooms(prod_t, facilities_ordered, owned_ops, used_t)
+            packed_t = _pack_cyclic_period_assignment(
+                reg_t, prod_t, rest_by_t[t], owned_ops, effective_config, extra_support=sup_t
+            )
+            full_shifts.append(packed_t)
+
+        full_shifts = _backfill_cyclic_free_support(
+            full_shifts,
+            triple,
+            owned_ops,
+            effective_config,
+            shift_hours=shift_hours,
+            drone_lmd_value=drone_lmd_value,
+        )
+
+        full_shifts = _backfill_cyclic_cc(
+            full_shifts,
+            owned_ops,
+            effective_config,
+            shift_hours=shift_hours,
+            drone_lmd_value=drone_lmd_value,
+            triple=triple,
+        )
+
+        ev = evaluate_full_cyclic_schedule(
+            full_shifts,
+            shift_hours=shift_hours,
+            config=effective_config,
+            drone_lmd_value=drone_lmd_value,
+            sim_cycles=10,
+        )
+        if ev.steady_state_feasible:
+            if best_eval is None or _schedule_rank_key(ev) > _schedule_rank_key(best_eval):
+                best_eval = ev
 
     if best_eval is None:
         empty = {f["id"]: () for f in facilities_ordered}
@@ -2373,7 +2731,6 @@ def optimize_cyclic_three_shifts(
             [empty, empty, empty],
             shift_hours=shift_hours,
             config=effective_config,
-            gold_mode=gold_mode,
             drone_lmd_value=drone_lmd_value,
             sim_cycles=10,
         )

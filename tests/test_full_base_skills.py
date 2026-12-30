@@ -724,17 +724,27 @@ class FullBaseSkillsTests(unittest.TestCase):
             exp_hr = probs[2] * 2.4 + probs[3] * 3.5 + probs[4] * 4.6
             return ((1.0 + eff_pct / 100.0) / exp_hr) * exp_lmd
 
-        # 1) E2 Shamare + E2 Tequila + E2 Bibeak (Increase, 5h ramp -> 5/10/85)
+        # 1) E2 Shamare + E2 Tequila + E2 Bibeak (stacked High + Slight, 4h ramp -> 4/8/88)
         for dur in (12.0, 24.0):
-            alpha = 1.0 - 0.5 * (5.0 / dur)
+            alpha = 1.0 - 0.5 * (4.0 / dur)
             probs = {
-                2: (1.0 - alpha) * 0.30 + alpha * 0.05,
-                3: (1.0 - alpha) * 0.50 + alpha * 0.10,
-                4: (1.0 - alpha) * 0.20 + alpha * 0.85,
+                2: (1.0 - alpha) * 0.30 + alpha * 0.04,
+                3: (1.0 - alpha) * 0.50 + alpha * 0.08,
+                4: (1.0 - alpha) * 0.20 + alpha * 0.88,
             }
             ev = evaluate_trading_post(tp3, (shamare, tequila, bibeak), ctx, self.cfg_252, duration_hours=dur)
             self.assertAlmostEqual(ev.efficiency_pct, 93.0)
             self.assertAlmostEqual(ev.lmd_per_hour, _expected_lmd(probs, 93.0), places=3)
+
+        # 1b) E2 Bibeak + E2 Tequila + neutral (single High, 5h ramp -> 5/10/85)
+        alpha_h = 1.0 - 0.5 * (5.0 / 12.0)
+        probs_h = {
+            2: (1.0 - alpha_h) * 0.30 + alpha_h * 0.05,
+            3: (1.0 - alpha_h) * 0.50 + alpha_h * 0.10,
+            4: (1.0 - alpha_h) * 0.20 + alpha_h * 0.85,
+        }
+        ev_h = evaluate_trading_post(tp3, (bibeak, tequila, filler), ctx, self.cfg_252, duration_hours=12.0)
+        self.assertAlmostEqual(ev_h.lmd_per_hour, _expected_lmd(probs_h, 3.0), places=3)
 
         # 2) E2 Shamare + E2 Tequila + E0 Bibeak (Slight x2, 3h ramp -> 13/22/65)
         alpha2 = 1.0 - 0.5 * (3.0 / 12.0)
@@ -1109,13 +1119,22 @@ class FullBaseSkillsTests(unittest.TestCase):
         from src.evaluator import compute_drone_value
 
         # 2-5-2 (TP Lv3, Gold Lv2/2/1, EXP Lv3/3):
+        #   Balanced Gold mode always applies when both TPs and Factories exist:
         #   Gold = 0.05 * (5/6) * 500 = 20.8333...
         #   EXP Lv3 = 0.05 * (1000/3) = 16.6667...
-        #   TP Lv3 = 0.05 * (1450 / 3.39) = 21.3864...
-        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="parity", gold_mode="uncapped"), 0.05 * 1450.0 / 3.39, places=4)
-        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="parity", gold_mode="balanced"), 0.05 * (5.0 / 6.0) * 500.0, places=4)
-        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="gold", gold_mode="uncapped"), 4.0 * 0.05 * (5.0 / 6.0) * 500.0, places=4)
-        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="exp", gold_mode="uncapped"), 4.0 * 0.05 * (1000.0 / 3.0), places=4)
+        #   TP-only base (no Factories) uses TP Lv3 = 0.05 * (1450 / 3.39) = 21.3864...
+        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="parity"), 0.05 * (5.0 / 6.0) * 500.0, places=4)
+        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="gold"), 4.0 * 0.05 * (5.0 / 6.0) * 500.0, places=4)
+        self.assertAlmostEqual(compute_drone_value(self.cfg_252, focus="exp"), 4.0 * 0.05 * (1000.0 / 3.0), places=4)
+        cfg_tp_only = build_full_base_config(
+            self.base_config,
+            tp_levels=[3],
+            gold_levels=[],
+            exp_levels=[],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        self.assertAlmostEqual(compute_drone_value(cfg_tp_only, focus="parity"), 0.05 * 1450.0 / 3.39, places=4)
 
         # Gold-only layout (no EXP, balanced skips TP)
         cfg_gold_only = build_full_base_config(
@@ -1126,7 +1145,7 @@ class FullBaseSkillsTests(unittest.TestCase):
             power_levels=[3],
             dorm_levels=[1, 1, 1, 1],
         )
-        self.assertAlmostEqual(compute_drone_value(cfg_gold_only, focus="parity", gold_mode="balanced"), 0.05 * (5.0 / 6.0) * 500.0, places=4)
+        self.assertAlmostEqual(compute_drone_value(cfg_gold_only, focus="parity"), 0.05 * (5.0 / 6.0) * 500.0, places=4)
 
     def test_drone_valuation_toggle_updates_objective(self) -> None:
         from src.evaluator import compute_drone_value, evaluate_full_cyclic_schedule
@@ -1134,12 +1153,13 @@ class FullBaseSkillsTests(unittest.TestCase):
         greyy = _make_op(self.db, "Greyy", elite=0)
         filler = _make_op(self.db, "12F", elite=0)
         s = {"power_1": (greyy,), "fac_1": (filler,)}
-        dval = compute_drone_value(self.cfg_243, focus="parity", gold_mode="uncapped")
+        dval = compute_drone_value(self.cfg_243, focus="parity")
         ev0 = evaluate_full_cyclic_schedule([s], 12.0, self.cfg_243, drone_lmd_value=0.0)
         ev1 = evaluate_full_cyclic_schedule([s], 12.0, self.cfg_243, drone_lmd_value=dval)
+        self.assertGreater(ev1.drone_bonus_per_hour, 0.0)
         self.assertAlmostEqual(
             ev1.objective_per_hour - ev0.objective_per_hour,
-            dval * ev1.avg_drone_rate_per_hour,
+            ev1.drone_bonus_per_hour,
             places=4,
         )
 
@@ -1326,6 +1346,312 @@ class FullBaseSkillsTests(unittest.TestCase):
             op_prior_room_hours={bibeak.char_id: 5.0},
         )
         self.assertGreater(ev_t5.rooms["tp_1"].lmd_per_hour, ev_t0.rooms["tp_1"].lmd_per_hour)
+
+    def test_tailoring_stacking_lv3_and_lv2(self) -> None:
+        shamare = _make_op(self.db, "Shamare", elite=2)  # slight + Whispers (+90% w/ 2 others)
+        bibeak = _make_op(self.db, "Bibeak", elite=2)    # high
+        kafka = _make_op(self.db, "Kafka", elite=2)      # high
+        tequila = _make_op(self.db, "Tequila", elite=2)
+        filler = _make_op(self.db, "12F", elite=0)
+
+        cfg_lv2 = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[2],
+            exp_levels=[2],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+
+        # At identical efficiency (+90% from Shamare Whispers + 3% innate),
+        # high+slight (Shamare+Bibeak+Tequila) > slight-only (Shamare+12F+Tequila)
+        # AND high+high (Bibeak+Kafka+Tequila) > high-only (Bibeak+12F+Tequila)
+        for cfg, fid in ((self.cfg_252, "tp_1"), (cfg_lv2, "tp_1")):
+            ev_slight = evaluate_full_shift({fid: (shamare, filler, tequila)}, cfg, duration_hours=12.0)
+            ev_high_slight = evaluate_full_shift({fid: (shamare, bibeak, tequila)}, cfg, duration_hours=12.0)
+            self.assertAlmostEqual(ev_slight.rooms[fid].efficiency_pct, ev_high_slight.rooms[fid].efficiency_pct)
+            self.assertGreater(ev_high_slight.rooms[fid].lmd_per_hour, ev_slight.rooms[fid].lmd_per_hour)
+
+            ev_high = evaluate_full_shift({fid: (bibeak, filler, tequila)}, cfg, duration_hours=12.0)
+            ev_high_high = evaluate_full_shift({fid: (bibeak, kafka, tequila)}, cfg, duration_hours=12.0)
+            self.assertAlmostEqual(ev_high.rooms[fid].efficiency_pct, ev_high_high.rooms[fid].efficiency_pct)
+            self.assertGreater(ev_high_high.rooms[fid].lmd_per_hour, ev_high.rooms[fid].lmd_per_hour)
+
+        # Verify stacked high+slight reaches exact {2: 0.04, 3: 0.08, 4: 0.88} ceiling with prior_hours >= 4
+        ev_sat = evaluate_full_shift(
+            {"tp_1": (shamare, bibeak, tequila)},
+            self.cfg_252,
+            duration_hours=12.0,
+            op_prior_room_hours={shamare.char_id: 4.0, bibeak.char_id: 4.0},
+        )
+        # expected gold/order = 0.04*2 + 0.08*3 + 0.88*4 = 3.84
+        # expected LMD/order = 3.84*500 + 0.88*500 = 2360
+        # expected base hours = 0.04*2.4 + 0.08*3.5 + 0.88*4.6 = 4.424
+        # efficiency = 90 + 3 = 93% -> speed_mult = 1.93
+        expected_lmd_hr = (1.93 / 4.424) * 2360.0
+        self.assertAlmostEqual(ev_sat.rooms["tp_1"].lmd_per_hour, expected_lmd_hr, places=3)
+
+    def test_storage_and_order_limit_cap_modeling(self) -> None:
+        from optimize_base import _format_room_output
+        from src.evaluator import build_base_context, evaluate_factory, evaluate_trading_post
+
+        ctx = build_base_context({}, self.cfg_252)
+        tp3 = self.cfg_252["facilities"]["trading_posts"][0]
+        # 1) Jaye E1+ with high-efficiency non-limit teammates (Exusiai + Lemuen: +80% -> penalty 8 -> limit 2) stalls early
+        jaye = _make_op(self.db, "Jaye", elite=1)
+        exu = _make_op(self.db, "Exusiai", elite=2)
+        lemuen = _make_op(self.db, "Lemuen", elite=2)
+        sa = _make_op(self.db, "SilverAsh", elite=2)
+        swire2 = _make_op(self.db, "Swire the Elegant Wit", elite=2)
+
+        ev_jaye_starved = evaluate_trading_post(
+            tp3, (jaye, exu, lemuen), ctx, self.cfg_252, duration_hours=12.0, cap_window_hours=12.0
+        )
+        ev_jaye_raw = evaluate_trading_post(tp3, (jaye, exu, lemuen), ctx, self.cfg_252, duration_hours=12.0)
+        self.assertEqual(ev_jaye_starved.effective_order_limit, 2)
+        self.assertTrue(ev_jaye_starved.capped_by_storage)
+        self.assertLess(ev_jaye_starved.hours_to_cap, 4.0)
+        self.assertLess(ev_jaye_starved.lmd_per_hour, ev_jaye_raw.lmd_per_hour * 0.35)
+
+        # Jaye + SilverAsh + Swire2 keeps order limit high -> uncapped over 12h
+        ev_jaye_ok = evaluate_trading_post(
+            tp3, (jaye, sa, swire2), ctx, self.cfg_252, duration_hours=12.0, cap_window_hours=12.0
+        )
+        self.assertFalse(ev_jaye_ok.capped_by_storage)
+        self.assertGreater(ev_jaye_ok.hours_to_cap, 12.0)
+        self.assertGreater(ev_jaye_ok.lmd_per_hour, ev_jaye_starved.lmd_per_hour * 3.0)
+
+        # Formatting appends [CAP X.Xh] only when capped_by_storage is True
+        _, out_cap = _format_room_output(ev_jaye_starved)
+        _, out_ok = _format_room_output(ev_jaye_ok)
+        self.assertIn("[CAP ", out_cap)
+        self.assertNotIn("[CAP ", out_ok)
+
+        # 2) Lv.1 Gold Factory (cap=24, weight=2 -> 12 bars): Haze E0 (+30% Gold, +0 cap) caps at 12/12 = 1.00 Gold/hr,
+        #    while Cuora E1 (+10% prod, +10 cap -> 17 bars) stays uncapped (> 12h)
+        fac_g1 = next(f for f in self.cfg_252["facilities"]["factories"] if f["level"] == 1 and f["product"] == "F_GOLD")
+        haze = _make_op(self.db, "Haze", elite=0)
+        cuora = _make_op(self.db, "Cuora", elite=1)
+        ev_haze = evaluate_factory(fac_g1, (haze,), ctx, self.cfg_252, duration_hours=12.0, cap_window_hours=12.0)
+        ev_cuora = evaluate_factory(fac_g1, (cuora,), ctx, self.cfg_252, duration_hours=12.0, cap_window_hours=12.0)
+        self.assertTrue(ev_haze.capped_by_storage)
+        self.assertLess(ev_haze.hours_to_cap, 12.0)
+        self.assertAlmostEqual(ev_haze.gold_produced_per_hour, 1.0, places=4)
+        self.assertFalse(ev_cuora.capped_by_storage)
+        self.assertGreater(ev_cuora.hours_to_cap, 12.0)
+
+        # 2b) Lv.2 Gold Factory (cap=36, weight=2 -> 18 bars): Aroma E2 + Gravel E1 caps at 18/12 = 1.50 Gold/hr
+        fac_g2 = next(f for f in self.cfg_252["facilities"]["factories"] if f["level"] == 2 and f["product"] == "F_GOLD")
+        aroma = _make_op(self.db, "Aroma", elite=2)
+        gravel = _make_op(self.db, "Gravel", elite=1)
+        ev_g2_cap = evaluate_factory(
+            fac_g2,
+            (aroma, gravel),
+            ctx,
+            self.cfg_252,
+            duration_hours=12.0,
+            op_prior_room_hours={aroma.char_id: 12.0},
+            cap_window_hours=12.0,
+        )
+        self.assertTrue(ev_g2_cap.capped_by_storage)
+        self.assertLess(ev_g2_cap.hours_to_cap, 12.0)
+        self.assertAlmostEqual(ev_g2_cap.gold_produced_per_hour, 1.5, places=4)
+
+        # 3) Lv.2 EXP Factory (cap=36, weight=3 -> 12 items): Popukar E0 (-12 cap -> 8 items) caps < 12h with EXP partner
+        cfg_exp2 = build_full_base_config(
+            self.base_config, tp_levels=[3], gold_levels=[2], exp_levels=[2], power_levels=[3], dorm_levels=[1, 1, 1, 1]
+        )
+        fac_e2 = next(f for f in cfg_exp2["facilities"]["factories"] if f["product"] == "F_EXP")
+        popukar = _make_op(self.db, "Popukar", elite=0)
+        castle = _make_op(self.db, "Castle-3", elite=0, level=30)
+        ev_pop = evaluate_factory(fac_e2, (popukar, castle), ctx, cfg_exp2, duration_hours=12.0, cap_window_hours=12.0)
+        self.assertTrue(ev_pop.capped_by_storage)
+        self.assertLess(ev_pop.hours_to_cap, 12.0)
+
+    def test_room_aware_drone_dumping_valuation(self) -> None:
+        from src.evaluator import (
+            build_base_context,
+            compute_drone_value,
+            evaluate_full_cyclic_schedule,
+            evaluate_trading_post,
+        )
+
+        proviso = _make_op(self.db, "Proviso", elite=2)
+        closure = _make_op(self.db, "Closure", elite=2)
+        pepe = _make_op(self.db, "Pepe", elite=2)
+        shamare = _make_op(self.db, "Shamare", elite=2)
+        bibeak = _make_op(self.db, "Bibeak", elite=2)
+        tequila = _make_op(self.db, "Tequila", elite=2)
+        filler = _make_op(self.db, "12F", elite=0)
+
+        cfg_lv2_tp = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[3],
+            exp_levels=[3],
+            power_levels=[3, 3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        tp3 = self.cfg_252["facilities"]["trading_posts"][0]
+        tp2 = cfg_lv2_tp["facilities"]["trading_posts"][0]
+        ctx = build_base_context({}, self.cfg_252)
+
+        ev_p2 = evaluate_trading_post(tp2, (proviso,), ctx, cfg_lv2_tp, duration_hours=12.0)
+        ev_p3 = evaluate_trading_post(tp3, (proviso,), ctx, self.cfg_252, duration_hours=12.0)
+        ev_cl = evaluate_trading_post(tp3, (closure,), ctx, self.cfg_252, duration_hours=12.0)
+        ev_pe = evaluate_trading_post(tp3, (pepe,), ctx, self.cfg_252, duration_hours=12.0)
+        ev_tail = evaluate_trading_post(
+            tp3,
+            (shamare, bibeak, tequila),
+            ctx,
+            self.cfg_252,
+            duration_hours=12.0,
+            op_prior_room_hours={shamare.char_id: 4.0, bibeak.char_id: 4.0},
+        )
+        self.assertAlmostEqual(ev_p2.drone_lmd_per_drone, 38.73, delta=0.05)
+        self.assertAlmostEqual(ev_p3.drone_lmd_per_drone, 33.19, delta=0.05)
+        self.assertAlmostEqual(ev_cl.drone_lmd_per_drone, 25.00, places=3)
+        self.assertAlmostEqual(ev_pe.drone_lmd_per_drone, 0.0, places=5)
+        self.assertAlmostEqual(ev_tail.drone_lmd_per_drone, 0.05 * 2360.0 / 4.424, places=3)
+
+        # TP-only base (no Factories): Proviso Lv.2 TP beats vanilla (~21.39) by > 1.7x
+        cfg_tp_only_lv2 = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[],
+            exp_levels=[],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        dval = compute_drone_value(cfg_tp_only_lv2, focus="parity")
+        s_prov_only = {"tp_1": (proviso,), "power_1": (_make_op(self.db, "Greyy", elite=0),)}
+        ev_u = evaluate_full_cyclic_schedule([s_prov_only], 12.0, cfg_tp_only_lv2, drone_lmd_value=dval)
+        self.assertGreater(ev_u.drone_bonus_per_hour / ev_u.avg_drone_rate_per_hour, 38.0)
+        self.assertIn("Trading Post 1", ev_u.drone_target_summary)
+
+        # Balanced with Gold deficit (Proviso Lv.2 TP burns > 1 Gold/hr, 1 idle Gold Fac makes 0.84/hr):
+        # Phase 1 sends drones to Gold Factory first (20.83/drone to clear deficit), then Phase 3 sends
+        # remaining drones to EXP Factory (16.67/drone > self-funded Gold+Proviso ~13.55/drone)
+        s_prov = {"tp_1": (proviso,), "fac_1": (filler,), "power_1": (_make_op(self.db, "Greyy", elite=0),)}
+        dval_b = compute_drone_value(cfg_lv2_tp, focus="parity")
+        ev_def = evaluate_full_cyclic_schedule([s_prov], 12.0, cfg_lv2_tp, drone_lmd_value=dval_b)
+        self.assertIn("Gold Factory", ev_def.drone_target_summary)
+        self.assertIn("EXP Factory", ev_def.drone_target_summary)
+        def_rate = ev_def.drone_bonus_per_hour / ev_def.avg_drone_rate_per_hour
+        self.assertGreater(def_rate, 16.67)
+        self.assertLessEqual(def_rate, 21.0)
+
+        # Balanced with Gold surplus (2 Gold Facs producing > 1.67/hr vs 1 vanilla TP burning ~0.85/hr):
+        cfg_surp = build_full_base_config(
+            self.base_config,
+            tp_levels=[2],
+            gold_levels=[3, 3],
+            exp_levels=[3],
+            power_levels=[3, 3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        s_surp = {"tp_1": (proviso,), "fac_1": (_make_op(self.db, "Purestream", elite=2), _make_op(self.db, "Gravel", elite=1)), "fac_2": (_make_op(self.db, "Vanilla", elite=0), _make_op(self.db, "Jessica", elite=0))}
+        ev_surp = evaluate_full_cyclic_schedule([s_surp], 12.0, cfg_surp, drone_lmd_value=dval_b)
+        self.assertIn("Trading Post 1", ev_surp.drone_target_summary)
+
+    def test_declarative_partner_requirements(self) -> None:
+        from src.skills import (
+            EMPTY_PARTNER_REQUIREMENTS,
+            collect_roster_partner_requirements,
+        )
+
+        self.assertEqual(collect_roster_partner_requirements([]), EMPTY_PARTNER_REQUIREMENTS)
+
+        lemuen = _make_op(self.db, "Lemuen", elite=2)
+        exu = _make_op(self.db, "Exusiai", elite=2)
+        exu_alt = _make_op(self.db, "Exusiai the New Covenant", elite=2)
+        pozemka = _make_op(self.db, "Pozëmka", elite=2)
+        myrtle = _make_op(self.db, "Myrtle", elite=2)
+        minimalist = _make_op(self.db, "Minimalist", elite=2)
+        nasti = _make_op(self.db, "Nasti", elite=2)
+        saria = _make_op(self.db, "Saria", elite=2)
+        silence_alt = _make_op(self.db, "Silence the Paradigmatic", elite=2)
+
+        reqs = collect_roster_partner_requirements([lemuen, pozemka, nasti])
+        self.assertTrue(reqs.matches_operator(exu, "TRADING", "LMD"))
+        self.assertTrue(reqs.matches_operator(exu_alt, "TRADING", "LMD"))
+        self.assertEqual(reqs.partner_ranking_bonus(exu, "TRADING", "LMD"), 30.0)
+        self.assertFalse(reqs.matches_operator(exu, "MANUFACTURE", "F_GOLD"))
+
+        self.assertTrue(reqs.matches_operator(myrtle, "TRADING", "LMD"))
+        self.assertTrue(reqs.matches_operator(minimalist, "MANUFACTURE", "F_EXP"))
+
+        self.assertTrue(reqs.matches_operator(saria, "MANUFACTURE", "F_GOLD"))
+        self.assertFalse(reqs.matches_operator(saria, "MANUFACTURE", "F_EXP"))
+        self.assertFalse(reqs.matches_operator(silence_alt, "MANUFACTURE", "F_GOLD"))
+
+    def test_regime_property_predicates_ignore_regime_name(self) -> None:
+        from src.full_base_optimizer import _evaluate_stage2_regime, _strip_unlocked_support
+
+        cfg = build_full_base_config(
+            self.base_config,
+            tp_levels=[3, 3],
+            gold_levels=[3, 3],
+            exp_levels=[3],
+            power_levels=[3, 3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        eunectes = _make_op(self.db, "Eunectes", elite=2)
+        pudding = _make_op(self.db, "Pudding", elite=2)
+        lancet = _make_op(self.db, "Lancet-2", elite=0)
+        friston = _make_op(self.db, "Friston-3", elite=0)
+        gnosis = _make_op(self.db, "Gnosis", elite=2)
+        chongyue = _make_op(self.db, "Chongyue", elite=2)
+
+        reg_eun = _evaluate_stage2_regime(
+            "custom_arbitrary_name_1",
+            (eunectes,),
+            {"power_1": (lancet,), "power_2": (friston,)},
+            (),
+            (),
+            [],
+            0,
+            cfg,
+        )
+        self.assertTrue(reg_eun.is_eunectes_automation)
+        self.assertFalse(reg_eun.is_clean_baseline)
+        stripped_eun = _strip_unlocked_support(reg_eun, [eunectes, lancet, friston], cfg, set())
+        kept_ids = {op.char_id for ops in stripped_eun.power_assignments.values() for op in ops}
+        self.assertIn(lancet.char_id, kept_ids)
+        self.assertIn(friston.char_id, kept_ids)
+
+        reg_pud = _evaluate_stage2_regime(
+            "custom_arbitrary_name_2",
+            (pudding,),
+            {"power_1": (lancet,), "power_2": (friston,)},
+            (),
+            (),
+            [],
+            0,
+            cfg,
+        )
+        self.assertTrue(reg_pud.is_pudding_overclock)
+        stripped_pud = _strip_unlocked_support(reg_pud, [pudding, lancet, friston], cfg, set())
+        kept_pud = {op.char_id for ops in stripped_pud.power_assignments.values() for op in ops}
+        self.assertIn(lancet.char_id, kept_pud)
+        self.assertIn(friston.char_id, kept_pud)
+
+        reg_karlan = _evaluate_stage2_regime(
+            "custom_arbitrary_name_3", (gnosis,), {"power_1": (), "power_2": ()}, (), (), [], 0, cfg
+        )
+        self.assertTrue(reg_karlan.is_karlan)
+        self.assertFalse(reg_karlan.is_clean_baseline)
+
+        reg_sui = _evaluate_stage2_regime(
+            "custom_arbitrary_name_4", (chongyue,), {"power_1": (), "power_2": ()}, (), (), [], 0, cfg
+        )
+        self.assertTrue(reg_sui.is_sui_wp)
+        self.assertFalse(reg_sui.is_clean_baseline)
+
+        reg_clean = _evaluate_stage2_regime(
+            "custom_arbitrary_name_5", (), {"power_1": (), "power_2": ()}, (), (), [], 0, cfg
+        )
+        self.assertTrue(reg_clean.is_clean_baseline)
 
 
 if __name__ == "__main__":
