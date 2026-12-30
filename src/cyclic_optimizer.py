@@ -2304,10 +2304,21 @@ def optimize_cyclic_three_shifts(
                 free_after_forced = [dorm_free_cap_by_t[t] - forced_support_rest[t] for t in range(3)]
                 if any(f < 0 for f in free_after_forced):
                     continue
+                tp_max_slots = max(
+                    (int(tp["max_operators"]) for tp in facs_cfg.get("trading_posts", [])),
+                    default=0,
+                )
+                has_solo_tp_op = any(
+                    sk.buff_id == "trade_ord_pepe[000]" for op in owned_ops for sk in op.trading_skills
+                )
+                # A 1-op Pepe TP saves (tp_max_slots - 1) working slots on up to 2 shifts = up to (tp_max_slots - 1) rest slots
+                solo_tp_rest_savings = max(0, tp_max_slots - 1) if has_solo_tp_op else 0
+                eff_prod_slots = min(prod_slots, len(owned_ops))
+                min_prod_rest_needed = max(0, int(math.ceil(1.5 * eff_prod_slots)) - solo_tp_rest_savings)
                 if (
-                    prod_slots > 0
+                    eff_prod_slots > 0
                     and dorm_rec * shift_hours > 1e-9
-                    and sum(free_after_forced) - flex_support_rest < int(math.ceil(1.5 * prod_slots))
+                    and sum(free_after_forced) - flex_support_rest < min_prod_rest_needed
                 ):
                     continue
                 feasible_entries.append((triple, tsig, support_drains_by_t, dorm_free_cap_by_t))

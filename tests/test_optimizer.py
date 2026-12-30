@@ -448,6 +448,74 @@ class BaseOptimizerTests(unittest.TestCase):
         self.assertTrue(set(ids_a).isdisjoint(set(ids_b)))
         self.assertTrue(ev_custom.steady_state_feasible)
 
+    def test_full_roster_tp_candidate_ranking_quotas_and_solo_pepe(self) -> None:
+        from src.full_base_optimizer import generate_room_teams_full, select_candidates_for_facility_full
+        from src.optimizer import _fill_partial_rooms
+        from src.skills import BaseTokens, collect_roster_partner_requirements
+
+        all_ops: list[OwnedOperator] = []
+        for cid, o in self.db.items():
+            r = int(o["rarity"])
+            me = 0 if r <= 2 else (1 if r == 3 else 2)
+            all_ops.append(
+                OwnedOperator(
+                    char_id=cid,
+                    name=o["name"],
+                    rarity=r,
+                    profession=o["profession"],
+                    nation_id=o.get("nation_id", ""),
+                    group_id=o.get("group_id", ""),
+                    team_id=o.get("team_id", ""),
+                    elite=me,
+                    level=30,
+                    max_morale=float(o.get("max_morale", 24.0)),
+                    active_skills=resolve_active_skills(o["base_skills"], elite=me, level=30),
+                    sub_profession=o.get("sub_profession", ""),
+                )
+            )
+        cfg_fb = build_full_base_config(
+            self.config, [3, 3], [2, 2, 1], [3, 3], power_levels=[3, 3], dorm_levels=[1, 1, 1, 1]
+        )
+        reqs = collect_roster_partner_requirements(all_ops)
+        tok = BaseTokens(full_base_active=True, dorm_operators_count=20)
+        tp = cfg_fb["facilities"]["trading_posts"][0]
+
+        cands = select_candidates_for_facility_full(
+            all_ops, tp, tok, reqs, max_candidates=40, config=cfg_fb, duration_hours=12.0
+        )
+        cand_names = {op.name for op in cands}
+        for must_have in (
+            "Closure",
+            "Pepe",
+            "Bibeak",
+            "Kafka",
+            "Lappland",
+            "Kichisei",
+            "Siege",
+            "Mantra",
+            "Taraxacum",
+            "Violet Mizutsune Orchid",
+        ):
+            self.assertIn(must_have, cand_names, f"Missing {must_have} from top-40 TP candidates")
+        for no_tp_skill in ("Ines", "W", "Ulpianus"):
+            self.assertNotIn(no_tp_skill, cand_names, f"Zero-skill trigger {no_tp_skill} crowded TP pool")
+
+        teams = generate_room_teams_full(all_ops, tp, tok, cfg_fb, reqs, duration_hours=12.0, max_teams=140)
+        team_name_sets = [frozenset(op.name for op in t.operators) for t in teams]
+        self.assertIn(frozenset({"Pepe"}), team_name_sets)
+        closure_teams = [t for t in teams if any(op.name == "Closure" for op in t.operators)]
+        self.assertGreaterEqual(len(closure_teams), 4, f"Too few Closure teams retained: {len(closure_teams)}")
+        self.assertTrue(
+            frozenset({"Shamare", "Bibeak", "Tequila"}) in team_name_sets
+            or frozenset({"Shamare", "Kafka", "Tequila"}) in team_name_sets,
+            "Missing high-premium Shamare+Tailoring+Tequila combo",
+        )
+
+        pepe = _make_op(self.db, "Pepe", elite=2, level=30)
+        fillers = [_make_op(self.db, "12F", elite=0, level=30), _make_op(self.db, "Yato", elite=0, level=30)]
+        filled = _fill_partial_rooms({"tp_1": (pepe,)}, [tp], fillers, {pepe.char_id})
+        self.assertEqual(filled["tp_1"], (pepe,))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,8 @@ SPECIAL_BUFF_PREFIXES: tuple[str, ...] = (
     "trade_ord_law",
     "trade_ord_against",
     "trade_ord_long",
+    "trade_ord_closure",
+    "trade_ord_pepe",
     "trade_ord_vodfox",
     "trade_ord_wt&cost",
     "trade_ord_spd&wt",
@@ -45,6 +47,7 @@ SPECIAL_BUFF_PREFIXES: tuple[str, ...] = (
     "trade_ord_spd&cost_P",
     "trade_ord_limit&cost_P",
     "trade_ord_line_gold",
+    "trade_ord_line_durin",
     "trade_ord_spd&gold",
     "trade_ord_spd&limit_tag",
     "trade_ord_spd_ext",
@@ -521,6 +524,15 @@ def generate_room_teams(
         _evaluate_team_candidate(facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours)
         for combo in combinations(candidates, team_size)
     ]
+    # Efficiency-immune Trading operators (e.g. Pepe) produce full output solo and save teammate + Dorm slots
+    if facility["room_type"] == "TRADING" and team_size > 1:
+        for op in candidates:
+            if any(sk.buff_id == "trade_ord_pepe[000]" for sk in op.trading_skills):
+                scored.append(
+                    _evaluate_team_candidate(
+                        facility, (op,), clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+                    )
+                )
     scored.sort(key=lambda t: (-t.primary_value, t.max_drain))
 
     if len(scored) <= max_teams:
@@ -559,11 +571,36 @@ def generate_room_teams(
         by_gold = sorted(scored, key=lambda t: (-t.gold_prod_per_hour, t.max_drain))
         _add_with_quota(by_gold, limit=25, max_per_op=10)
     elif facility["room_type"] == "TRADING":
-        by_lmd_per_gold = sorted(
-            scored,
-            key=lambda t: (-(t.lmd_per_hour / max(t.gold_cons_per_hour, 1e-6)), -t.lmd_per_hour),
+        lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
+        zero_gold = sorted(
+            (t for t in scored if t.gold_cons_per_hour <= 1e-9 and t.lmd_per_hour > 1e-9),
+            key=lambda t: (len(t.operators), t.max_drain, -t.lmd_per_hour),
         )
-        _add_with_quota(by_lmd_per_gold, limit=25, max_per_op=10)
+        _add_with_quota(zero_gold, limit=8, max_per_op=4)
+
+        by_premium = sorted(
+            (
+                t
+                for t in scored
+                if t.gold_cons_per_hour > 1e-9 and (t.lmd_per_hour - lmd_per_gold * t.gold_cons_per_hour) > 1e-6
+            ),
+            key=lambda t: (
+                -(t.lmd_per_hour - lmd_per_gold * t.gold_cons_per_hour),
+                -t.lmd_per_hour,
+                t.max_drain,
+            ),
+        )
+        _add_with_quota(by_premium, limit=24, max_per_op=8)
+
+        by_ratio = sorted(
+            (
+                t
+                for t in scored
+                if t.gold_cons_per_hour > 1e-9 and (t.lmd_per_hour / t.gold_cons_per_hour) > lmd_per_gold + 1.0
+            ),
+            key=lambda t: (-round(t.lmd_per_hour / t.gold_cons_per_hour, 1), -t.lmd_per_hour, t.max_drain),
+        )
+        _add_with_quota(by_ratio, limit=12, max_per_op=4)
 
     cross_teams = [t for t in scored if t.has_cross_room_feature]
     _add_with_quota(cross_teams, limit=25, max_per_op=8)
@@ -938,6 +975,12 @@ def _fill_partial_rooms(
         fid = fac["id"]
         cap = int(fac["max_operators"])
         cur = list(out.get(fid, ()))
+        if fac["room_type"] == "TRADING" and any(
+            sk.buff_id == "trade_ord_pepe[000]" for op in cur for sk in op.trading_skills
+        ):
+            # Efficiency-immune TP operator (Pepe) gains 0 output from teammates; do not burn filler morale/Dorms
+            out[fid] = tuple(cur)
+            continue
         while len(cur) < cap and remaining:
             op = remaining.pop(0)
             cur.append(op)

@@ -1031,10 +1031,26 @@ def _skill_structure_synergy_bonus(
                 bonus += 45.0 * max(0, slots - 1)
             elif bid.startswith("trade_ord_long"):
                 bonus += 35.0
+            elif bid.startswith("trade_ord_closure"):
+                bonus += 30.0
+            elif bid.startswith("trade_ord_pepe"):
+                bonus += 90.0
+            elif bid in ("trade_ord_wt&cost[010]", "trade_ord_wt&cost[011]", "trade_ord_wt&cost[012]"):
+                bonus += 45.0
+            elif bid.startswith("trade_ord_wt&cost"):
+                bonus += 28.0
             elif bid.startswith("trade_ord_spd_variable"):
                 bonus += 50.0
+            elif bid == "trade_ord_spd&share[002]":
+                bonus += 20.0 * max(0, slots - 1)
+            elif bid == "trade_ord_spd&share[001]":
+                bonus += 10.0 * max(0, slots - 1)
             elif bid.startswith("trade_ord_spd&share"):
                 bonus += 15.0 * max(0, slots - 1)
+            elif bid.startswith("trade_ord_spd&limit_tag"):
+                bonus += 15.0 * max(0, slots - 1)
+            elif bid in ("trade_ord_spd&tag[010]", "trade_ord_spd&tag[020]"):
+                bonus += 20.0
             elif bid.startswith("trade_ord_spd&cost_P"):
                 bonus += 65.0
             elif bid.startswith((
@@ -1068,6 +1084,10 @@ def _skill_structure_synergy_bonus(
                 bonus += 30.0
             elif bid.startswith(("manu_prod_spd_double", "manu_formula_spd_P")):
                 bonus += 35.0
+            elif bid == "manu_formula_spd&bd[001]":
+                bonus += 10.0
+            elif bid.startswith("manu_formula_spd&cost_bd"):
+                bonus += 15.0
             elif bid.startswith("manu_prod_spd_bd_n1") and tokens.dorm_operators_count > 0:
                 bonus += 40.0
             elif bid in PINUS_SYLVESTRIS_BUFF_IDS and tokens.cc_pinus_exp_eff != 0:
@@ -1201,36 +1221,27 @@ def select_candidates_for_facility_full(
         else:
             fillers.append(op)
 
-    # Sort specials purely by exact solo evaluator output + skill-structure synergy potential
-    specials.sort(
-        key=lambda op: (
-            -_estimate_op_candidate_potential(
-                op, facility, clean_ctx, config, partner_reqs, duration_hours=duration_hours
-            ),
-            -op.rarity,
-            op.name,
+    # Rank specials and pure scalars on the same effective-% scale so strong synergy ops
+    # and strong pure scalars both survive without zero-skill triggers displacing real producers.
+    innate_bonus = 1.0 if clean_ctx is not None and config is not None else 0.0
+    scored_pool: list[tuple[float, int, OwnedOperator]] = []
+    for op in specials:
+        pot = _estimate_op_candidate_potential(
+            op, facility, clean_ctx, config, partner_reqs, duration_hours=duration_hours
         )
-    )
+        scored_pool.append((pot, 1, op))
     single_scalars.sort(key=lambda x: (-x[0], -x[1].rarity, x[1].name))
     universal_scalars.sort(key=lambda x: (-x[0], -x[1].rarity, x[1].name))
+    for eff_sum, op in single_scalars:
+        scored_pool.append((eff_sum + innate_bonus, 0, op))
+    for eff_sum, op in universal_scalars:
+        scored_pool.append((eff_sum + innate_bonus, 0, op))
+
+    scored_pool.sort(key=lambda item: (-item[0], -item[1], -item[2].rarity, item[2].name))
 
     chosen: list[OwnedOperator] = []
     seen: set[str] = set()
-
-    # Reserve room for top scalars even when specials list is long
-    spec_limit = max(20, eff_cap - 8) if len(specials) > eff_cap - 6 else len(specials)
-    for op in specials[:spec_limit]:
-        chosen.append(op)
-        seen.add(op.char_id)
-
-    for _, op in single_scalars:
-        if len(chosen) >= eff_cap:
-            break
-        if op.char_id not in seen:
-            chosen.append(op)
-            seen.add(op.char_id)
-
-    for _, op in universal_scalars:
+    for _, _, op in scored_pool:
         if len(chosen) >= eff_cap:
             break
         if op.char_id not in seen:
@@ -1667,6 +1678,15 @@ def generate_room_teams_full(
     clean_ctx = _clean_full_base_context(
         config, tokens, regime_elite_facs=regime_elite_facs, regime_sui_facs=regime_sui_facs
     )
+    solo_pepe_combos: list[tuple[OwnedOperator, ...]] = (
+        [
+            (op,)
+            for op in candidates
+            if any(sk.buff_id == "trade_ord_pepe[000]" for sk in op.trading_skills)
+        ]
+        if (facility["room_type"] == "TRADING" and team_size > 1)
+        else []
+    )
     if eval_cache is not None:
         room_type = facility["room_type"]
         base_key = (
@@ -1697,6 +1717,15 @@ def generate_room_teams_full(
                 )
                 eval_cache[ckey] = tc
             scored.append(tc)
+        for combo in solo_pepe_combos:
+            ckey = (base_key, (combo[0].char_id,))
+            tc = eval_cache.get(ckey)
+            if tc is None:
+                tc = _evaluate_team_candidate_full(
+                    facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+                )
+                eval_cache[ckey] = tc
+            scored.append(tc)
     else:
         scored = [
             _evaluate_team_candidate_full(
@@ -1704,6 +1733,12 @@ def generate_room_teams_full(
             )
             for combo in combinations(candidates, team_size)
         ]
+        for combo in solo_pepe_combos:
+            scored.append(
+                _evaluate_team_candidate_full(
+                    facility, combo, clean_ctx, config, duration_hours, cap_window_hours=cap_window_hours
+                )
+            )
     other_room = "MANUFACTURE" if facility["room_type"] == "TRADING" else "TRADING"
     scored.sort(
         key=lambda t: (
@@ -1745,11 +1780,36 @@ def generate_room_teams_full(
         by_gold = sorted(scored, key=lambda t: (-t.gold_prod_per_hour, t.max_drain))
         _add_with_quota(by_gold, limit=15, max_per_op=6)
     elif facility["room_type"] == "TRADING":
-        by_lmd_per_gold = sorted(
-            scored,
-            key=lambda t: (-(t.lmd_per_hour / max(t.gold_cons_per_hour, 1e-6)), -t.lmd_per_hour),
+        lmd_per_gold = float(config["economics"]["lmd_per_gold_bar"])
+        zero_gold = sorted(
+            (t for t in scored if t.gold_cons_per_hour <= 1e-9 and t.lmd_per_hour > 1e-9),
+            key=lambda t: (len(t.operators), t.max_drain, -t.lmd_per_hour),
         )
-        _add_with_quota(by_lmd_per_gold, limit=15, max_per_op=6)
+        _add_with_quota(zero_gold, limit=6, max_per_op=4)
+
+        by_premium = sorted(
+            (
+                t
+                for t in scored
+                if t.gold_cons_per_hour > 1e-9 and (t.lmd_per_hour - lmd_per_gold * t.gold_cons_per_hour) > 1e-6
+            ),
+            key=lambda t: (
+                -(t.lmd_per_hour - lmd_per_gold * t.gold_cons_per_hour),
+                -t.lmd_per_hour,
+                t.max_drain,
+            ),
+        )
+        _add_with_quota(by_premium, limit=20, max_per_op=6)
+
+        by_ratio = sorted(
+            (
+                t
+                for t in scored
+                if t.gold_cons_per_hour > 1e-9 and (t.lmd_per_hour / t.gold_cons_per_hour) > lmd_per_gold + 1.0
+            ),
+            key=lambda t: (-round(t.lmd_per_hour / t.gold_cons_per_hour, 1), -t.lmd_per_hour, t.max_drain),
+        )
+        _add_with_quota(by_ratio, limit=10, max_per_op=4)
 
     cross_teams = [t for t in scored if t.has_cross_room_feature]
     _add_with_quota(cross_teams, limit=12, max_per_op=5)

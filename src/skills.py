@@ -1001,19 +1001,24 @@ PARTNER_SYNERGY_RULES: tuple[PartnerSynergyRule, ...] = (
         trigger_buff_ids=frozenset({"trade_ord_spd&cost_P[000]"}),
         room_types=frozenset({"TRADING"}),
         partner_names=frozenset({"Lappland"}),
-        ranking_bonus=30.0,
+        ranking_bonus=55.0,
     ),
     PartnerSynergyRule(
         trigger_buff_ids=frozenset({"trade_ord_limit&cost_P[020]", "trade_ord_spd_ext[020]", "trade_ord_spd_ext[021]"}),
-        room_types=frozenset({"TRADING", "MANUFACTURE"}),
+        room_types=frozenset({"TRADING"}),
         partner_names=frozenset({"Vigil"}),
         ranking_bonus=30.0,
+    ),
+    PartnerSynergyRule(
+        trigger_buff_ids=frozenset({"trade_ord_spd_ext[020]", "trade_ord_spd_ext[021]"}),
+        room_types=frozenset({"MANUFACTURE"}),
+        partner_names=frozenset({"Vigil"}),
     ),
     PartnerSynergyRule(
         trigger_buff_ids=frozenset({"trade_ord_spd_par[000]", "trade_ord_spd&par[001]"}),
         room_types=frozenset({"TRADING"}),
         partner_names=frozenset({"Siege"}),
-        ranking_bonus=30.0,
+        ranking_bonus=35.0,
     ),
     PartnerSynergyRule(
         trigger_buff_ids=frozenset({"trade_ord_spd_par[000]", "trade_ord_spd&par[001]"}),
@@ -1036,19 +1041,16 @@ PARTNER_SYNERGY_RULES: tuple[PartnerSynergyRule, ...] = (
         trigger_buff_ids=frozenset({"trade_ord_par&per[000]", "trade_ord_par&per[001]"}),
         room_types=frozenset({"TRADING", "MANUFACTURE"}),
         partner_names=frozenset({"Ines"}),
-        ranking_bonus=30.0,
     ),
     PartnerSynergyRule(
         trigger_buff_ids=frozenset({"trade_ord_par&per[001]"}),
         room_types=frozenset({"TRADING", "MANUFACTURE"}),
         partner_names=frozenset({"W"}),
-        ranking_bonus=30.0,
     ),
     PartnerSynergyRule(
         trigger_buff_ids=frozenset({"trade_ord_spd_ext[000]", "trade_ord_spd_ext[001]"}),
         room_types=frozenset({"TRADING", "MANUFACTURE"}),
         partner_names=frozenset({"Ulpianus"}),
-        ranking_bonus=30.0,
     ),
     PartnerSynergyRule(
         trigger_buff_ids=frozenset({"manu_prod_spd_double[000]"}),
