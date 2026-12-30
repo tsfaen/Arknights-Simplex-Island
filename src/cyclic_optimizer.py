@@ -13,6 +13,7 @@ from ortools.linear_solver import pywraplp
 
 from src.evaluator import (
     FullCyclicEvaluation,
+    _compute_cc_drains_internal,
     build_full_base_context,
     compute_room_drains,
     evaluate_control_center,
@@ -27,19 +28,26 @@ from src.evaluator import (
 )
 from src.full_base_optimizer import (
     CCPowerRegime,
+    FlexCCCand,
     Stage2TeamExtras,
     SupportOfficeCand,
     SupportPowerCand,
     SupportReceptionCand,
+    _CORE_ARCHETYPE_CC_TAGS,
+    _DORM_TOKEN_TAGS,
+    _SUI_CC_TAGS,
     _TOKEN_OFFICE_TAG_TO_DEMAND,
     _add_milp_drone_valuation_terms,
     _add_stage2_cross_room_terms,
     _add_support_faction_terms,
+    _build_flex_cc_candidates,
     _build_free_support_candidates,
     _build_local_team_context,
     _cc_only_token_signature,
+    _cc_sec_bonus,
     _clean_full_base_context,
     _collect_locked_stationed_names,
+    _complete_cc_with_globals,
     _compute_stage2_team_extras,
     _discover_cc_groups,
     _discover_dorm_token_ops,
@@ -49,6 +57,7 @@ from src.full_base_optimizer import (
     _eval_power_op_score,
     _evaluate_stage2_regime,
     _has_tf_skill,
+    _layout_base_hourly_values,
     _make_dummy_dorm_op,
     _op_drone_score,
     _owned_token_demand,
@@ -84,6 +93,7 @@ from src.skills import (
     collect_roster_partner_requirements,
     is_alter_operator,
     parse_control_skill,
+    parse_dorm_skill,
     parse_office_skill,
 )
 
@@ -207,10 +217,63 @@ def _compute_team_op_drains(
     return out
 
 
+_MORALE_THRESHOLD_BUFF_IDS: frozenset[str] = frozenset({
+    "control_costToBD[000]",
+    "control_mp_cost&bd1[000]",
+    "control_mp_cost&bd2[000]",
+})
+
+
+def _is_fixed_cc_regime(reg: CCPowerRegime, allow_immortal_cc_reuse: bool = True) -> bool:
+    """Return True if a CC lineup must stay fixed instead of using Flex CC MILP."""
+    if allow_immortal_cc_reuse and reg.is_immortal_cc:
+        return True
+    cc_ops = reg.cc_ops
+    if any(
+        parse_control_skill(sk).special_tag == "mlynar_business"
+        for op in cc_ops
+        for sk in op.skills_for_room("CONTROL")
+    ):
+        return True
+    if sum(1 for op in cc_ops if op.team_id == "mujica") >= 3:
+        return True
+    has_threshold = any(
+        sk.buff_id in _MORALE_THRESHOLD_BUFF_IDS
+        for op in cc_ops
+        for sk in op.skills_for_room("CONTROL")
+    )
+    has_ling_reset = any(
+        sk.buff_id == "control_facCostReset[000]"
+        for op in cc_ops
+        for sk in op.skills_for_room("CONTROL")
+    )
+    if has_threshold and not has_ling_reset:
+        return True
+    return False
+
+
+def _extract_atomic_cc_core(
+    reg: CCPowerRegime,
+    allow_immortal_cc_reuse: bool = True,
+) -> tuple[OwnedOperator, ...]:
+    """Extract atomic synergy-preserving CC core ops (or full CC for fixed-CC archetypes)."""
+    if _is_fixed_cc_regime(reg, allow_immortal_cc_reuse=allow_immortal_cc_reuse):
+        return reg.cc_ops
+    return tuple(
+        op
+        for op in reg.cc_ops
+        if any(
+            parse_control_skill(sk).special_tag in _CORE_ARCHETYPE_CC_TAGS
+            for sk in op.skills_for_room("CONTROL")
+        )
+    )
+
+
 def _compute_regime_support_drains(
     reg: CCPowerRegime,
     config: dict[str, Any],
     duration_hours: float,
+    effective_cc_count: int | None = None,
 ) -> dict[str, float]:
     """Compute exact per-operator hourly morale drain for CC, Power, Office, and Reception."""
     facs = config["facilities"]
@@ -234,12 +297,31 @@ def _compute_regime_support_drains(
     assignments.update(temp_dorms)
 
     base_ctx = build_full_base_context(assignments, config, duration_hours=duration_hours)
+    if effective_cc_count is not None and effective_cc_count > len(reg.cc_ops):
+        base_ctx = replace(
+            base_ctx,
+            tokens=replace(base_ctx.tokens, cc_innate_drain_mod=-0.05 * effective_cc_count),
+        )
     drains: dict[str, float] = {}
 
     if cc_def and reg.cc_ops:
-        ev = evaluate_control_center(cc_def, reg.cc_ops, base_ctx, config)
-        for op, d in zip(ev.operators, ev.drains_per_hour):
-            drains[op.char_id] = d
+        if effective_cc_count is not None and effective_cc_count > len(reg.cc_ops):
+            pad_n = effective_cc_count - len(reg.cc_ops)
+            padded_cc = reg.cc_ops + tuple(_make_dummy_dorm_op(1000 + i) for i in range(pad_n))
+            cc_d, _ = _compute_cc_drains_internal(
+                padded_cc,
+                base_ctx.tokens.passion,
+                base_ctx.tokens.abyssal_non_dorm,
+                config,
+                abyssal_dorm=base_ctx.tokens.abyssal_dorm,
+                abyssal_dorm_full_equiv=base_ctx.tokens.abyssal_dorm_full_equiv,
+            )
+            for op, d in zip(reg.cc_ops, cc_d[: len(reg.cc_ops)]):
+                drains[op.char_id] = d
+        else:
+            ev = evaluate_control_center(cc_def, reg.cc_ops, base_ctx, config)
+            for op, d in zip(ev.operators, ev.drains_per_hour):
+                drains[op.char_id] = d
     for p_def in facs.get("power_plants", []):
         p_ops = reg.power_assignments.get(p_def["id"], ())
         if p_ops:
@@ -440,6 +522,7 @@ def _backfill_cyclic_free_support(
     *,
     shift_hours: float,
     drone_lmd_value: float,
+    extra_pinned_by_t: list[set[str]] | None = None,
 ) -> list[dict[str, tuple[OwnedOperator, ...]]]:
     """Deterministically fill open Power, Office, and Reception slots when 10-cycle safe and strictly improving."""
     facs = config["facilities"]
@@ -463,6 +546,7 @@ def _backfill_cyclic_free_support(
 
     pinned_by_t = [
         {op.char_id for ops in triple[t].dorm_token_ops.values() for op in ops}
+        | (extra_pinned_by_t[t] if extra_pinned_by_t and t < len(extra_pinned_by_t) else set())
         for t in range(n_shifts)
     ]
 
@@ -692,17 +776,6 @@ def _backfill_cyclic_free_support(
     return cur_shifts
 
 
-def _cc_sec_bonus(op: OwnedOperator) -> float:
-    """Secondary utility score for filling open Control Center slots."""
-    sc = 0.0
-    for sk in op.skills_for_room("CONTROL"):
-        info = parse_control_skill(sk)
-        sc += info.dorm_all_rec * 10.0 + (-info.cc_all_drain_mod) * 5.0 + (-info.other_room_drain_mod) * 8.0
-        if sk.buff_id.startswith(("control_upMeetingSpeed", "control_train_spd", "control_hire_spd")):
-            sc += max(1.0, float(sk.base_efficiency)) * 0.1
-    return sc
-
-
 def _backfill_cyclic_cc(
     full_shifts: list[dict[str, tuple[OwnedOperator, ...]]],
     owned_ops: list[OwnedOperator],
@@ -711,6 +784,7 @@ def _backfill_cyclic_cc(
     shift_hours: float,
     drone_lmd_value: float,
     triple: tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime] | None = None,
+    extra_pinned_by_t: list[set[str]] | None = None,
 ) -> list[dict[str, tuple[OwnedOperator, ...]]]:
     """Backfill open Control Center slots with spare ops if strictly improving & 10-cycle safe."""
     facs = config["facilities"]
@@ -730,9 +804,12 @@ def _backfill_cyclic_cc(
         return full_shifts
 
     pinned_by_t = [
-        {op.char_id for ops in triple[t].dorm_token_ops.values() for op in ops}
-        if triple is not None and t < len(triple)
-        else set()
+        (
+            {op.char_id for ops in triple[t].dorm_token_ops.values() for op in ops}
+            if triple is not None and t < len(triple)
+            else set()
+        )
+        | (extra_pinned_by_t[t] if extra_pinned_by_t and t < len(extra_pinned_by_t) else set())
         for t in range(n_shifts)
     ]
 
@@ -942,8 +1019,9 @@ def _build_cyclic_support_triples(
     allow_immortal_cc_reuse: bool = True,
     max_dorm_holders: int | None = None,
     max_alt_variants: int | None = 2,
+    flex_cc: bool = False,
 ) -> list[tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime]]:
-    """Build up to max_alt_variants 3-period support triples with valid staggered rest."""
+    """Build 3-period support triples with atomic CC cores, synced Eunectes/Lancet-2, and rotated Office tokens."""
     facs = config["facilities"]
     cc_def = facs.get("control_center")
     power_list = facs.get("power_plants", [])
@@ -970,43 +1048,71 @@ def _build_cyclic_support_triples(
 
     work_pool = [op for op in owned_ops if op.char_id not in active_dorm_ids]
     is_immortal = allow_immortal_cc_reuse and reg_main.cc_max_drain == 0.0 and len(reg_main.cc_ops) > 0
-    has_lancet_in_main = any(
-        op.name == "Lancet-2" for ops in reg_main.power_assignments.values() for op in ops
-    )
+    has_lancet_owned = any(op.name == "Lancet-2" for op in work_pool)
     has_wild_mane = any(op.name == "Wild Mane" for op in owned_ops)
     is_eun_robot_reg = reg_main.tokens.effective_power_plants > len(power_list)
 
-    off_tag_main = ""
-    if not is_immortal:
-        for op in reg_main.office_ops:
-            for sk in op.skills_for_room("HIRE"):
-                tag = parse_office_skill(sk).special_tag
-                if tag in ("whisperain_pi", "mulberry_wp", "bassline_sr"):
-                    off_tag_main = tag
-                    break
-    else:
-        off_tag_main = "whisperain_pi"
-
-    locked_off_ids: set[str] = set()
-    if office_def and off_tag_main in _TOKEN_OFFICE_TAG_TO_DEMAND and _TOKEN_OFFICE_TAG_TO_DEMAND[off_tag_main] in demand:
-        locked_off_ids = {
-            op.char_id
-            for op in reg_main.office_ops
-            if op.char_id not in active_dorm_ids
-            and any(parse_office_skill(sk).special_tag == off_tag_main for sk in op.skills_for_room("HIRE"))
-        }
+    # Map each demanded Office token tag to its owned operator in work_pool (for per-shift rotation)
+    office_token_ops: dict[str, OwnedOperator] = {}
+    if office_def:
+        for tag, d_key in _TOKEN_OFFICE_TAG_TO_DEMAND.items():
+            if d_key not in demand:
+                continue
+            cand = next(
+                (
+                    op
+                    for op in work_pool
+                    if any(parse_office_skill(sk).special_tag == tag for sk in op.skills_for_room("HIRE"))
+                ),
+                None,
+            )
+            if cand is not None:
+                office_token_ops[tag] = cand
 
     cc_slots = int(cc_def["max_operators"]) if cc_def else 0
     cc_main = tuple(op for op in reg_main.cc_ops if op.char_id not in active_dorm_ids)
-    cc_main_ids = {op.char_id for op in cc_main}
-
+    main_fixed = _is_fixed_cc_regime(reg_main, allow_immortal_cc_reuse=allow_immortal_cc_reuse)
+    core_main = tuple(
+        op
+        for op in _extract_atomic_cc_core(reg_main, allow_immortal_cc_reuse=allow_immortal_cc_reuse)
+        if op.char_id not in active_dorm_ids
+    )
+    core_main_ids = {op.char_id for op in core_main}
     cc_triples: list[tuple[tuple[OwnedOperator, ...], tuple[OwnedOperator, ...], tuple[OwnedOperator, ...]]] = []
+
+    def _complete_non_flex_triple(
+        c0_raw: tuple[OwnedOperator, ...],
+        c1_raw: tuple[OwnedOperator, ...],
+        c2_raw: tuple[OwnedOperator, ...],
+        fixed_flags: tuple[bool, bool, bool],
+    ) -> tuple[tuple[OwnedOperator, ...], tuple[OwnedOperator, ...], tuple[OwnedOperator, ...]]:
+        if flex_cc or cc_slots <= 0:
+            return (c0_raw, c1_raw, c2_raw)
+        out = [c0_raw, c1_raw, c2_raw]
+        use_cnt: dict[str, int] = {}
+        for c_t in out:
+            for op in c_t:
+                use_cnt[op.char_id] = use_cnt.get(op.char_id, 0) + 1
+        for t in range(3):
+            if fixed_flags[t] or len(out[t]) >= cc_slots:
+                continue
+            forb = set(active_dorm_ids) | {cid for cid, cnt in use_cnt.items() if cnt >= 2}
+            # Allow ops already in out[t] so _complete_cc_with_globals keeps the core intact
+            forb -= {op.char_id for op in out[t]}
+            completed = _complete_cc_with_globals(
+                list(out[t]), work_pool, cc_slots, forb, config, power_ops=None
+            )
+            old_ids = {op.char_id for op in out[t]}
+            out[t] = completed
+            for op in completed:
+                if op.char_id not in old_ids:
+                    use_cnt[op.char_id] = use_cnt.get(op.char_id, 0) + 1
+        return (out[0], out[1], out[2])
 
     if is_immortal:
         cc_triples.append((cc_main, cc_main, cc_main))
     else:
-        # Do NOT exclude non-token Power (e.g. Greyy the Lightningbearer) or Reception ops when discovering Shift B CC archetypes
-        cc_b_forbidden = cc_main_ids | active_dorm_ids | locked_off_ids
+        cc_b_forbidden = core_main_ids | active_dorm_ids
         alt_regs = generate_stage2_regimes(
             owned_ops,
             config,
@@ -1015,10 +1121,10 @@ def _build_cyclic_support_triples(
             max_regimes=None,
         )
 
-        # Rank Shift B CC archetypes strictly by CC-only synergy value (Power is staggered separately)
+        # Rank Shift B/C CC archetypes strictly by CC-only synergy value (Power is staggered separately)
         def _alt_cc_rank(r: CCPowerRegime) -> tuple[bool, bool, float, float, float]:
             t = r.tokens
-            is_unbacked_eun = (not has_lancet_in_main) and r.is_eunectes_automation
+            is_unbacked_eun = (not has_lancet_owned) and r.is_eunectes_automation
             has_karlan = (t.cc_kjerag_tp_limit > 0) or (t.cc_kjerag_3op_tp_eff > 0)
             cc_val = (
                 (25.0 if t.cc_kjerag_tp_limit > 0 else 0.0)
@@ -1044,126 +1150,48 @@ def _build_cyclic_support_triples(
         alt_regs_dedup = sorted(best_by_cc_sig.values(), key=_alt_cc_rank)
         seen_cc_sigs: set[tuple[frozenset[str], frozenset[str], frozenset[str]]] = set()
 
-        def _build_cc_variant(alt_cc_ops: tuple[OwnedOperator, ...]) -> None:
-            alt_disjoint = [
-                op
-                for op in alt_cc_ops
-                if op.char_id not in active_dorm_ids
-                and op.char_id not in cc_main_ids
-                and (has_lancet_in_main or not _is_eunectes_power_bot(op))
-            ]
-            if len(cc_main) >= 4 and len(alt_disjoint) >= 2:
-                core_3 = cc_main[:3]
-                flex_2 = cc_main[3:]
-                core_has_global = any(
-                    parse_control_skill(sk).global_tp_eff > 0
-                    or parse_control_skill(sk).global_fac_eff > 0
-                    or parse_control_skill(sk).special_tag == "lgd_global_fac_3"
-                    for op in core_3
-                    for sk in op.skills_for_room("CONTROL")
-                )
-
-                alt_groups = _discover_cc_groups(alt_disjoint)
-                karlan_ids = {o.char_id for o in alt_groups["karlan"]}
-                babel_ids = {o.char_id for o in alt_groups["babel"]}
-                has_karlan_pair = len(karlan_ids) >= 2
-                has_babel_pair = len(babel_ids) >= 2
-
-                def _alt_key(op: OwnedOperator) -> tuple[int, bool, bool, bool, str]:
-                    if core_has_global:
-                        if has_babel_pair and op.char_id in babel_ids:
-                            pair_rank = 0
-                        elif has_karlan_pair and op.char_id in karlan_ids:
-                            pair_rank = 1
-                        else:
-                            pair_rank = 2
-                    else:
-                        if has_karlan_pair and op.char_id in karlan_ids:
-                            pair_rank = 0
-                        elif has_babel_pair and op.char_id in babel_ids:
-                            pair_rank = 1
-                        else:
-                            pair_rank = 2
-                    infos = [parse_control_skill(sk) for sk in op.skills_for_room("CONTROL")]
-                    is_global_only = any(i.global_tp_eff > 0 or i.global_fac_eff > 0 for i in infos) and not any(
-                        i.special_tag in ("wisadel_babel", "mlynar_business", "gnosis_karlan", "reignfrost_karlan")
-                        for i in infos
-                    )
-                    is_synergy = op.char_id in babel_ids or op.char_id in karlan_ids or any(
-                        i.special_tag in ("wisadel_babel", "mlynar_business", "gnosis_karlan", "reignfrost_karlan")
-                        for i in infos
-                    )
-                    is_drain_red = any(i.cc_all_drain_mod < 0 for i in infos)
-                    if core_has_global:
-                        return (pair_rank, is_global_only, not is_synergy, not is_drain_red, op.name)
-                    return (pair_rank, not is_synergy, is_global_only, not is_drain_red, op.name)
-
-                alt_disjoint.sort(key=_alt_key)
-                alt_2 = tuple(alt_disjoint[:2])
-                cc2_seed = list(flex_2) + list(alt_2)
-                cc2_seed_ids = {op.char_id for op in cc2_seed}
-                excl_extra = (
-                    active_dorm_ids
-                    | {op.char_id for op in core_3}
-                    | cc2_seed_ids
-                    | locked_off_ids
-                )
-                alt_rest = [op for op in alt_disjoint[2:] if not _is_eunectes_power_bot(op) and op.char_id not in excl_extra]
-                seen_extra = {op.char_id for op in alt_rest}
-                for op in work_pool:
-                    if op.char_id in excl_extra or op.char_id in seen_extra or _has_tf_skill(op) or _is_eunectes_power_bot(op):
-                        continue
-                    if not op.skills_for_room("CONTROL"):
-                        continue
-                    alt_rest.append(op)
-                    seen_extra.add(op.char_id)
-
-                scored_extra: list[tuple[float, float, str, OwnedOperator]] = []
-                for op in alt_rest:
-                    est_val = _estimate_cc_extra_value(cc2_seed, op, config, power_ops=None)
-                    drain_est = sum(
-                        parse_control_skill(sk).self_drain_mod + parse_control_skill(sk).cc_all_drain_mod
-                        for sk in op.skills_for_room("CONTROL")
-                    )
-                    scored_extra.append((-est_val, drain_est, op.name, op))
-                scored_extra.sort()
-                alt_extra = tuple(row[3] for row in scored_extra[: max(0, cc_slots - len(flex_2) - len(alt_2))])
-                cc_0 = core_3 + flex_2
-                cc_1 = core_3 + alt_2
-                cc_2_base = list(flex_2) + list(alt_2) + list(alt_extra)
-                if len(cc_2_base) < cc_slots:
-                    cc_2 = _pad_cc_ops(
-                        cc_2_base,
-                        work_pool,
-                        cc_slots,
-                        forbidden_ids=(
-                            active_dorm_ids
-                            | {op.char_id for op in core_3}
-                            | locked_off_ids
-                        ),
-                    )
-                else:
-                    cc_2 = tuple(cc_2_base[:cc_slots])
-            else:
-                cc_0 = cc_main
-                cc_1 = cc_main
-                cc_2 = tuple(alt_disjoint)
-
+        def _emit_cc_triple(
+            c0_raw: tuple[OwnedOperator, ...],
+            c1_raw: tuple[OwnedOperator, ...],
+            c2_raw: tuple[OwnedOperator, ...],
+            fixed_flags: tuple[bool, bool, bool],
+        ) -> None:
+            c0, c1, c2 = _complete_non_flex_triple(c0_raw, c1_raw, c2_raw, fixed_flags)
             sig = (
-                frozenset(o.char_id for o in cc_0),
-                frozenset(o.char_id for o in cc_1),
-                frozenset(o.char_id for o in cc_2),
+                frozenset(o.char_id for o in c0),
+                frozenset(o.char_id for o in c1),
+                frozenset(o.char_id for o in c2),
             )
             if sig not in seen_cc_sigs:
                 seen_cc_sigs.add(sig)
-                cc_triples.append((cc_0, cc_1, cc_2))
+                cc_triples.append((c0, c1, c2))
 
         for alt_r in alt_regs_dedup:
             if max_alt_variants is not None and len(cc_triples) >= max(1, max_alt_variants):
                 break
-            _build_cc_variant(alt_r.cc_ops)
+            alt_fixed = _is_fixed_cc_regime(alt_r, allow_immortal_cc_reuse=allow_immortal_cc_reuse)
+            alt_core = tuple(
+                op
+                for op in _extract_atomic_cc_core(alt_r, allow_immortal_cc_reuse=allow_immortal_cc_reuse)
+                if op.char_id not in active_dorm_ids
+                and op.char_id not in core_main_ids
+                and (has_lancet_owned or not _is_eunectes_power_bot(op))
+            )
+            # Pattern A: Overlapping dual-shift alt (when both main & alt cores fit together on Shift 1)
+            if (
+                not main_fixed
+                and not alt_fixed
+                and len(alt_core) > 0
+                and len(core_main) + len(alt_core) <= cc_slots
+            ):
+                _emit_cc_triple(core_main, core_main + alt_core, alt_core, (False, False, False))
+                if max_alt_variants is not None and len(cc_triples) >= max(1, max_alt_variants):
+                    break
+            # Pattern B: Non-overlapping (main on S0+S1, alt on S2)
+            _emit_cc_triple(core_main, core_main, alt_core, (main_fixed, main_fixed, alt_fixed))
+
         if not cc_triples:
-            _build_cc_variant(())
+            _emit_cc_triple(core_main, core_main, (), (main_fixed, main_fixed, False))
 
     max_morale = float(config["morale"]["max_morale"])
     dorm_rec = float(config["morale"]["dorm_recovery_per_hour"])
@@ -1181,24 +1209,67 @@ def _build_cyclic_support_triples(
         for op in reg_main.power_assignments.get(p_def["id"], ())
         if op.name in OPERATION_PLATFORM_NAMES
     ]
+    lancet_op = next((op for op in work_pool if op.name == "Lancet-2"), None)
+    greyy_alt_op = next((op for op in work_pool if op.name == "Greyy the Lightningbearer"), None)
+    has_greyy_in_main = any(
+        op.name == "Greyy the Lightningbearer"
+        for ops in reg_main.power_assignments.values()
+        for op in ops
+    )
 
     def _keep_token_power_only(
         raw_pa: dict[str, tuple[OwnedOperator, ...]],
         cc_t: tuple[OwnedOperator, ...],
         off_t: tuple[OwnedOperator, ...],
+        allow_lancet_t: bool,
     ) -> dict[str, tuple[OwnedOperator, ...]]:
         out: dict[str, tuple[OwnedOperator, ...]] = {}
+        has_eun_t = any(_is_eunectes_power_bot(op) for op in cc_t)
+        cc_off_ids = {op.char_id for op in cc_t} | {op.char_id for op in off_t}
         for p_def in power_list:
             pid = p_def["id"]
             kept: list[OwnedOperator] = []
             for op in raw_pa.get(pid, ()):
-                if op.name in ("Lancet-2", "Greyy the Lightningbearer") and (is_eun_robot_reg or op.name == "Greyy the Lightningbearer"):
-                    kept.append(op)
+                if op.char_id in cc_off_ids:
+                    continue
+                if op.name == "Lancet-2":
+                    if allow_lancet_t and has_eun_t:
+                        kept.append(op)
+                elif op.name == "Greyy the Lightningbearer":
+                    if not has_eun_t:
+                        kept.append(op)
                 elif op.name == "'Justice Knight'" and has_wild_mane:
                     kept.append(op)
-                elif is_eun_robot_reg and op.name in OPERATION_PLATFORM_NAMES and reg_main.is_eunectes_automation:
+                elif is_eun_robot_reg and op.name in OPERATION_PLATFORM_NAMES and has_eun_t:
                     kept.append(op)
             out[pid] = tuple(kept)
+
+        # Strictly synchronize Lancet-2 onto shift t whenever Eunectes is in cc_t (and budget allows)
+        if allow_lancet_t and has_eun_t and lancet_op is not None and lancet_op.char_id not in cc_off_ids:
+            already_has_lancet = any(
+                op.char_id == lancet_op.char_id for ops in out.values() for op in ops
+            )
+            if not already_has_lancet and power_list:
+                target_pid = next(
+                    (p_def["id"] for p_def in power_list if not out.get(p_def["id"])),
+                    power_list[0]["id"],
+                )
+                out[target_pid] = (lancet_op,)
+
+        # Ensure Greyy alt is kept on a non-Eunectes shift when main used Greyy
+        if (
+            has_greyy_in_main
+            and not has_eun_t
+            and greyy_alt_op is not None
+            and greyy_alt_op.char_id not in cc_off_ids
+            and not any(op.name == "Greyy the Lightningbearer" for ops in out.values() for op in ops)
+            and power_list
+        ):
+            target_pid = next((p_def["id"] for p_def in power_list if not out.get(p_def["id"])), None)
+            if target_pid is not None and not any(
+                op.name in OPERATION_PLATFORM_NAMES for ops in out.values() for op in ops
+            ):
+                out[target_pid] = (greyy_alt_op,)
 
         if (
             _has_pudding_in_cc(cc_t)
@@ -1218,11 +1289,7 @@ def _build_cyclic_support_triples(
                     if op.name in OPERATION_PLATFORM_NAMES
                 ]
                 if len(kept_bots) < 2:
-                    excl_ids = (
-                        {op.char_id for op in cc_t}
-                        | {op.char_id for op in off_t}
-                        | {op.char_id for ops in out.values() for op in ops}
-                    )
+                    excl_ids = cc_off_ids | {op.char_id for ops in out.values() for op in ops}
                     cand_bots: list[OwnedOperator] = []
                     seen_bot_ids: set[str] = set()
                     for op in main_power_bots + [
@@ -1249,23 +1316,47 @@ def _build_cyclic_support_triples(
 
     triples_out: list[tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime]] = []
     for v_idx, (cc_0, cc_1, cc_2) in enumerate(cc_triples):
-        cc_0_ids = {op.char_id for op in cc_0}
-        cc_1_ids = {op.char_id for op in cc_1}
-        cc_2_ids = {op.char_id for op in cc_2}
+        cc_by_t = (cc_0, cc_1, cc_2)
+        cc_ids_by_t = tuple({op.char_id for op in cc_t} for cc_t in cc_by_t)
 
-        # Office: ONLY lock token-producing Office op when its token is actually demanded; else MILP chooses!
-        off_0: tuple[OwnedOperator, ...] = ()
-        off_1: tuple[OwnedOperator, ...] = ()
-        off_2: tuple[OwnedOperator, ...] = ()
-        if office_def and locked_off_ids:
-            cand_tok_off = tuple(
-                op
-                for op in reg_main.office_ops
-                if op.char_id in locked_off_ids and op.char_id not in cc_0_ids
-            )
-            if cand_tok_off:
-                off_0 = cand_tok_off
-                off_1 = tuple(op for op in off_0 if op.char_id not in cc_1_ids)
+        # Unlocked per-shift Office token rotation matching each shift's CC archetype (<= 2 shifts/op)
+        off_by_t: list[tuple[OwnedOperator, ...]] = [(), (), ()]
+        if office_def and office_token_ops and not reg_main.is_clean_baseline:
+            off_used: dict[str, int] = {}
+            for t in range(3):
+                has_sui_t = any(
+                    parse_control_skill(sk).special_tag in _SUI_CC_TAGS
+                    for op in cc_by_t[t]
+                    for sk in op.skills_for_room("CONTROL")
+                )
+                if has_sui_t and "mulberry_wp" in office_token_ops:
+                    prim_tag = "mulberry_wp"
+                elif t in (0, 1) and reg_main.has_office_tag("bassline_sr") and "bassline_sr" in office_token_ops:
+                    prim_tag = "bassline_sr"
+                elif "whisperain_pi" in office_token_ops:
+                    prim_tag = "whisperain_pi"
+                elif "bassline_sr" in office_token_ops:
+                    prim_tag = "bassline_sr"
+                elif "mulberry_wp" in office_token_ops:
+                    prim_tag = "mulberry_wp"
+                else:
+                    prim_tag = ""
+                order: list[str] = []
+                if prim_tag:
+                    order.append(prim_tag)
+                for fb_tag in ("whisperain_pi", "bassline_sr", "mulberry_wp"):
+                    if fb_tag != prim_tag and fb_tag in office_token_ops:
+                        order.append(fb_tag)
+                for tag in order:
+                    cand_off = office_token_ops[tag]
+                    if off_used.get(cand_off.char_id, 0) >= 2:
+                        continue
+                    if cand_off.char_id in cc_ids_by_t[t]:
+                        continue
+                    off_by_t[t] = (cand_off,)
+                    off_used[cand_off.char_id] = off_used.get(cand_off.char_id, 0) + 1
+                    break
+        off_0, off_1, off_2 = off_by_t
         off_0_ids = {op.char_id for op in off_0}
         off_1_ids = {op.char_id for op in off_1}
         off_2_ids = {op.char_id for op in off_2}
@@ -1275,16 +1366,25 @@ def _build_cyclic_support_triples(
         rec_1: tuple[OwnedOperator, ...] = ()
         rec_2: tuple[OwnedOperator, ...] = ()
 
-        # Power: ONLY lock token-critical Power Plant operators (Lancet-2, Greyy alt, Justice Knight w/ Wild Mane, robot count)
-        p_excl_0 = cc_0_ids | off_0_ids
-        p_excl_1 = cc_1_ids | off_1_ids
-        p_excl_2 = cc_2_ids | off_2_ids
+        # Power: strictly sync Lancet-2 <-> Eunectes across all 3 shifts (max 2 shifts for Lancet-2)
+        p_excl_0 = cc_ids_by_t[0] | off_0_ids
+        p_excl_1 = cc_ids_by_t[1] | off_1_ids
+        p_excl_2 = cc_ids_by_t[2] | off_2_ids
         raw_pa_0, raw_pa_1, raw_pa_2 = _pick_staggered_power(
             work_pool, power_list, reg_main.power_assignments, p_excl_0, p_excl_1, p_excl_2, is_immortal
         )
-        pa_0 = _keep_token_power_only(raw_pa_0, cc_0, off_0)
-        pa_1 = _keep_token_power_only(raw_pa_1, cc_1, off_1)
-        pa_2 = _keep_token_power_only(raw_pa_2, cc_2, off_2)
+        lancet_used = 0
+        pa_list: list[dict[str, tuple[OwnedOperator, ...]]] = []
+        for t, (raw_pa_t, cc_t, off_t) in enumerate(
+            ((raw_pa_0, cc_0, off_0), (raw_pa_1, cc_1, off_1), (raw_pa_2, cc_2, off_2))
+        ):
+            has_eun_t = any(_is_eunectes_power_bot(op) for op in cc_t)
+            allow_l = has_eun_t and (lancet_used < 2)
+            pa_t = _keep_token_power_only(raw_pa_t, cc_t, off_t, allow_lancet_t=allow_l)
+            if any(op.name == "Lancet-2" for ops in pa_t.values() for op in ops):
+                lancet_used += 1
+            pa_list.append(pa_t)
+        pa_0, pa_1, pa_2 = pa_list
 
         tag_suffix = "" if v_idx == 0 else f"_v{v_idx}"
         regs: list[CCPowerRegime] = []
@@ -1305,9 +1405,22 @@ def _build_cyclic_support_triples(
                 )
             )
 
+        is_flex_by_t = [
+            flex_cc
+            and cc_def is not None
+            and (not _is_fixed_cc_regime(regs[t], allow_immortal_cc_reuse=allow_immortal_cc_reuse))
+            and len(regs[t].cc_ops) < cc_slots
+            for t in range(3)
+        ]
+
         # Check whether any fixed support op burns too much morale for its assigned periods
-        # (e.g., low dorm recovery configs): drop its last worked period cleanly.
-        s_drains = [_compute_regime_support_drains(r, config, shift_hours) for r in regs]
+        # (using effective full cc_slots innate drain on Flex CC shifts)
+        s_drains = [
+            _compute_regime_support_drains(
+                regs[t], config, shift_hours, effective_cc_count=(cc_slots if is_flex_by_t[t] else None)
+            )
+            for t in range(3)
+        ]
         all_sids = {cid for sd in s_drains for cid in sd}
         overloaded_by_t: list[set[str]] = [set(), set(), set()]
         for cid in all_sids:
@@ -1330,6 +1443,16 @@ def _build_cyclic_support_triples(
                 pid: tuple(op for op in ops if op.char_id not in drop_ids)
                 for pid, ops in rt.power_assignments.items()
             }
+            # Keep Eunectes <-> Lancet-2 strictly coupled if either was dropped
+            still_has_eun = any(_is_eunectes_power_bot(op) for op in new_cc)
+            still_has_lancet = any(op.name == "Lancet-2" for ops in new_pa.values() for op in ops)
+            if still_has_lancet and not still_has_eun:
+                new_pa = {
+                    pid: tuple(op for op in ops if op.name != "Lancet-2")
+                    for pid, ops in new_pa.items()
+                }
+            elif still_has_eun and not still_has_lancet:
+                new_cc = tuple(op for op in new_cc if not _is_eunectes_power_bot(op))
             new_off = tuple(op for op in rt.office_ops if op.char_id not in drop_ids)
             new_rec = tuple(op for op in rt.reception_ops if op.char_id not in drop_ids)
             regs[t] = _evaluate_stage2_regime(
@@ -1343,17 +1466,24 @@ def _build_cyclic_support_triples(
                 config,
                 duration_hours=shift_hours,
             )
-            s_drains[t] = _compute_regime_support_drains(regs[t], config, shift_hours)
+            is_flex_by_t[t] = (
+                flex_cc
+                and cc_def is not None
+                and (not _is_fixed_cc_regime(regs[t], allow_immortal_cc_reuse=allow_immortal_cc_reuse))
+                and len(regs[t].cc_ops) < cc_slots
+            )
+            s_drains[t] = _compute_regime_support_drains(
+                regs[t], config, shift_hours, effective_cc_count=(cc_slots if is_flex_by_t[t] else None)
+            )
 
-            # Re-pad dropped Control Center slot(s) with morale-safe spare CC operators before MILP
-            if cc_def and len(new_cc) < cc_slots:
+            # Re-pad dropped Control Center slot(s) on NON-flex shifts before MILP
+            if (not is_flex_by_t[t]) and cc_def and len(new_cc) < cc_slots:
                 has_lancet_t = any(
                     op.name == "Lancet-2" for ops in new_pa.values() for op in ops
                 )
                 max_one_shift_drain = min(max_morale, 2.0 * dorm_rec * shift_hours) / shift_hours
                 forbidden_pad = (
                     active_dorm_ids
-                    | locked_off_ids
                     | drop_ids
                     | {op.char_id for op in new_cc}
                     | {op.char_id for ops in new_pa.values() for op in ops}
@@ -1442,6 +1572,12 @@ def _build_cyclic_support_triples(
                     duration_hours=shift_hours,
                     op_start_morale=start_m_t,
                 )
+            if is_flex_by_t[t] and cc_def is not None:
+                # Match full cc_slots innate drain so team generation & op_drains match final packed CC
+                regs[t] = replace(
+                    regs[t],
+                    tokens=replace(regs[t].tokens, cc_innate_drain_mod=-0.05 * cc_slots),
+                )
 
         triples_out.append((regs[0], regs[1], regs[2]))
 
@@ -1468,6 +1604,498 @@ def _build_cyclic_support_triple(
     )[0]
 
 
+def _add_flex_cc_production_terms(
+    solver: Any,
+    shift_tag: str,
+    cc_vars: list[tuple[FlexCCCand, Any]],
+    rvars: dict[str, list[tuple[TeamCandidate, Any]]],
+    tpl_by_key: dict[str, RoomTemplate],
+    reg_t: CCPowerRegime,
+    config: dict[str, Any],
+    shift_hours: float,
+    sw: float,
+    gold_acc: BalancedGoldAccumulator,
+    gold_prod_terms: list[Any],
+    gold_lmd_eq_terms: list[Any],
+    exp_terms: list[Any],
+    sec_terms: list[Any],
+) -> None:
+    """Add exact linear global TP (+7%), global Factory (+2%/+3%), and Sakiko Gold (+1%) Flex CC terms."""
+    if not cc_vars:
+        return
+    facs = config["facilities"]
+    econ = config["economics"]
+    lmd_per_gold = float(econ["lmd_per_gold_bar"])
+    gold_base_hr = float(econ["gold_factory_base_bars_per_hour"])
+    exp_base_map = econ["exp_factory_base_exp_per_hour"]
+    num_tps = max(1, len(facs.get("trading_posts", [])))
+    num_gold_facs = max(1, sum(1 for f in facs.get("factories", []) if f.get("product") == "F_GOLD"))
+    clean_ctx = _clean_full_base_context(
+        config,
+        reg_t.tokens,
+        regime_elite_facs=reg_t.regime_elite_facs,
+        regime_sui_facs=reg_t.regime_sui_facs,
+    )
+
+    # Secondary CC tie-break
+    for fc, v in cc_vars:
+        sec_terms.append((sw * (0.002 * fc.sec_bonus + 0.0005)) * v)
+
+    # 1. Global TP +7% (exact boolean OR + ratio-bucketed McCormick bounds into gold_acc)
+    if reg_t.tokens.cc_global_tp_eff < 7.0 - 1e-6:
+        tp7_vars = [v for fc, v in cc_vars if fc.global_tp_eff >= 7.0 - 1e-6]
+        if tp7_vars:
+            y_gtp = solver.BoolVar(f"{shift_tag}_y_gtp")
+            solver.Add(y_gtp <= solver.Sum(tp7_vars))
+            for v in tp7_vars:
+                solver.Add(y_gtp >= v)
+            buckets: dict[tuple[float, float], list[Any]] = {}
+            for k, pairs in rvars.items():
+                facility = tpl_by_key[k].representative
+                if facility["room_type"] != "TRADING":
+                    continue
+                for tc, x in pairs:
+                    if tc.lmd_per_hour <= 1e-9 and tc.gold_cons_per_hour <= 1e-9:
+                        continue
+                    has_jaye = any(
+                        sk.buff_id in ("trade_ord_spd_diff[000]", "trade_ord_limit_count[000]")
+                        for op in tc.operators
+                        for sk in op.trading_skills
+                    )
+                    if not has_jaye:
+                        dlmd = 1.4 * tc.drone_lmd_per_drone
+                        dgc = 1.4 * tc.drone_gold_per_drone
+                    else:
+                        local_ctx = _build_local_team_context(facility, tc.operators, clean_ctx)
+                        ev0 = evaluate_trading_post(
+                            facility, tc.operators, local_ctx, config,
+                            duration_hours=shift_hours, cap_window_hours=shift_hours,
+                        )
+                        tok1 = replace(local_ctx.tokens, cc_global_tp_eff=7.0)
+                        ev1 = evaluate_trading_post(
+                            facility, tc.operators, replace(local_ctx, tokens=tok1), config,
+                            duration_hours=shift_hours, cap_window_hours=shift_hours,
+                        )
+                        dlmd = max(0.0, ev1.lmd_per_hour - ev0.lmd_per_hour)
+                        dgc = max(0.0, ev1.gold_consumed_per_hour - ev0.gold_consumed_per_hour)
+                    if dlmd > 1e-6 or dgc > 1e-6:
+                        key_b = (round(dlmd, 4), round(dgc, 5))
+                        buckets.setdefault(key_b, []).append(x)
+            bal_gold = uses_balanced_gold(config)
+            for b_idx, ((dlmd_b, dgc_b), b_vars) in enumerate(buckets.items()):
+                s_b = solver.Sum(b_vars)
+                ub_b = float(num_tps)
+                u_b = solver.NumVar(0.0, ub_b, f"{shift_tag}_gtp_u_{b_idx}")
+                solver.Add(u_b <= ub_b * y_gtp)
+                solver.Add(u_b <= s_b)
+                if bal_gold:
+                    solver.Add(u_b >= s_b - ub_b * (1.0 - y_gtp))
+                gold_acc.add_stream(u_b, sw * dlmd_b, sw * dgc_b)
+
+    # 2. Global Factory +2% / +3% (atomic LGD >= 2 gating with BoolVar y_gfac3)
+    base_gfac = reg_t.tokens.cc_global_fac_eff
+    if base_gfac < 3.0 - 1e-6:
+        core_lgd = sum(1 for o in reg_t.cc_ops if o.group_id == "lgd")
+        core_has_lgd_anchor = any(
+            parse_control_skill(sk).special_tag == "lgd_global_fac_3"
+            for o in reg_t.cc_ops
+            for sk in o.skills_for_room("CONTROL")
+        )
+        lgd_anchor_vars = [v for fc, v in cc_vars if fc.is_lgd_fac3_anchor]
+        lgd_flex_vars = [v for fc, v in cc_vars if fc.is_lgd]
+        fac2_vars = [v for fc, v in cc_vars if fc.global_fac_eff >= 2.0 - 1e-6]
+
+        y_gfac3: Any | None = None
+        if (core_has_lgd_anchor or lgd_anchor_vars) and (core_lgd + len(lgd_flex_vars) >= 2):
+            y_gfac3 = solver.BoolVar(f"{shift_tag}_y_gfac3")
+            if not core_has_lgd_anchor:
+                solver.Add(y_gfac3 <= solver.Sum(lgd_anchor_vars))
+            solver.Add(2 * y_gfac3 <= core_lgd + solver.Sum(lgd_flex_vars))
+
+        y_gfac2: Any | None = None
+        if base_gfac < 2.0 - 1e-6 and (fac2_vars or y_gfac3 is not None):
+            y_gfac2 = solver.NumVar(0.0, 1.0, f"{shift_tag}_y_gfac2")
+            g2_rhs_terms: list[Any] = list(fac2_vars)
+            if y_gfac3 is not None:
+                g2_rhs_terms.append(y_gfac3)
+            solver.Add(y_gfac2 <= solver.Sum(g2_rhs_terms))
+
+        if y_gfac2 is not None or y_gfac3 is not None:
+            step2 = max(0.0, 2.0 - base_gfac) if y_gfac2 is not None else 0.0
+            step3 = max(0.0, 3.0 - max(2.0, base_gfac)) if y_gfac3 is not None else 0.0
+            for k, pairs in rvars.items():
+                tpl = tpl_by_key[k]
+                facility = tpl.representative
+                if facility["room_type"] != "MANUFACTURE":
+                    continue
+                prod = facility.get("product", "F_GOLD")
+                lv = int(facility["level"])
+                req = float(tpl.required_count)
+                if lv >= 2:
+                    if prod == "F_GOLD":
+                        rate_gp = 0.01 * gold_base_hr * req
+                        rate_gl = rate_gp * lmd_per_gold
+                        if y_gfac2 is not None and step2 > 0:
+                            gold_prod_terms.append((sw * rate_gp * step2) * y_gfac2)
+                            gold_lmd_eq_terms.append((sw * rate_gl * step2) * y_gfac2)
+                        if y_gfac3 is not None and step3 > 0:
+                            gold_prod_terms.append((sw * rate_gp * step3) * y_gfac3)
+                            gold_lmd_eq_terms.append((sw * rate_gl * step3) * y_gfac3)
+                    else:
+                        rate_exp = 0.01 * float(exp_base_map[str(lv)]) * req
+                        if y_gfac2 is not None and step2 > 0:
+                            exp_terms.append((sw * rate_exp * step2) * y_gfac2)
+                        if y_gfac3 is not None and step3 > 0:
+                            exp_terms.append((sw * rate_exp * step3) * y_gfac3)
+                else:
+                    # Lv.1 Factories may hit storage cap within shift_hours: exact per-team deltas
+                    b2: dict[tuple[float, float, float], list[Any]] = {}
+                    b3: dict[tuple[float, float, float], list[Any]] = {}
+                    for tc, x in pairs:
+                        local_ctx = _build_local_team_context(facility, tc.operators, clean_ctx)
+                        ev0 = evaluate_factory(
+                            facility, tc.operators, local_ctx, config,
+                            duration_hours=shift_hours, cap_window_hours=shift_hours,
+                        )
+                        if y_gfac2 is not None and step2 > 0:
+                            tok2 = replace(local_ctx.tokens, cc_global_fac_eff=2.0)
+                            ev2 = evaluate_factory(
+                                facility, tc.operators, replace(local_ctx, tokens=tok2), config,
+                                duration_hours=shift_hours, cap_window_hours=shift_hours,
+                            )
+                            dgp = max(0.0, ev2.gold_produced_per_hour - ev0.gold_produced_per_hour)
+                            dgl = max(0.0, ev2.gold_lmd_equiv_per_hour - ev0.gold_lmd_equiv_per_hour)
+                            dexp = max(0.0, ev2.exp_per_hour - ev0.exp_per_hour)
+                            if dgp > 1e-6 or dgl > 1e-6 or dexp > 1e-6:
+                                b2.setdefault((round(dgp, 5), round(dgl, 4), round(dexp, 4)), []).append(x)
+                        else:
+                            ev2 = ev0
+                        if y_gfac3 is not None and step3 > 0:
+                            tok3 = replace(local_ctx.tokens, cc_global_fac_eff=3.0)
+                            ev3 = evaluate_factory(
+                                facility, tc.operators, replace(local_ctx, tokens=tok3), config,
+                                duration_hours=shift_hours, cap_window_hours=shift_hours,
+                            )
+                            dgp3 = max(0.0, ev3.gold_produced_per_hour - ev2.gold_produced_per_hour)
+                            dgl3 = max(0.0, ev3.gold_lmd_equiv_per_hour - ev2.gold_lmd_equiv_per_hour)
+                            dexp3 = max(0.0, ev3.exp_per_hour - ev2.exp_per_hour)
+                            if dgp3 > 1e-6 or dgl3 > 1e-6 or dexp3 > 1e-6:
+                                b3.setdefault((round(dgp3, 5), round(dgl3, 4), round(dexp3, 4)), []).append(x)
+                    for idx_b, ((dgp, dgl, dexp), bvars) in enumerate(b2.items()):
+                        u = solver.NumVar(0.0, req, f"{shift_tag}_gf2_{k}_{idx_b}")
+                        solver.Add(u <= req * y_gfac2)
+                        solver.Add(u <= solver.Sum(bvars))
+                        if dgp > 1e-6:
+                            gold_prod_terms.append((sw * dgp) * u)
+                        if dgl > 1e-6:
+                            gold_lmd_eq_terms.append((sw * dgl) * u)
+                        if dexp > 1e-6:
+                            exp_terms.append((sw * dexp) * u)
+                    for idx_b, ((dgp, dgl, dexp), bvars) in enumerate(b3.items()):
+                        u = solver.NumVar(0.0, req, f"{shift_tag}_gf3_{k}_{idx_b}")
+                        solver.Add(u <= req * y_gfac3)
+                        solver.Add(u <= solver.Sum(bvars))
+                        if dgp > 1e-6:
+                            gold_prod_terms.append((sw * dgp) * u)
+                        if dgl > 1e-6:
+                            gold_lmd_eq_terms.append((sw * dgl) * u)
+                        if dexp > 1e-6:
+                            exp_terms.append((sw * dexp) * u)
+
+    # 3. Global Gold +X% (Sakiko Togawa — non-Automation Gold Factories only)
+    for fc, v_sak in cc_vars:
+        if fc.global_gold_eff <= 1e-6:
+            continue
+        sak_buckets: dict[tuple[float, float], list[Any]] = {}
+        for k, pairs in rvars.items():
+            tpl = tpl_by_key[k]
+            facility = tpl.representative
+            if facility["room_type"] != "MANUFACTURE" or facility.get("product") != "F_GOLD":
+                continue
+            lv = int(facility["level"])
+            for tc, x in pairs:
+                has_auto = any(
+                    sk.buff_id.startswith(("manu_prod_spd&power", "manu_prod_spd&manu"))
+                    for op in tc.operators
+                    for sk in op.factory_skills
+                )
+                if has_auto:
+                    continue
+                if lv >= 2:
+                    dgp = 0.01 * fc.global_gold_eff * gold_base_hr
+                    dgl = dgp * lmd_per_gold
+                else:
+                    local_ctx = _build_local_team_context(facility, tc.operators, clean_ctx)
+                    ev0 = evaluate_factory(
+                        facility, tc.operators, local_ctx, config,
+                        duration_hours=shift_hours, cap_window_hours=shift_hours,
+                    )
+                    tok1 = replace(local_ctx.tokens, cc_global_gold_eff=local_ctx.tokens.cc_global_gold_eff + fc.global_gold_eff)
+                    ev1 = evaluate_factory(
+                        facility, tc.operators, replace(local_ctx, tokens=tok1), config,
+                        duration_hours=shift_hours, cap_window_hours=shift_hours,
+                    )
+                    dgp = max(0.0, ev1.gold_produced_per_hour - ev0.gold_produced_per_hour)
+                    dgl = max(0.0, ev1.gold_lmd_equiv_per_hour - ev0.gold_lmd_equiv_per_hour)
+                if dgp > 1e-6 or dgl > 1e-6:
+                    sak_buckets.setdefault((round(dgp, 5), round(dgl, 4)), []).append(x)
+        for idx_b, ((dgp, dgl), bvars) in enumerate(sak_buckets.items()):
+            z = solver.NumVar(0.0, float(num_gold_facs), f"{shift_tag}_sak_{fc.op.char_id}_{idx_b}")
+            solver.Add(z <= float(num_gold_facs) * v_sak)
+            solver.Add(z <= solver.Sum(bvars))
+            if dgp > 1e-6:
+                gold_prod_terms.append((sw * dgp) * z)
+            if dgl > 1e-6:
+                gold_lmd_eq_terms.append((sw * dgl) * z)
+
+
+def _add_dynamic_dorm_token_terms(
+    solver: Any,
+    shift_tag: str,
+    dorm_token_holders: list[OwnedOperator],
+    rest_vars: dict[tuple[str, int], Any],
+    t: int,
+    rvars: dict[str, list[tuple[TeamCandidate, Any]]],
+    rec_vars: list[tuple[SupportReceptionCand, Any]],
+    tpl_by_key: dict[str, RoomTemplate],
+    reg_t: CCPowerRegime,
+    config: dict[str, Any],
+    shift_hours: float,
+    sw: float,
+    w_rec: float,
+    gold_acc: BalancedGoldAccumulator,
+    gold_prod_terms: list[Any],
+    gold_lmd_eq_terms: list[Any],
+    exp_terms: list[Any],
+    sec_terms: list[Any],
+) -> None:
+    """Couple dynamic per-shift Dorm token holders (Iris, Czerny, Virtuosa, Senshi) to consumers."""
+    dorm_list = config["facilities"].get("dormitories", [])
+    if not dorm_token_holders or not dorm_list or reg_t.assumed_dorm_count <= 0:
+        return
+    sorted_dorms = sorted(dorm_list, key=lambda d: (-int(d["level"]), d["id"]))
+    top_dorm_level = int(sorted_dorms[0]["level"])
+    top_dorm_cap = int(sorted_dorms[0]["max_operators"])
+    top_dorm_occ = min(top_dorm_cap, reg_t.assumed_dorm_count)
+    if top_dorm_level <= 0 or top_dorm_cap <= 0:
+        return
+
+    pi_r_vars: list[Any] = []
+    virt_r_var: Any | None = None
+    senshi_r_var: Any | None = None
+    all_dh_r_vars: list[Any] = []
+    for op in dorm_token_holders:
+        rv = rest_vars.get((op.char_id, t))
+        if rv is None:
+            continue
+        all_dh_r_vars.append(rv)
+        for sk in op.skills_for_room("DORMITORY"):
+            tag = parse_dorm_skill(sk).special_tag
+            if tag in ("iris_pi", "czerny_pi"):
+                pi_r_vars.append(rv)
+            elif tag == "virtuosa_sr":
+                virt_r_var = rv
+            elif tag == "senshi_monster_meal":
+                senshi_r_var = rv
+    if not all_dh_r_vars:
+        return
+    # Guarantee all chosen Dorm token holders pack into the single highest-level Dormitory
+    if top_dorm_cap < len(all_dh_r_vars):
+        solver.Add(solver.Sum(all_dh_r_vars) <= top_dorm_cap)
+
+    max_extra_pi = top_dorm_level * len(pi_r_vars)
+    extra_pi_expr = (top_dorm_level * solver.Sum(pi_r_vars)) if pi_r_vars else 0.0
+    max_extra_sr = top_dorm_occ if virt_r_var is not None else 0
+    extra_sr_expr = (top_dorm_occ * virt_r_var) if virt_r_var is not None else 0.0
+    max_extra_pisr = max_extra_pi + max_extra_sr
+    extra_pisr_expr = extra_pi_expr + extra_sr_expr
+    max_extra_mm = top_dorm_level if senshi_r_var is not None else 0
+    extra_mm_expr = (top_dorm_level * senshi_r_var) if senshi_r_var is not None else 0.0
+
+    clean_ctx = _clean_full_base_context(
+        config,
+        reg_t.tokens,
+        regime_elite_facs=reg_t.regime_elite_facs,
+        regime_sui_facs=reg_t.regime_sui_facs,
+    )
+    bal_gold = uses_balanced_gold(config)
+    tok_segs = reg_t.tokens.token_segments
+    d_idx = 0
+
+    for k, pairs in rvars.items():
+        facility = tpl_by_key[k].representative
+        rt = facility["room_type"]
+        for tc, x in pairs:
+            if rt == "MANUFACTURE":
+                f_bids = {sk.buff_id for op in tc.operators for sk in op.factory_skills}
+                has_ros_e2 = "manu_prod_spd_bd[010]" in f_bids and max_extra_pi > 0
+                has_ros_e0 = (not has_ros_e2) and ("manu_prod_spd_bd[000]" in f_bids and max_extra_pi > 0)
+                has_marc = "manu_prod_spd_bd[400]" in f_bids and max_extra_mm > 0
+                if not (has_ros_e2 or has_ros_e0 or has_marc):
+                    continue
+                local_ctx = _build_local_team_context(facility, tc.operators, clean_ctx)
+                ev0 = evaluate_factory(
+                    facility, tc.operators, local_ctx, config,
+                    duration_hours=shift_hours, cap_window_hours=shift_hours,
+                )
+                if has_ros_e2 or has_ros_e0:
+                    div = 1 if has_ros_e2 else 2
+                    tok1 = replace(
+                        local_ctx.tokens,
+                        perception_info=local_ctx.tokens.perception_info + div,
+                        token_segments=tuple((w, wp, pi + div) for w, wp, pi in local_ctx.tokens.token_segments),
+                    )
+                    ev1 = evaluate_factory(
+                        facility, tc.operators, replace(local_ctx, tokens=tok1), config,
+                        duration_hours=shift_hours, cap_window_hours=shift_hours,
+                    )
+                    dgp = max(0.0, ev1.gold_produced_per_hour - ev0.gold_produced_per_hour)
+                    dgl = max(0.0, ev1.gold_lmd_equiv_per_hour - ev0.gold_lmd_equiv_per_hour)
+                    dexp = max(0.0, ev1.exp_per_hour - ev0.exp_per_hour)
+                    if dgp > 1e-6 or dgl > 1e-6 or dexp > 1e-6:
+                        if div == 1:
+                            d_idx += 1
+                            z = solver.NumVar(0.0, float(max_extra_pi), f"{shift_tag}_dt_re2_{d_idx}")
+                            solver.Add(z <= float(max_extra_pi) * x)
+                            solver.Add(z <= extra_pi_expr)
+                            if dgp > 1e-6:
+                                gold_prod_terms.append((sw * dgp) * z)
+                            if dgl > 1e-6:
+                                gold_lmd_eq_terms.append((sw * dgl) * z)
+                            if dexp > 1e-6:
+                                exp_terms.append((sw * dexp) * z)
+                        elif not tok_segs:
+                            rem_pi = local_ctx.tokens.perception_info % 2
+                            max_q = (max_extra_pi + rem_pi) // 2
+                            d_idx += 1
+                            q = solver.IntVar(0, max_q, f"{shift_tag}_dt_re0_{d_idx}")
+                            solver.Add(q <= max_q * x)
+                            solver.Add(2 * q <= extra_pi_expr + rem_pi)
+                            if dgp > 1e-6:
+                                gold_prod_terms.append((sw * dgp) * q)
+                            if dgl > 1e-6:
+                                gold_lmd_eq_terms.append((sw * dgl) * q)
+                            if dexp > 1e-6:
+                                exp_terms.append((sw * dexp) * q)
+                        else:
+                            for seg_i, (w_seg, _wp_s, pi_s) in enumerate(local_ctx.tokens.token_segments):
+                                rem_s = pi_s % 2
+                                max_q = (max_extra_pi + rem_s) // 2
+                                d_idx += 1
+                                q = solver.IntVar(0, max_q, f"{shift_tag}_dt_re0s{seg_i}_{d_idx}")
+                                solver.Add(q <= max_q * x)
+                                solver.Add(2 * q <= extra_pi_expr + rem_s)
+                                if dgp > 1e-6:
+                                    gold_prod_terms.append((sw * w_seg * dgp) * q)
+                                if dgl > 1e-6:
+                                    gold_lmd_eq_terms.append((sw * w_seg * dgl) * q)
+                                if dexp > 1e-6:
+                                    exp_terms.append((sw * w_seg * dexp) * q)
+                if has_marc and senshi_r_var is not None:
+                    tok_m = replace(local_ctx.tokens, monster_meal=local_ctx.tokens.monster_meal + max_extra_mm)
+                    ev_m = evaluate_factory(
+                        facility, tc.operators, replace(local_ctx, tokens=tok_m), config,
+                        duration_hours=shift_hours, cap_window_hours=shift_hours,
+                    )
+                    dgp = max(0.0, ev_m.gold_produced_per_hour - ev0.gold_produced_per_hour)
+                    dgl = max(0.0, ev_m.gold_lmd_equiv_per_hour - ev0.gold_lmd_equiv_per_hour)
+                    dexp = max(0.0, ev_m.exp_per_hour - ev0.exp_per_hour)
+                    if dgp > 1e-6 or dgl > 1e-6 or dexp > 1e-6:
+                        d_idx += 1
+                        z = solver.NumVar(0.0, 1.0, f"{shift_tag}_dt_mm_{d_idx}")
+                        solver.Add(z <= x)
+                        solver.Add(z <= senshi_r_var)
+                        if dgp > 1e-6:
+                            gold_prod_terms.append((sw * dgp) * z)
+                        if dgl > 1e-6:
+                            gold_lmd_eq_terms.append((sw * dgl) * z)
+                        if dexp > 1e-6:
+                            exp_terms.append((sw * dexp) * z)
+            else:
+                t_bids = {sk.buff_id for op in tc.operators for sk in op.trading_skills}
+                has_eben_e2 = "trade_ord_spd_bd[010]" in t_bids and max_extra_pisr > 0
+                has_eben_e0 = (not has_eben_e2) and ("trade_ord_spd_bd[000]" in t_bids and max_extra_pisr > 0)
+                has_chil = "trade_ord_spd_bd[100]" in t_bids and max_extra_mm > 0
+                if not (has_eben_e2 or has_eben_e0 or has_chil):
+                    continue
+                local_ctx = _build_local_team_context(facility, tc.operators, clean_ctx)
+                ev0 = evaluate_trading_post(
+                    facility, tc.operators, local_ctx, config,
+                    duration_hours=shift_hours, cap_window_hours=shift_hours,
+                )
+                if has_eben_e2 or has_eben_e0:
+                    div = 2 if has_eben_e2 else 4
+                    tok1 = replace(
+                        local_ctx.tokens,
+                        soundless_resonance=local_ctx.tokens.soundless_resonance + div,
+                    )
+                    ev1 = evaluate_trading_post(
+                        facility, tc.operators, replace(local_ctx, tokens=tok1), config,
+                        duration_hours=shift_hours, cap_window_hours=shift_hours,
+                    )
+                    dlmd = max(0.0, ev1.lmd_per_hour - ev0.lmd_per_hour)
+                    dgc = max(0.0, ev1.gold_consumed_per_hour - ev0.gold_consumed_per_hour)
+                    if dlmd > 1e-6 or dgc > 1e-6:
+                        if not tok_segs:
+                            rem_d = (local_ctx.tokens.perception_info + local_ctx.tokens.soundless_resonance) % div
+                            max_q = (max_extra_pisr + rem_d) // div
+                            d_idx += 1
+                            q = solver.IntVar(0, max_q, f"{shift_tag}_dt_eb_{d_idx}")
+                            solver.Add(q <= max_q * x)
+                            solver.Add(div * q <= extra_pisr_expr + rem_d)
+                            if bal_gold and dgc > 1e-6:
+                                solver.Add(
+                                    div * q
+                                    >= extra_pisr_expr + rem_d - (div - 1) - float(max_extra_pisr + rem_d) * (1.0 - x)
+                                )
+                            gold_acc.add_stream(q, sw * dlmd, sw * dgc)
+                        else:
+                            sr0 = local_ctx.tokens.soundless_resonance
+                            for seg_i, (w_seg, _wp_s, pi_s) in enumerate(local_ctx.tokens.token_segments):
+                                rem_s = (pi_s + sr0) % div
+                                max_q = (max_extra_pisr + rem_s) // div
+                                d_idx += 1
+                                q = solver.IntVar(0, max_q, f"{shift_tag}_dt_ebs{seg_i}_{d_idx}")
+                                solver.Add(q <= max_q * x)
+                                solver.Add(div * q <= extra_pisr_expr + rem_s)
+                                if bal_gold and dgc > 1e-6:
+                                    solver.Add(
+                                        div * q
+                                        >= extra_pisr_expr + rem_s - (div - 1) - float(max_extra_pisr + rem_s) * (1.0 - x)
+                                    )
+                                gold_acc.add_stream(q, sw * w_seg * dlmd, sw * w_seg * dgc)
+                if has_chil and senshi_r_var is not None:
+                    tok_c = replace(local_ctx.tokens, monster_meal=local_ctx.tokens.monster_meal + max_extra_mm)
+                    ev_c = evaluate_trading_post(
+                        facility, tc.operators, replace(local_ctx, tokens=tok_c), config,
+                        duration_hours=shift_hours, cap_window_hours=shift_hours,
+                    )
+                    dlmd = max(0.0, ev_c.lmd_per_hour - ev0.lmd_per_hour)
+                    dgc = max(0.0, ev_c.gold_consumed_per_hour - ev0.gold_consumed_per_hour)
+                    if dlmd > 1e-6 or dgc > 1e-6:
+                        d_idx += 1
+                        z = solver.NumVar(0.0, 1.0, f"{shift_tag}_dt_ch_{d_idx}")
+                        solver.Add(z <= x)
+                        solver.Add(z <= senshi_r_var)
+                        if bal_gold and dgc > 1e-6:
+                            solver.Add(z >= senshi_r_var - (1.0 - x))
+                        gold_acc.add_stream(z, sw * dlmd, sw * dgc)
+
+    # Laios in Reception Room (+2% clue speed per Monster Meal)
+    if senshi_r_var is not None and rec_vars:
+        for rc, vr in rec_vars:
+            if any(
+                sk.buff_id == "meet_spd_bd[001]"
+                for op in rc.ops
+                for sk in op.skills_for_room("MEETING")
+            ):
+                d_idx += 1
+                z = solver.NumVar(0.0, 1.0, f"{shift_tag}_dt_laios_{d_idx}")
+                solver.Add(z <= vr)
+                solver.Add(z <= senshi_r_var)
+                sec_terms.append((sw * w_rec * 2.0 * top_dorm_level) * z)
+
+
 def _solve_cyclic_milp_model(
     shift_hours: float,
     templates: list[RoomTemplate],
@@ -1482,6 +2110,9 @@ def _solve_cyclic_milp_model(
     free_power_slots_by_t: list[list[str]] | None = None,
     free_office_by_t: list[list[SupportOfficeCand]] | None = None,
     free_rec_by_t: list[list[SupportReceptionCand]] | None = None,
+    free_cc_by_t: list[list[FlexCCCand]] | None = None,
+    free_cc_slots_by_t: list[int] | None = None,
+    dorm_token_holders: list[OwnedOperator] | None = None,
     drone_lmd_value: float = 0.0,
     regimes_by_t: list[CCPowerRegime] | None = None,
 ) -> tuple[
@@ -1489,7 +2120,7 @@ def _solve_cyclic_milp_model(
     list[set[str]],
     list[dict[str, tuple[OwnedOperator, ...]]],
 ] | None:
-    """Solve 3-period cyclic MILP jointly across TP, Factories, and free Power/Office/Reception slots."""
+    """Solve 3-period cyclic MILP jointly across TP, Factories, Flex CC, Dorm token holders, and free support."""
     num_shifts = len(teams_by_t)
     tpl_by_key = {t.key: t for t in templates}
     all_fids = [fid for tpl in templates for fid in tpl.facility_ids]
@@ -1497,6 +2128,8 @@ def _solve_cyclic_milp_model(
     max_morale = float(morale_cfg["max_morale"])
     dorm_rec = float(morale_cfg["dorm_recovery_per_hour"])
     dorm_gain_per_period = dorm_rec * shift_hours
+    cc_def = config["facilities"].get("control_center")
+    cc_slots = int(cc_def["max_operators"]) if cc_def else 0
     office_def = config["facilities"].get("office")
     rec_def = config["facilities"].get("reception")
 
@@ -1510,13 +2143,29 @@ def _solve_cyclic_milp_model(
     solver.SetTimeLimit(time_limit_ms)
 
     vars_by_t: list[dict[str, list[tuple[TeamCandidate, Any]]]] = []
+    cc_vars_by_t: list[list[tuple[FlexCCCand, Any]]] = [[] for _ in range(num_shifts)]
     pwr_vars_by_t: list[list[tuple[SupportPowerCand, Any]]] = [[] for _ in range(num_shifts)]
     off_vars_by_t: list[list[tuple[SupportOfficeCand, Any]]] = [[] for _ in range(num_shifts)]
     rec_vars_by_t: list[list[tuple[SupportReceptionCand, Any]]] = [[] for _ in range(num_shifts)]
+    flex_cc_active_by_t = [
+        bool(
+            cc_def
+            and regimes_by_t is not None
+            and free_cc_slots_by_t
+            and free_cc_by_t
+            and t < len(free_cc_slots_by_t)
+            and free_cc_slots_by_t[t] > 0
+            and free_cc_by_t[t]
+        )
+        for t in range(num_shifts)
+    ]
     op_work_vars: dict[tuple[str, int], list[Any]] = {}
     op_drain_terms: dict[tuple[str, int], list[tuple[float, Any]]] = {}
     cid_op_map: dict[str, OwnedOperator] = {}
     all_var_cids: set[str] = set()
+    dorm_tok_holder_ids = {op.char_id for op in (dorm_token_holders or [])}
+    for op in (dorm_token_holders or []):
+        cid_op_map.setdefault(op.char_id, op)
 
     if regimes_by_t is not None:
         for reg_t in regimes_by_t:
@@ -1552,6 +2201,21 @@ def _solve_cyclic_milp_model(
             solver.Add(solver.Sum([v for _, v in rlist]) == tpl.required_count)
             rvars[k] = rlist
         vars_by_t.append(rvars)
+
+        # Flex Control Center slots (exact equality so full cc_slots innate drain holds)
+        if flex_cc_active_by_t[t] and free_cc_by_t and free_cc_slots_by_t:
+            if len(free_cc_by_t[t]) < free_cc_slots_by_t[t]:
+                return None
+            c_list: list[tuple[FlexCCCand, Any]] = []
+            for idx, fc in enumerate(free_cc_by_t[t]):
+                vc = solver.BoolVar(f"cc{t}_{idx}")
+                c_list.append((fc, vc))
+                cid = fc.op.char_id
+                all_var_cids.add(cid)
+                cid_op_map.setdefault(cid, fc.op)
+                op_work_vars.setdefault((cid, t), []).append(vc)
+            solver.Add(solver.Sum([vc for _, vc in c_list]) == free_cc_slots_by_t[t])
+            cc_vars_by_t[t] = c_list
 
         # Free Power Plant slots
         if free_power_by_t and free_power_slots_by_t and free_power_slots_by_t[t] and free_power_by_t[t]:
@@ -1597,24 +2261,22 @@ def _solve_cyclic_milp_model(
             rec_vars_by_t[t] = rc_list
 
     all_support_cids = {cid for sd in support_drains_by_t for cid in sd}
-    all_cids = all_var_cids | all_support_cids
+    all_cids = all_var_cids | all_support_cids | dorm_tok_holder_ids
 
     rest_vars: dict[tuple[str, int], Any] = {}
     dorm_usage_by_t: list[list[Any]] = [[] for _ in range(num_shifts)]
     active_cids: list[str] = []
 
-    # Pass 1: create rest variables for all active operators so Gladiia & Dorm-faction coupling see the full set
+    # Pass 1: create rest variables for all active operators (incl. dynamic Dorm token holders)
     for cid in all_cids:
-        # Skip fixed 0-drain support ops (e.g., immortal R6 CC)
         fixed_drain_total = sum(support_drains_by_t[t].get(cid, 0.0) * shift_hours for t in range(num_shifts))
         has_prod = any((cid, t) in op_work_vars for t in range(num_shifts))
-        if not has_prod and fixed_drain_total <= 1e-9:
+        if not has_prod and fixed_drain_total <= 1e-9 and cid not in dorm_tok_holder_ids:
             continue
         active_cids.append(cid)
         for t in range(num_shifts):
             w_vars = op_work_vars.get((cid, t), [])
             if cid in support_drains_by_t[t]:
-                # Fixed support op works in period t (cannot also rest or work in TP/Fac)
                 if w_vars:
                     return None
             else:
@@ -1630,15 +2292,125 @@ def _solve_cyclic_milp_model(
         if op.group_id == "abyssal" and not is_alter_operator(op.char_id)
     ]
 
-    # Pass 2: build cycle morale balance, Dorm-AH Gladiia offset, and valid LP strengthening cuts
+    # Precompute exact linear CC morale drain expressions per shift when Flex CC is active
+    flex_cc_meta: dict[int, dict[str, Any]] = {}
+    for t in range(num_shifts):
+        if not flex_cc_active_by_t[t] or regimes_by_t is None:
+            continue
+        core_cc = regimes_by_t[t].cc_ops
+        core_names = {o.name for o in core_cc}
+        base_d = 1.0 - 0.05 * cc_slots
+        rainbow_cc = sum(1 for o in core_cc if o.team_id == "rainbow")
+        kjerag_core = sum(1 for o in core_cc if o.nation_id == "kjerag")
+        lda_cc = sum(1 for o in core_cc if o.team_id == "lee")
+        lgd_core = sum(1 for o in core_cc if o.group_id == "lgd")
+        ursus_cc = sum(1 for o in core_cc if o.team_id == "student")
+        alt_cc = sum(1 for o in core_cc if is_alter_operator(o.char_id))
+        has_aak = "Aak" in core_names
+        has_ling_reset = any(
+            sk.buff_id == "control_facCostReset[000]"
+            for o in core_cc
+            for sk in o.skills_for_room("CONTROL")
+        )
+        has_gnosis_rec = False
+        has_chen_core_rec = False
+        civilight_rec = 0.0
+        core_direct_all = 0.0
+        core_self_mod: dict[str, float] = {o.char_id: 0.0 for o in core_cc}
+        for o in core_cc:
+            for sk in o.skills_for_room("CONTROL"):
+                info = parse_control_skill(sk)
+                core_direct_all += info.cc_all_drain_mod
+                tag = info.special_tag
+                if tag == "rainbow_cc_rec":
+                    core_direct_all -= 0.05 * rainbow_cc
+                elif tag == "gnosis_cc_rec":
+                    has_gnosis_rec = True
+                elif tag == "hung_lda_cc_rec":
+                    core_direct_all -= 0.05 * lda_cc
+                    for other in core_cc:
+                        if other.team_id == "lee":
+                            core_self_mod[other.char_id] -= 0.20 * lda_cc
+                elif tag == "chen_lgd_cc_rec":
+                    has_chen_core_rec = True
+                elif tag == "rosa_ursus_cc_rec":
+                    core_direct_all -= 0.05 * ursus_cc
+                elif tag == "alt_cc_rec":
+                    core_direct_all -= 0.05 * alt_cc
+                elif tag == "lee_aak_rec" and has_aak:
+                    core_direct_all -= 0.25
+                elif tag == "ela_cc_drain_others":
+                    core_direct_all += 0.25
+                    core_self_mod[o.char_id] -= 0.25
+                elif tag == "civilight_amiya_rec":
+                    civilight_rec = max(
+                        civilight_rec,
+                        0.10 if sk.buff_id == "control_mp_cost_double[001]" else 0.05,
+                    )
+                elif tag == "gladiia_tide":
+                    continue
+                elif info.self_drain_mod != 0.0:
+                    if not (has_ling_reset and o.group_id == "sui" and info.self_drain_mod > 0):
+                        core_self_mod[o.char_id] += info.self_drain_mod
+
+        cc_vars_t = cc_vars_by_t[t]
+        cc_all_terms: list[Any] = []
+        min_cc_all = core_direct_all
+        if abs(core_direct_all) > 1e-9:
+            cc_all_terms.append(core_direct_all)
+        if has_gnosis_rec:
+            kjerag_flex = [v for fc, v in cc_vars_t if fc.is_kjerag]
+            cc_all_terms.append(-0.05 * kjerag_core)
+            if kjerag_flex:
+                cc_all_terms.append(-0.05 * solver.Sum(kjerag_flex))
+                min_cc_all -= 0.05 * min(free_cc_slots_by_t[t], len(kjerag_flex))  # type: ignore[index]
+            min_cc_all -= 0.05 * kjerag_core
+        lgd_flex = [v for fc, v in cc_vars_t if fc.is_lgd]
+        if has_chen_core_rec:
+            cc_all_terms.append(-0.05 * lgd_core)
+            if lgd_flex:
+                cc_all_terms.append(-0.05 * solver.Sum(lgd_flex))
+                min_cc_all -= 0.05 * min(free_cc_slots_by_t[t], len(lgd_flex))  # type: ignore[index]
+            min_cc_all -= 0.05 * lgd_core
+        for fc, v in cc_vars_t:
+            if fc.cc_all_drain_mod != 0.0:
+                cc_all_terms.append(fc.cc_all_drain_mod * v)
+                if fc.cc_all_drain_mod < 0.0:
+                    min_cc_all += fc.cc_all_drain_mod
+            if fc.is_chen_lgd_rec:
+                z_chen = solver.NumVar(0.0, float(cc_slots), f"c{t}_z_chen_lgd_{fc.op.char_id}")
+                solver.Add(z_chen <= float(cc_slots) * v)
+                solver.Add(z_chen <= lgd_core + (solver.Sum(lgd_flex) if lgd_flex else 0.0))
+                cc_all_terms.append(-0.05 * z_chen)
+                min_cc_all -= 0.05 * float(cc_slots)
+        v_amiya = next((v for fc, v in cc_vars_t if fc.is_amiya), None)
+        cc_all_expr = solver.Sum(cc_all_terms) if cc_all_terms else 0.0
+        max_cc_all = core_direct_all
+        flex_by_cid = {fc.op.char_id: (fc, v) for fc, v in cc_vars_t}
+        flex_cc_meta[t] = {
+            "core_cc_ids": {o.char_id for o in core_cc},
+            "base_drain": base_d,
+            "has_ling_reset": has_ling_reset,
+            "civilight_rec": civilight_rec,
+            "v_amiya": v_amiya,
+            "core_self_mod": core_self_mod,
+            "cc_all_expr": cc_all_expr,
+            "max_cc_all": max_cc_all,
+            "min_cc_all": min_cc_all,
+            "flex_by_cid": flex_by_cid,
+        }
+
+    # Pass 2: build cycle morale balance, exact linear Flex CC drain, Dorm-AH Gladiia offset, and LP cuts
     for cid in active_cids:
         total_burn_terms: list[Any] = []
         total_rec_terms: list[Any] = []
-        gladiia_burn_by_t: dict[int, Any] = {}
+        dyn_burn_by_t: dict[int, Any] = {}
         for t in range(num_shifts):
             is_fixed = cid in support_drains_by_t[t]
+            meta_t = flex_cc_meta.get(t)
             if is_fixed:
                 d_fix = round(support_drains_by_t[t][cid] * shift_hours, 6)
+                is_core_cc_flex = meta_t is not None and cid in meta_t["core_cc_ids"]
                 is_gladiia = (
                     regimes_by_t is not None
                     and t < len(regimes_by_t)
@@ -1651,7 +2423,31 @@ def _solve_cyclic_milp_model(
                 if is_gladiia:
                     ah_burn = 0.5 * shift_hours
                     raw_g_terms: list[Any] = []
-                    if d_fix > 0:
+                    if is_core_cc_flex and meta_t is not None:
+                        core_ah_non_dorm = sum(
+                            1
+                            for o in regimes_by_t[t].cc_ops  # type: ignore[index]
+                            if o.group_id == "abyssal" and not is_alter_operator(o.char_id)
+                        )
+                        for p_ops in regimes_by_t[t].power_assignments.values():  # type: ignore[index]
+                            core_ah_non_dorm += sum(
+                                1 for o in p_ops if o.group_id == "abyssal" and not is_alter_operator(o.char_id)
+                            )
+                        core_ah_non_dorm += sum(
+                            1
+                            for o in (*regimes_by_t[t].office_ops, *regimes_by_t[t].reception_ops)  # type: ignore[index]
+                            if o.group_id == "abyssal" and not is_alter_operator(o.char_id)
+                        )
+                        raw_g_terms.append(
+                            shift_hours
+                            * (meta_t["base_drain"] + meta_t["core_self_mod"].get(cid, 0.0) + meta_t["cc_all_expr"])
+                        )
+                        if core_ah_non_dorm > 0:
+                            raw_g_terms.append(ah_burn * core_ah_non_dorm)
+                        for fc, vc in cc_vars_by_t[t]:
+                            if fc.abyssal_count > 0:
+                                raw_g_terms.append((ah_burn * fc.abyssal_count) * vc)
+                    elif d_fix > 0:
                         raw_g_terms.append(d_fix)
                     for pairs_t in vars_by_t[t].values():
                         for tc, v in pairs_t:
@@ -1674,7 +2470,7 @@ def _solve_cyclic_milp_model(
 
                     reg_dorm_ids = {
                         op.char_id
-                        for ops in regimes_by_t[t].dorm_token_ops.values()
+                        for ops in regimes_by_t[t].dorm_token_ops.values()  # type: ignore[index]
                         for op in ops
                     }
                     for ah_cid in ah_cids:
@@ -1695,7 +2491,28 @@ def _solve_cyclic_milp_model(
                     if raw_g_terms:
                         solver.Add(g_burn_t >= solver.Sum(raw_g_terms))
                     total_burn_terms.append(g_burn_t)
-                    gladiia_burn_by_t[t] = g_burn_t
+                    dyn_burn_by_t[t] = g_burn_t
+                elif is_core_cc_flex and meta_t is not None:
+                    op_obj = cid_op_map[cid]
+                    if meta_t["has_ling_reset"] and op_obj.group_id == "sui":
+                        const_b = round(shift_hours * max(0.0, meta_t["base_drain"]), 6)
+                        if const_b > 0:
+                            total_burn_terms.append(const_b)
+                    else:
+                        self_expr: Any = meta_t["core_self_mod"].get(cid, 0.0)
+                        if (
+                            meta_t["civilight_rec"] > 0.0
+                            and op_obj.name == "Civilight Eterna"
+                            and meta_t["v_amiya"] is not None
+                        ):
+                            self_expr = self_expr - meta_t["civilight_rec"] * meta_t["v_amiya"]
+                        c_burn_t = solver.NumVar(0.0, max_morale, f"cc_cb_{t}_{cid}")
+                        solver.Add(
+                            c_burn_t
+                            >= shift_hours * (meta_t["base_drain"] + self_expr + meta_t["cc_all_expr"])
+                        )
+                        total_burn_terms.append(c_burn_t)
+                        dyn_burn_by_t[t] = c_burn_t
                 elif d_fix > 0:
                     total_burn_terms.append(d_fix)
             else:
@@ -1704,27 +2521,56 @@ def _solve_cyclic_milp_model(
                 for d_coeff, xv in op_drain_terms.get((cid, t), []):
                     if d_coeff > 0:
                         total_burn_terms.append(d_coeff * xv)
+                if meta_t is not None and cid in meta_t["flex_by_cid"]:
+                    fc, v_fc = meta_t["flex_by_cid"][cid]
+                    if meta_t["has_ling_reset"] and fc.is_sui:
+                        const_fb = round(shift_hours * max(0.0, meta_t["base_drain"]), 6)
+                        if const_fb > 0:
+                            total_burn_terms.append(const_fb * v_fc)
+                    else:
+                        self_mod = fc.self_drain_mod - (meta_t["civilight_rec"] if fc.is_amiya else 0.0)
+                        m_fb = shift_hours * max(0.0, meta_t["base_drain"] + self_mod + meta_t["max_cc_all"])
+                        f_burn = solver.NumVar(0.0, max_morale, f"cc_fb_{t}_{cid}")
+                        solver.Add(
+                            f_burn
+                            >= shift_hours * (meta_t["base_drain"] + self_mod + meta_t["cc_all_expr"])
+                            - m_fb * (1.0 - v_fc)
+                        )
+                        total_burn_terms.append(f_burn)
+                        dyn_burn_by_t[t] = f_burn
 
         if total_burn_terms:
             burn_expr = solver.Sum(total_burn_terms)
-            # Infinite-horizon cyclic balance: morale burned per cycle <= morale recovered in Dorms
             if total_rec_terms:
                 solver.Add(burn_expr <= solver.Sum(total_rec_terms))
-                # Valid LP strengthening cut: burning >0 morale on shift t_w requires resting on some t2 != t_w
                 for t_w in range(num_shifts):
                     other_r = [
                         rest_vars[(cid, t2)]
                         for t2 in range(num_shifts)
                         if t2 != t_w and (cid, t2) in rest_vars
                     ]
-                    if t_w in gladiia_burn_by_t:
+                    if t_w in dyn_burn_by_t:
                         if other_r and max_morale > 1e-9:
-                            solver.Add(solver.Sum(other_r) >= gladiia_burn_by_t[t_w] / max_morale)
+                            solver.Add(solver.Sum(other_r) >= dyn_burn_by_t[t_w] / max_morale)
+                        meta_tw = flex_cc_meta.get(t_w)
+                        if meta_tw is not None and cid in meta_tw["flex_by_cid"]:
+                            fc, v_fc = meta_tw["flex_by_cid"][cid]
+                            self_mod = fc.self_drain_mod - (meta_tw["civilight_rec"] if fc.is_amiya else 0.0)
+                            if meta_tw["base_drain"] + self_mod + meta_tw["min_cc_all"] > 1e-6:
+                                if other_r:
+                                    solver.Add(solver.Sum(other_r) >= v_fc)
+                                else:
+                                    solver.Add(v_fc == 0)
                     elif cid in support_drains_by_t[t_w]:
                         if support_drains_by_t[t_w][cid] > 1e-9 and other_r:
                             solver.Add(solver.Sum(other_r) >= 1)
                     else:
                         pos_w = [xv for d_c, xv in op_drain_terms.get((cid, t_w), []) if d_c > 1e-9]
+                        meta_tw = flex_cc_meta.get(t_w)
+                        if meta_tw is not None and cid in meta_tw["flex_by_cid"]:
+                            fc, v_fc = meta_tw["flex_by_cid"][cid]
+                            if meta_tw["has_ling_reset"] and fc.is_sui and meta_tw["base_drain"] > 1e-9:
+                                pos_w.append(v_fc)
                         if pos_w:
                             if other_r:
                                 solver.Add(solver.Sum(other_r) >= solver.Sum(pos_w))
@@ -1732,7 +2578,6 @@ def _solve_cyclic_milp_model(
                                 solver.Add(solver.Sum(pos_w) == 0)
             else:
                 solver.Add(burn_expr <= 0.0)
-            # No intra-cycle depletion below 0 morale
             solver.Add(burn_expr <= max_morale)
 
     for t in range(num_shifts):
@@ -1771,6 +2616,44 @@ def _solve_cyclic_milp_model(
         reg_t_cur = regimes_by_t[t] if (regimes_by_t is not None and t < len(regimes_by_t)) else None
         extra_drone_terms: list[Any] = []
         if reg_t_cur is not None:
+            if flex_cc_active_by_t[t]:
+                _add_flex_cc_production_terms(
+                    solver=solver,
+                    shift_tag=f"c{t}",
+                    cc_vars=cc_vars_by_t[t],
+                    rvars=rvars,
+                    tpl_by_key=tpl_by_key,
+                    reg_t=reg_t_cur,
+                    config=config,
+                    shift_hours=shift_hours,
+                    sw=sw,
+                    gold_acc=gold_acc,
+                    gold_prod_terms=gold_prod_terms,
+                    gold_lmd_eq_terms=gold_lmd_eq_terms,
+                    exp_terms=exp_terms,
+                    sec_terms=sec_terms,
+                )
+            if dorm_token_holders:
+                _add_dynamic_dorm_token_terms(
+                    solver=solver,
+                    shift_tag=f"c{t}",
+                    dorm_token_holders=dorm_token_holders,
+                    rest_vars=rest_vars,
+                    t=t,
+                    rvars=rvars,
+                    rec_vars=rec_vars_by_t[t],
+                    tpl_by_key=tpl_by_key,
+                    reg_t=reg_t_cur,
+                    config=config,
+                    shift_hours=shift_hours,
+                    sw=sw,
+                    w_rec=w_rec,
+                    gold_acc=gold_acc,
+                    gold_prod_terms=gold_prod_terms,
+                    gold_lmd_eq_terms=gold_lmd_eq_terms,
+                    exp_terms=exp_terms,
+                    sec_terms=sec_terms,
+                )
             n_fp = len(free_power_slots_by_t[t]) if (free_power_slots_by_t and t < len(free_power_slots_by_t)) else 0
             _, sf_gp, sf_gl, _, sf_exp, sf_sec = _add_support_faction_terms(
                 solver=solver,
@@ -1790,6 +2673,7 @@ def _solve_cyclic_milp_model(
                 gold_acc=gold_acc,
                 extra_drone_rate_terms=extra_drone_terms if drone_lmd_value > 0.0 else None,
                 dorm_rest_vars=dorm_rest_by_t[t],
+                cc_vars=cc_vars_by_t[t] if flex_cc_active_by_t[t] else None,
             )
             gold_prod_terms.extend(sf_gp)
             gold_lmd_eq_terms.extend(sf_gl)
@@ -1823,6 +2707,8 @@ def _solve_cyclic_milp_model(
             sec_terms.append((sw * (w_rec * rc.clue_speed_pct + 0.0005)) * vr)
 
         extra_st_vars: dict[str, list[Any]] = {}
+        for fc, vc in cc_vars_by_t[t]:
+            extra_st_vars.setdefault(fc.op.name, []).append(vc)
         for pc, vp in pwr_vars_by_t[t]:
             extra_st_vars.setdefault(pc.op.name, []).append(vp)
         for oc, vo in off_vars_by_t[t]:
@@ -1912,6 +2798,9 @@ def _solve_cyclic_milp_model(
                     sup_assigns[t][pid] = (pc.op,)
 
     for t in range(num_shifts):
+        if cc_def and flex_cc_active_by_t[t] and regimes_by_t is not None:
+            chosen_cc = tuple(fc.op for fc, vc in cc_vars_by_t[t] if solver.value(vc) > 0.5)
+            sup_assigns[t][cc_def["id"]] = regimes_by_t[t].cc_ops + chosen_cc
         if office_def:
             chosen_o = [oc for oc, vo in off_vars_by_t[t] if solver.value(vo) > 0.5]
             if chosen_o:
@@ -1935,6 +2824,7 @@ def _pack_cyclic_period_assignment(
     owned_ops: list[OwnedOperator],
     config: dict[str, Any],
     extra_support: dict[str, tuple[OwnedOperator, ...]] | None = None,
+    dorm_token_holder_ids: frozenset[str] = frozenset(),
 ) -> dict[str, tuple[OwnedOperator, ...]]:
     """Merge support + production rooms and pack Dorms prioritizing token holders and resting ops."""
     facs = config["facilities"]
@@ -1961,6 +2851,10 @@ def _pack_cyclic_period_assignment(
         by_id = {op.char_id: op for op in owned_ops}
         dedicated = [op for ops in reg.dorm_token_ops.values() for op in ops if op.char_id not in working_ids]
         dedicated_ids = {op.char_id for op in dedicated}
+        for cid in sorted(rest_ids & dorm_token_holder_ids):
+            if cid not in working_ids and cid not in dedicated_ids and cid in by_id:
+                dedicated.append(by_id[cid])
+                dedicated_ids.add(cid)
 
         fillers: list[OwnedOperator] = []
         seen_fill: set[str] = set()
@@ -1969,7 +2863,16 @@ def _pack_cyclic_period_assignment(
             if cid not in working_ids and cid not in dedicated_ids and cid not in seen_fill and cid in by_id:
                 fillers.append(by_id[cid])
                 seen_fill.add(cid)
-        # 2. Fill remaining Dorm slots with non-working real operators so dorm_operators_count matches regime
+        # 2. Fill remaining Dorm slots with non-token idle ops first (avoid unchosen token-holder drift)
+        for op in owned_ops:
+            if (
+                op.char_id not in working_ids
+                and op.char_id not in dedicated_ids
+                and op.char_id not in seen_fill
+                and op.char_id not in dorm_token_holder_ids
+            ):
+                fillers.append(op)
+                seen_fill.add(op.char_id)
         for op in owned_ops:
             if op.char_id not in working_ids and op.char_id not in dedicated_ids and op.char_id not in seen_fill:
                 fillers.append(op)
@@ -1983,7 +2886,7 @@ def _cyclic_shortlist_signature(
     demand: set[str],
     num_power_plants: int,
 ) -> tuple[Any, ...]:
-    cc_ids = frozenset(o.char_id for o in reg.cc_ops)
+    core_ids = frozenset(o.char_id for o in _extract_atomic_cc_core(reg))
     locked_off_ids = frozenset(
         o.char_id
         for o in reg.office_ops
@@ -2012,7 +2915,7 @@ def _cyclic_shortlist_signature(
         and reg.tokens.power_operation_platforms >= 2
     )
     eff_pp_boosted = reg.tokens.effective_power_plants > num_power_plants
-    return (cc_ids, locked_off_ids, has_lancet, has_greyy_alt, has_pudding_2bots, eff_pp_boosted)
+    return (core_ids, locked_off_ids, has_lancet, has_greyy_alt, has_pudding_2bots, eff_pp_boosted)
 
 
 _LOCKED_CROSS_ROOM_NAMES: frozenset[str] = frozenset({"Ines", "W", "Ulpianus", "Vigil"})
@@ -2055,13 +2958,20 @@ def _build_cyclic_milp_cache_key(
     shift_hours: float,
     max_morale: float,
     dorm_gain_per_period: float,
+    free_cc_by_t: list[list[FlexCCCand]] | None = None,
+    free_cc_slots_by_t: list[int] | None = None,
+    dorm_token_holders: list[OwnedOperator] | None = None,
 ) -> tuple[tuple[Any, ...], tuple[int, int, int], set[str], list[str]]:
     """Build a canonical 6-permutation cache key for an exact 3-period cyclic MILP subproblem."""
     all_var_cids: set[str] = set()
+    dorm_holder_ids = {op.char_id for op in (dorm_token_holders or [])}
     for t in range(3):
         for tpl in templates:
             for tc in teams_by_t[t][tpl.key]:
                 all_var_cids.update(tc.op_ids)
+        if free_cc_by_t:
+            for fc in free_cc_by_t[t]:
+                all_var_cids.add(fc.op.char_id)
         for pc in free_power_by_t[t]:
             all_var_cids.add(pc.op.char_id)
         for oc in free_office_by_t[t]:
@@ -2082,6 +2992,12 @@ def _build_cyclic_milp_cache_key(
         for op in reg_t.reception_ops:
             sup_op_by_cid.setdefault(op.char_id, op)
 
+    flex_core_cids = {
+        op.char_id
+        for t in range(3)
+        if free_cc_slots_by_t and free_cc_slots_by_t[t] > 0
+        for op in triple[t].cc_ops
+    }
     gladiia_cids = {
         op.char_id
         for reg_t in triple
@@ -2094,9 +3010,10 @@ def _build_cyclic_milp_cache_key(
         if (op.group_id in ("rhine", "blacksteel", "abyssal") and not is_alter_operator(op.char_id))
         or op.name in DURIN_OPERATOR_NAMES
     }
-    shared_cids = all_var_cids | gladiia_cids | faction_sup_cids
+    shared_cids = all_var_cids | dorm_holder_ids | flex_core_cids | gladiia_cids | faction_sup_cids
 
     period_fp: list[tuple[Any, ...]] = []
+    dorm_holder_fp = tuple(sorted(dorm_holder_ids))
     for t in range(3):
         reg_t = triple[t]
         locked_cross = tuple(sorted(_collect_locked_stationed_names(reg_t) & _LOCKED_CROSS_ROOM_NAMES))
@@ -2104,6 +3021,24 @@ def _build_cyclic_milp_cache_key(
             any(sk.buff_id == "control_mp_aegir1[000]" for sk in op.skills_for_room("CONTROL"))
             for op in reg_t.cc_ops
         )
+        fcc_slots_t = free_cc_slots_by_t[t] if free_cc_slots_by_t else 0
+        fcc_fp = (
+            tuple(
+                (
+                    fc.op.char_id,
+                    round(fc.global_tp_eff, 2),
+                    round(fc.global_fac_eff, 2),
+                    fc.is_lgd_fac3_anchor,
+                    round(fc.global_gold_eff, 2),
+                    round(fc.self_drain_mod, 4),
+                    round(fc.cc_all_drain_mod, 4),
+                )
+                for fc in free_cc_by_t[t]
+            )
+            if (free_cc_by_t and fcc_slots_t > 0)
+            else ()
+        )
+        flex_core_fp = tuple(sorted(o.char_id for o in reg_t.cc_ops)) if fcc_slots_t > 0 else ()
         period_fp.append(
             (
                 _room_token_cache_key("TRADING", reg_t.tokens),
@@ -2114,6 +3049,10 @@ def _build_cyclic_milp_cache_key(
                 locked_cross,
                 has_gladiia,
                 dorm_free_cap_by_t[t],
+                dorm_holder_fp,
+                fcc_slots_t,
+                flex_core_fp,
+                fcc_fp,
                 tuple(
                     (
                         tpl.key,
@@ -2413,12 +3352,72 @@ def optimize_cyclic_three_shifts(
 
     prod_slots = sum(int(f["max_operators"]) for f in facilities_ordered)
     dorm_rec = float(effective_config["morale"]["dorm_recovery_per_hour"])
-    demanded_dorm_holders = _discover_dorm_token_ops(owned_ops, demand=demand)
-    n_dh = len(demanded_dorm_holders)
-    best_eval: FullCyclicEvaluation | None = None
+    cc_def_cfg = facs_cfg.get("control_center")
+    cc_slots_cfg = int(cc_def_cfg["max_operators"]) if cc_def_cfg else 0
     office_def_cfg = facs_cfg.get("office")
     rec_def_cfg = facs_cfg.get("reception")
+    total_working_slots = (
+        prod_slots
+        + cc_slots_cfg
+        + len(power_list_cfg)
+        + (int(office_def_cfg["max_operators"]) if office_def_cfg else 0)
+        + (int(rec_def_cfg["max_operators"]) if rec_def_cfg else 0)
+    )
+    assumed_dorm_count_cfg = min(total_dorm_slots, max(0, len(owned_ops) - total_working_slots))
+    demanded_dorm_holders = _discover_dorm_token_ops(owned_ops, demand=demand)
+    dorm_tok_ops = (
+        [
+            op
+            for op in demanded_dorm_holders
+            if any(parse_dorm_skill(sk).special_tag in _DORM_TOKEN_TAGS for sk in op.skills_for_room("DORMITORY"))
+        ]
+        if (total_dorm_slots > 0 and assumed_dorm_count_cfg > 0)
+        else []
+    )
+    dorm_tok_holder_ids = frozenset(op.char_id for op in dorm_tok_ops)
+    best_eval: FullCyclicEvaluation | None = None
     single_period_score_cache: dict[tuple[Any, ...], float] = {}
+    completed_preview_cache: dict[tuple[Any, ...], CCPowerRegime] = {}
+
+    def _complete_for_preview(reg_t: CCPowerRegime) -> CCPowerRegime:
+        if (
+            cc_def_cfg is None
+            or len(reg_t.cc_ops) >= cc_slots_cfg
+            or _is_fixed_cc_regime(reg_t, allow_immortal_cc_reuse=allow_immortal_cc_reuse)
+        ):
+            return reg_t
+        ck = (
+            frozenset(o.char_id for o in reg_t.cc_ops),
+            frozenset(o.char_id for ops in reg_t.power_assignments.values() for o in ops),
+            frozenset(o.char_id for o in reg_t.office_ops),
+            frozenset(o.char_id for o in reg_t.reception_ops),
+            reg_t.assumed_dorm_count,
+        )
+        cached = completed_preview_cache.get(ck)
+        if cached is not None:
+            return cached
+        forb = (
+            {o.char_id for ops in reg_t.power_assignments.values() for o in ops}
+            | {o.char_id for o in reg_t.office_ops}
+            | {o.char_id for o in reg_t.reception_ops}
+            | {o.char_id for ops in reg_t.dorm_token_ops.values() for o in ops}
+        )
+        comp_cc = _complete_cc_with_globals(
+            list(reg_t.cc_ops), owned_ops, cc_slots_cfg, forb, effective_config, power_ops=reg_t.power_assignments
+        )
+        comp_reg = _evaluate_stage2_regime(
+            reg_t.name,
+            comp_cc,
+            reg_t.power_assignments,
+            reg_t.office_ops,
+            reg_t.reception_ops,
+            [op for ops in reg_t.dorm_token_ops.values() for op in ops],
+            reg_t.assumed_dorm_count,
+            effective_config,
+            duration_hours=shift_hours,
+        )
+        completed_preview_cache[ck] = comp_reg
+        return comp_reg
 
     def _build_fast_period_key(
         reg_t: CCPowerRegime,
@@ -2507,41 +3506,42 @@ def optimize_cyclic_three_shifts(
             ],
         ] = {}
         for reg_t in regs_to_score:
+            reg_prev = _complete_for_preview(reg_t)
             tm = {
                 tpl.key: generate_room_teams_full(
                     owned_ops,
                     tpl.representative,
-                    reg_t.tokens,
+                    reg_prev.tokens,
                     effective_config,
                     syn_flags,
-                    excluded_ids=reg_t.reserved_ids,
+                    excluded_ids=reg_prev.reserved_ids,
                     duration_hours=shift_hours,
                     max_teams=60,
                     max_candidates=28,
-                    regime_elite_facs=reg_t.regime_elite_facs,
-                    regime_sui_facs=reg_t.regime_sui_facs,
+                    regime_elite_facs=reg_prev.regime_elite_facs,
+                    regime_sui_facs=reg_prev.regime_sui_facs,
                     cap_window_hours=shift_hours,
                     eval_cache=eval_cache,
                 )
                 for tpl in templates
             }
-            ckey = _build_fast_period_key(reg_t, tm)
+            ckey = _build_fast_period_key(reg_prev, tm)
             if ckey in single_period_score_cache or ckey in pending:
                 continue
             ex = {
                 tpl.key: _compute_stage2_team_extras(
                     tm[tpl.key],
                     tpl.representative,
-                    reg_t.tokens,
+                    reg_prev.tokens,
                     effective_config,
                     duration_hours=shift_hours,
-                    regime_elite_facs=reg_t.regime_elite_facs,
-                    regime_sui_facs=reg_t.regime_sui_facs,
+                    regime_elite_facs=reg_prev.regime_elite_facs,
+                    regime_sui_facs=reg_prev.regime_sui_facs,
                     cap_window_hours=shift_hours,
                 )
                 for tpl in templates
             }
-            pending[ckey] = (ckey, reg_t, tm, ex)
+            pending[ckey] = (ckey, reg_prev, tm, ex)
         if not pending:
             return
         items = list(pending.values())
@@ -2556,25 +3556,26 @@ def optimize_cyclic_three_shifts(
                 single_period_score_cache[ckey] = sc_t
 
     def _score_single_period_fast(reg_t: CCPowerRegime) -> float:
+        reg_prev = _complete_for_preview(reg_t)
         tm = {
             tpl.key: generate_room_teams_full(
                 owned_ops,
                 tpl.representative,
-                reg_t.tokens,
+                reg_prev.tokens,
                 effective_config,
                 syn_flags,
-                excluded_ids=reg_t.reserved_ids,
+                excluded_ids=reg_prev.reserved_ids,
                 duration_hours=shift_hours,
                 max_teams=60,
                 max_candidates=28,
-                regime_elite_facs=reg_t.regime_elite_facs,
-                regime_sui_facs=reg_t.regime_sui_facs,
+                regime_elite_facs=reg_prev.regime_elite_facs,
+                regime_sui_facs=reg_prev.regime_sui_facs,
                 cap_window_hours=shift_hours,
                 eval_cache=eval_cache,
             )
             for tpl in templates
         }
-        ckey = _build_fast_period_key(reg_t, tm)
+        ckey = _build_fast_period_key(reg_prev, tm)
         cached_sc = single_period_score_cache.get(ckey)
         if cached_sc is not None:
             return cached_sc
@@ -2582,16 +3583,16 @@ def optimize_cyclic_three_shifts(
             tpl.key: _compute_stage2_team_extras(
                 tm[tpl.key],
                 tpl.representative,
-                reg_t.tokens,
+                reg_prev.tokens,
                 effective_config,
                 duration_hours=shift_hours,
-                regime_elite_facs=reg_t.regime_elite_facs,
-                regime_sui_facs=reg_t.regime_sui_facs,
+                regime_elite_facs=reg_prev.regime_elite_facs,
+                regime_sui_facs=reg_prev.regime_sui_facs,
                 cap_window_hours=shift_hours,
             )
             for tpl in templates
         }
-        _ck, sc_t = _eval_fast_period_task((ckey, reg_t, tm, ex))
+        _ck, sc_t = _eval_fast_period_task((ckey, reg_prev, tm, ex))
         single_period_score_cache[ckey] = sc_t
         return sc_t
 
@@ -2622,30 +3623,105 @@ def optimize_cyclic_three_shifts(
 
     for reg_idx, reg_main in enumerate(shortlist):
         target_k = 2 if reg_idx < 2 else 1
-        caps_for_reg = list(
-            dict.fromkeys(
-                c
-                for c in ((n_dh, 2, 0) if reg_idx < 2 else (n_dh, 0))
-                if 0 <= c <= n_dh
-            )
+        # Dynamic per-shift Dorm token holders eliminate the 3x holder_cap outer loop!
+        triples = _build_cyclic_support_triples(
+            reg_main,
+            owned_ops,
+            effective_config,
+            shift_hours=shift_hours,
+            allow_immortal_cc_reuse=allow_immortal_cc_reuse,
+            max_dorm_holders=0,
+            max_alt_variants=None,
+            flex_cc=True,
         )
-        winning_cc_pairs: list[tuple[frozenset[str], frozenset[str]]] | None = None
-        for holder_cap in caps_for_reg:
-            k_keep = (
-                target_k
-                if (reg_idx < 2 and (winning_cc_pairs is None or holder_cap == 0))
-                else 1
+        feasible_entries: list[
+            tuple[
+                tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime],
+                tuple[Any, ...],
+                list[dict[str, float]],
+                list[int],
+            ]
+        ] = []
+        for triple in triples:
+            tsig = tuple(
+                (
+                    frozenset(o.char_id for o in r.cc_ops),
+                    frozenset((pid, frozenset(o.char_id for o in pops)) for pid, pops in r.power_assignments.items()),
+                    frozenset(o.char_id for o in r.office_ops),
+                    frozenset(o.char_id for o in r.reception_ops),
+                    frozenset(o.char_id for ops in r.dorm_token_ops.values() for o in ops),
+                )
+                for r in triple
             )
-            triples = _build_cyclic_support_triples(
-                reg_main,
-                owned_ops,
-                effective_config,
-                shift_hours=shift_hours,
-                allow_immortal_cc_reuse=allow_immortal_cc_reuse,
-                max_dorm_holders=holder_cap,
-                max_alt_variants=None,
+            if tsig in seen_triple_sigs:
+                continue
+
+            support_drains_by_t = [
+                _compute_regime_support_drains(
+                    reg_t,
+                    effective_config,
+                    shift_hours,
+                    effective_cc_count=(
+                        cc_slots_cfg
+                        if (
+                            cc_def_cfg is not None
+                            and len(reg_t.cc_ops) < cc_slots_cfg
+                            and not _is_fixed_cc_regime(reg_t, allow_immortal_cc_reuse=allow_immortal_cc_reuse)
+                        )
+                        else None
+                    ),
+                )
+                for reg_t in triple
+            ]
+            dorm_free_cap_by_t = [
+                max(0, total_dorm_slots - sum(len(ops) for ops in reg_t.dorm_token_ops.values()))
+                for reg_t in triple
+            ]
+
+            # Fast pre-MILP Dorm-slot pigeonhole feasibility check (fixed support + prod only)
+            all_sids = {cid for sd in support_drains_by_t for cid in sd}
+            forced_support_rest = [0, 0, 0]
+            flex_support_rest = 0
+            for cid in all_sids:
+                worked_t = [t for t in range(3) if cid in support_drains_by_t[t]]
+                total_burn = sum(shift_hours * support_drains_by_t[t][cid] for t in worked_t)
+                if len(worked_t) == 2 and total_burn > 1e-9:
+                    off_t = 3 - worked_t[0] - worked_t[1]
+                    forced_support_rest[off_t] += 1
+                elif len(worked_t) == 1 and total_burn > 1e-9:
+                    flex_support_rest += 1
+
+            free_after_forced = [dorm_free_cap_by_t[t] - forced_support_rest[t] for t in range(3)]
+            if any(f < 0 for f in free_after_forced):
+                continue
+            tp_max_slots = max(
+                (int(tp["max_operators"]) for tp in facs_cfg.get("trading_posts", [])),
+                default=0,
             )
-            feasible_entries: list[
+            has_solo_tp_op = any(
+                sk.buff_id == "trade_ord_pepe[000]" for op in owned_ops for sk in op.trading_skills
+            )
+            solo_tp_rest_savings = max(0, tp_max_slots - 1) if has_solo_tp_op else 0
+            eff_prod_slots = min(prod_slots, len(owned_ops))
+            min_prod_rest_needed = max(0, int(math.ceil(1.5 * eff_prod_slots)) - solo_tp_rest_savings)
+            if (
+                eff_prod_slots > 0
+                and dorm_rec * shift_hours > 1e-9
+                and sum(free_after_forced) - flex_support_rest < min_prod_rest_needed
+            ):
+                continue
+            feasible_entries.append((triple, tsig, support_drains_by_t, dorm_free_cap_by_t))
+
+        if len(feasible_entries) > target_k:
+            _prewarm_single_period_scores(
+                [r for entry in feasible_entries for r in (entry[0][1], entry[0][2])]
+            )
+            scored_entries = [
+                (_score_single_period_fast(entry[0][1]) + _score_single_period_fast(entry[0][2]), entry)
+                for entry in feasible_entries
+            ]
+            scored_entries.sort(key=lambda x: -x[0])
+            selected_entries: list[
                 tuple[
                     tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime],
                     tuple[Any, ...],
@@ -2653,206 +3729,180 @@ def optimize_cyclic_three_shifts(
                     list[int],
                 ]
             ] = []
-            for triple in triples:
-                tsig = tuple(
-                    (
-                        frozenset(o.char_id for o in r.cc_ops),
-                        frozenset((pid, frozenset(o.char_id for o in pops)) for pid, pops in r.power_assignments.items()),
-                        frozenset(o.char_id for o in r.office_ops),
-                        frozenset(o.char_id for o in r.reception_ops),
-                        frozenset(o.char_id for ops in r.dorm_token_ops.values() for o in ops),
-                    )
-                    for r in triple
+            seen_alt_cc: set[tuple[Any, ...]] = set()
+            chosen_ids: set[int] = set()
+            for _sc_e, entry in scored_entries:
+                if len(selected_entries) >= target_k:
+                    break
+                cc_pair_sig = (
+                    _cc_only_token_signature(_complete_for_preview(entry[0][1])),
+                    _cc_only_token_signature(_complete_for_preview(entry[0][2])),
                 )
-                if tsig in seen_triple_sigs:
-                    continue
+                if cc_pair_sig not in seen_alt_cc:
+                    seen_alt_cc.add(cc_pair_sig)
+                    selected_entries.append(entry)
+                    chosen_ids.add(id(entry))
+            if len(selected_entries) < target_k:
+                for _sc_e, entry in scored_entries:
+                    if len(selected_entries) >= target_k:
+                        break
+                    if id(entry) not in chosen_ids:
+                        selected_entries.append(entry)
+                        chosen_ids.add(id(entry))
+        else:
+            selected_entries = feasible_entries
 
-                support_drains_by_t = [
-                    _compute_regime_support_drains(reg_t, effective_config, shift_hours) for reg_t in triple
-                ]
-                dorm_free_cap_by_t = [
-                    max(0, total_dorm_slots - sum(len(ops) for ops in reg_t.dorm_token_ops.values()))
-                    for reg_t in triple
-                ]
+        for triple, tsig, support_drains_by_t, dorm_free_cap_by_t in selected_entries:
+            if tsig in seen_triple_sigs:
+                continue
+            seen_triple_sigs.add(tsig)
 
-                # Fast pre-MILP Dorm-slot pigeonhole feasibility check (fixed support + prod only)
-                all_sids = {cid for sd in support_drains_by_t for cid in sd}
-                forced_support_rest = [0, 0, 0]
-                flex_support_rest = 0
-                for cid in all_sids:
-                    worked_t = [t for t in range(3) if cid in support_drains_by_t[t]]
-                    total_burn = sum(shift_hours * support_drains_by_t[t][cid] for t in worked_t)
-                    if len(worked_t) == 2 and total_burn > 1e-9:
-                        off_t = 3 - worked_t[0] - worked_t[1]
-                        forced_support_rest[off_t] += 1
-                    elif len(worked_t) == 1 and total_burn > 1e-9:
-                        flex_support_rest += 1
+            triple_list = list(triple)
+            free_cc_by_t: list[list[FlexCCCand]] = [[], [], []]
+            free_cc_slots_by_t: list[int] = [0, 0, 0]
+            can_try_flex = cc_def_cfg is not None and len(owned_ops) >= total_working_slots
+            if can_try_flex:
+                for t in range(3):
+                    reg_t = triple_list[t]
+                    if (
+                        len(reg_t.cc_ops) < cc_slots_cfg
+                        and not _is_fixed_cc_regime(reg_t, allow_immortal_cc_reuse=allow_immortal_cc_reuse)
+                    ):
+                        free_slots = cc_slots_cfg - len(reg_t.cc_ops)
+                        fc_list = _build_flex_cc_candidates(reg_t, owned_ops, effective_config, free_slots)
+                        free_cc_slots_by_t[t] = free_slots
+                        free_cc_by_t[t] = fc_list
 
-                free_after_forced = [dorm_free_cap_by_t[t] - forced_support_rest[t] for t in range(3)]
-                if any(f < 0 for f in free_after_forced):
-                    continue
-                tp_max_slots = max(
-                    (int(tp["max_operators"]) for tp in facs_cfg.get("trading_posts", [])),
-                    default=0,
-                )
-                has_solo_tp_op = any(
-                    sk.buff_id == "trade_ord_pepe[000]" for op in owned_ops for sk in op.trading_skills
-                )
-                # A 1-op Pepe TP saves (tp_max_slots - 1) working slots on up to 2 shifts = up to (tp_max_slots - 1) rest slots
-                solo_tp_rest_savings = max(0, tp_max_slots - 1) if has_solo_tp_op else 0
-                eff_prod_slots = min(prod_slots, len(owned_ops))
-                min_prod_rest_needed = max(0, int(math.ceil(1.5 * eff_prod_slots)) - solo_tp_rest_savings)
-                if (
-                    eff_prod_slots > 0
-                    and dorm_rec * shift_hours > 1e-9
-                    and sum(free_after_forced) - flex_support_rest < min_prod_rest_needed
-                ):
-                    continue
-                feasible_entries.append((triple, tsig, support_drains_by_t, dorm_free_cap_by_t))
-
-            if len(feasible_entries) > k_keep:
-                if winning_cc_pairs is None:
-                    _prewarm_single_period_scores(
-                        [r for entry in feasible_entries for r in (entry[0][1], entry[0][2])]
+            # Exact pigeonhole check: Flex CC equality needs enough operator-shifts (<= 2 shifts/op)
+            flex_union_ids = {fc.op.char_id for lst in free_cc_by_t for fc in lst}
+            flex_feasible = (
+                can_try_flex
+                and all(len(free_cc_by_t[t]) >= free_cc_slots_by_t[t] for t in range(3))
+                and (2 * len(flex_union_ids) >= sum(free_cc_slots_by_t))
+            )
+            if not flex_feasible and cc_def_cfg is not None:
+                # Tiny-roster fallback: stagger non-flex CC completion across shifts (<= 2 shifts/op)
+                free_cc_by_t = [[], [], []]
+                free_cc_slots_by_t = [0, 0, 0]
+                cc_use_cnt: dict[str, int] = {}
+                for reg_t in triple_list:
+                    for o in reg_t.cc_ops:
+                        cc_use_cnt[o.char_id] = cc_use_cnt.get(o.char_id, 0) + 1
+                for t in range(3):
+                    reg_t = triple_list[t]
+                    if (
+                        len(reg_t.cc_ops) >= cc_slots_cfg
+                        or _is_fixed_cc_regime(reg_t, allow_immortal_cc_reuse=allow_immortal_cc_reuse)
+                    ):
+                        continue
+                    old_ids = {o.char_id for o in reg_t.cc_ops}
+                    forb = (
+                        {o.char_id for ops in reg_t.power_assignments.values() for o in ops}
+                        | {o.char_id for o in reg_t.office_ops}
+                        | {o.char_id for o in reg_t.reception_ops}
+                        | {o.char_id for ops in reg_t.dorm_token_ops.values() for o in ops}
+                        | {cid for cid, cnt in cc_use_cnt.items() if cnt >= 2 and cid not in old_ids}
                     )
-                    scored_entries = [
-                        (_score_single_period_fast(entry[0][1]) + _score_single_period_fast(entry[0][2]), entry)
-                        for entry in feasible_entries
-                    ]
-                    scored_entries.sort(key=lambda x: -x[0])
-                    selected_entries: list[
-                        tuple[
-                            tuple[CCPowerRegime, CCPowerRegime, CCPowerRegime],
-                            tuple[Any, ...],
-                            list[dict[str, float]],
-                            list[int],
-                        ]
-                    ] = []
-                    seen_alt_cc: set[tuple[Any, ...]] = set()
-                    chosen_ids: set[int] = set()
-                    for _sc_e, entry in scored_entries:
-                        if len(selected_entries) >= target_k:
-                            break
-                        cc_pair_sig = (
-                            _cc_only_token_signature(entry[0][1]),
-                            _cc_only_token_signature(entry[0][2]),
-                        )
-                        if cc_pair_sig not in seen_alt_cc:
-                            seen_alt_cc.add(cc_pair_sig)
-                            selected_entries.append(entry)
-                            chosen_ids.add(id(entry))
-                    if len(selected_entries) < target_k:
-                        for _sc_e, entry in scored_entries:
-                            if len(selected_entries) >= target_k:
-                                break
-                            if id(entry) not in chosen_ids:
-                                selected_entries.append(entry)
-                                chosen_ids.add(id(entry))
-                    winning_cc_pairs = [
-                        (
-                            frozenset(o.char_id for o in entry[0][1].cc_ops),
-                            frozenset(o.char_id for o in entry[0][2].cc_ops),
-                        )
-                        for entry in selected_entries
-                    ]
-                    selected_entries = selected_entries[:k_keep]
-                else:
-                    matched_entries = [
-                        entry
-                        for entry in feasible_entries
-                        if (
-                            frozenset(o.char_id for o in entry[0][1].cc_ops),
-                            frozenset(o.char_id for o in entry[0][2].cc_ops),
-                        )
-                        in winning_cc_pairs
-                    ]
-                    matched_entries.sort(
-                        key=lambda entry: winning_cc_pairs.index(
-                            (
-                                frozenset(o.char_id for o in entry[0][1].cc_ops),
-                                frozenset(o.char_id for o in entry[0][2].cc_ops),
-                            )
-                        )
+                    comp_cc = _complete_cc_with_globals(
+                        list(reg_t.cc_ops), owned_ops, cc_slots_cfg, forb, effective_config,
+                        power_ops=reg_t.power_assignments,
                     )
-                    selected_entries = matched_entries[:k_keep] if matched_entries else feasible_entries[:k_keep]
-            else:
-                selected_entries = feasible_entries
-
-            for triple, tsig, support_drains_by_t, dorm_free_cap_by_t in selected_entries:
-                if tsig in seen_triple_sigs:
-                    continue
-                seen_triple_sigs.add(tsig)
-
-                teams_by_t: list[dict[str, list[TeamCandidate]]] = []
-                extras_by_t: list[dict[str, dict[frozenset[str], Stage2TeamExtras]]] = []
-                op_drains_by_t: list[dict[str, dict[frozenset[str], tuple[float, ...]]]] = []
-                free_power_by_t: list[list[SupportPowerCand]] = []
-                free_power_slots_by_t: list[list[str]] = []
-                free_office_by_t: list[list[SupportOfficeCand]] = []
-                free_rec_by_t: list[list[SupportReceptionCand]] = []
-
-                for reg_t in triple:
-                    tm, ex, dr = _get_period_data(reg_t)
-                    teams_by_t.append(tm)
-                    extras_by_t.append(ex)
-                    op_drains_by_t.append(dr)
-
-                    fp_ids = [
-                        p_def["id"]
-                        for p_def in power_list_cfg
-                        if not reg_t.power_assignments.get(p_def["id"])
-                    ]
-                    has_greyy_t = any(
-                        op.name == "Greyy the Lightningbearer"
-                        for ops in reg_t.power_assignments.values()
-                        for op in ops
-                    )
-                    pc, oc, rc = _build_free_support_candidates(
-                        reg_t,
-                        owned_ops,
+                    for o in comp_cc:
+                        if o.char_id not in old_ids:
+                            cc_use_cnt[o.char_id] = cc_use_cnt.get(o.char_id, 0) + 1
+                    triple_list[t] = _evaluate_stage2_regime(
+                        reg_t.name,
+                        comp_cc,
+                        reg_t.power_assignments,
+                        reg_t.office_ops,
+                        reg_t.reception_ops,
+                        [op for ops in reg_t.dorm_token_ops.values() for op in ops],
+                        reg_t.assumed_dorm_count,
                         effective_config,
-                        shift_hours,
-                        has_free_office=bool(office_def_cfg and not reg_t.office_ops),
-                        has_free_rec=bool(rec_def_cfg and not reg_t.reception_ops),
-                        free_power_ids=fp_ids,
-                        disallow_bots_in_power=has_greyy_t,
+                        duration_hours=shift_hours,
                     )
-                    free_power_slots_by_t.append(fp_ids)
-                    free_power_by_t.append(pc)
-                    free_office_by_t.append(oc)
-                    free_rec_by_t.append(rc)
+                    support_drains_by_t[t] = _compute_regime_support_drains(
+                        triple_list[t], effective_config, shift_hours
+                    )
+            triple_final = (triple_list[0], triple_list[1], triple_list[2])
 
-                m_key, m_perm, shared_cids, pure_sup_cids = _build_cyclic_milp_cache_key(
-                    triple=triple,
-                    templates=templates,
-                    teams_by_t=teams_by_t,
-                    free_power_by_t=free_power_by_t,
-                    free_power_slots_by_t=free_power_slots_by_t,
-                    free_office_by_t=free_office_by_t,
-                    free_rec_by_t=free_rec_by_t,
-                    support_drains_by_t=support_drains_by_t,
-                    dorm_free_cap_by_t=dorm_free_cap_by_t,
-                    shift_hours=shift_hours,
-                    max_morale=max_morale_cfg,
-                    dorm_gain_per_period=dorm_gain_per_period_cfg,
+            teams_by_t: list[dict[str, list[TeamCandidate]]] = []
+            extras_by_t: list[dict[str, dict[frozenset[str], Stage2TeamExtras]]] = []
+            op_drains_by_t: list[dict[str, dict[frozenset[str], tuple[float, ...]]]] = []
+            free_power_by_t: list[list[SupportPowerCand]] = []
+            free_power_slots_by_t: list[list[str]] = []
+            free_office_by_t: list[list[SupportOfficeCand]] = []
+            free_rec_by_t: list[list[SupportReceptionCand]] = []
+
+            for t, reg_t in enumerate(triple_final):
+                tm, ex, dr = _get_period_data(reg_t)
+                teams_by_t.append(tm)
+                extras_by_t.append(ex)
+                op_drains_by_t.append(dr)
+
+                fp_ids = [
+                    p_def["id"]
+                    for p_def in power_list_cfg
+                    if not reg_t.power_assignments.get(p_def["id"])
+                ]
+                has_greyy_t = any(
+                    op.name == "Greyy the Lightningbearer"
+                    for ops in reg_t.power_assignments.values()
+                    for op in ops
                 )
-                collected_entries.append((triple, support_drains_by_t, m_key, m_perm, pure_sup_cids))
-                if m_key not in unique_milp_tasks:
-                    unique_milp_tasks[m_key] = {
-                        "triple": triple,
-                        "teams_by_t": teams_by_t,
-                        "extras_by_t": extras_by_t,
-                        "op_drains_by_t": op_drains_by_t,
-                        "support_drains_by_t": support_drains_by_t,
-                        "dorm_free_cap_by_t": dorm_free_cap_by_t,
-                        "free_power_by_t": free_power_by_t,
-                        "free_power_slots_by_t": free_power_slots_by_t,
-                        "free_office_by_t": free_office_by_t,
-                        "free_rec_by_t": free_rec_by_t,
-                        "m_perm": m_perm,
-                        "shared_cids": shared_cids,
-                        "pure_sup_cids": pure_sup_cids,
-                    }
+                pc, oc, rc = _build_free_support_candidates(
+                    reg_t,
+                    owned_ops,
+                    effective_config,
+                    shift_hours,
+                    has_free_office=bool(office_def_cfg and not reg_t.office_ops),
+                    has_free_rec=bool(rec_def_cfg and not reg_t.reception_ops),
+                    free_power_ids=fp_ids,
+                    disallow_bots_in_power=has_greyy_t,
+                    effective_cc_count=(cc_slots_cfg if free_cc_slots_by_t[t] > 0 else None),
+                )
+                free_power_slots_by_t.append(fp_ids)
+                free_power_by_t.append(pc)
+                free_office_by_t.append(oc)
+                free_rec_by_t.append(rc)
+
+            m_key, m_perm, shared_cids, pure_sup_cids = _build_cyclic_milp_cache_key(
+                triple=triple_final,
+                templates=templates,
+                teams_by_t=teams_by_t,
+                free_power_by_t=free_power_by_t,
+                free_power_slots_by_t=free_power_slots_by_t,
+                free_office_by_t=free_office_by_t,
+                free_rec_by_t=free_rec_by_t,
+                support_drains_by_t=support_drains_by_t,
+                dorm_free_cap_by_t=dorm_free_cap_by_t,
+                shift_hours=shift_hours,
+                max_morale=max_morale_cfg,
+                dorm_gain_per_period=dorm_gain_per_period_cfg,
+                free_cc_by_t=free_cc_by_t,
+                free_cc_slots_by_t=free_cc_slots_by_t,
+                dorm_token_holders=dorm_tok_ops,
+            )
+            collected_entries.append((triple_final, support_drains_by_t, m_key, m_perm, pure_sup_cids))
+            if m_key not in unique_milp_tasks:
+                unique_milp_tasks[m_key] = {
+                    "triple": triple_final,
+                    "teams_by_t": teams_by_t,
+                    "extras_by_t": extras_by_t,
+                    "op_drains_by_t": op_drains_by_t,
+                    "support_drains_by_t": support_drains_by_t,
+                    "dorm_free_cap_by_t": dorm_free_cap_by_t,
+                    "free_power_by_t": free_power_by_t,
+                    "free_power_slots_by_t": free_power_slots_by_t,
+                    "free_office_by_t": free_office_by_t,
+                    "free_rec_by_t": free_rec_by_t,
+                    "free_cc_by_t": free_cc_by_t,
+                    "free_cc_slots_by_t": free_cc_slots_by_t,
+                    "dorm_token_holders": dorm_tok_ops,
+                    "m_perm": m_perm,
+                    "shared_cids": shared_cids,
+                    "pure_sup_cids": pure_sup_cids,
+                }
 
     # Phase B: solve all unique cyclic MILPs (in parallel across CPU cores when workers > 1)
     def _run_unique_task(
@@ -2883,6 +3933,9 @@ def optimize_cyclic_three_shifts(
             free_power_slots_by_t=task["free_power_slots_by_t"],
             free_office_by_t=task["free_office_by_t"],
             free_rec_by_t=task["free_rec_by_t"],
+            free_cc_by_t=task["free_cc_by_t"],
+            free_cc_slots_by_t=task["free_cc_slots_by_t"],
+            dorm_token_holders=task["dorm_token_holders"],
             drone_lmd_value=drone_lmd_value,
             regimes_by_t=list(task["triple"]),
         )
@@ -2983,10 +4036,17 @@ def optimize_cyclic_three_shifts(
             )
             prod_t = _fill_partial_rooms(prod_t, facilities_ordered, owned_ops, used_t)
             packed_t = _pack_cyclic_period_assignment(
-                reg_t, prod_t, rest_by_t[t], owned_ops, effective_config, extra_support=sup_t
+                reg_t,
+                prod_t,
+                rest_by_t[t],
+                owned_ops,
+                effective_config,
+                extra_support=sup_t,
+                dorm_token_holder_ids=dorm_tok_holder_ids,
             )
             full_shifts.append(packed_t)
 
+        extra_pinned_by_t = [rest_by_t[t] & dorm_tok_holder_ids for t in range(3)]
         full_shifts = _backfill_cyclic_free_support(
             full_shifts,
             triple,
@@ -2994,6 +4054,7 @@ def optimize_cyclic_three_shifts(
             effective_config,
             shift_hours=shift_hours,
             drone_lmd_value=drone_lmd_value,
+            extra_pinned_by_t=extra_pinned_by_t,
         )
 
         full_shifts = _backfill_cyclic_cc(
@@ -3003,6 +4064,7 @@ def optimize_cyclic_three_shifts(
             shift_hours=shift_hours,
             drone_lmd_value=drone_lmd_value,
             triple=triple,
+            extra_pinned_by_t=extra_pinned_by_t,
         )
 
         ev = evaluate_full_cyclic_schedule(
