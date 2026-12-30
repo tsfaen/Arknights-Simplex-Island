@@ -75,6 +75,7 @@ from src.optimizer import (
 )
 from src.roster import OwnedOperator
 from src.skills import (
+    DURIN_OPERATOR_NAMES,
     OPERATION_PLATFORM_NAMES,
     TRADING_TAILORING_HIGH,
     TRADING_TAILORING_SLIGHT,
@@ -1514,7 +1515,20 @@ def _solve_cyclic_milp_model(
     rec_vars_by_t: list[list[tuple[SupportReceptionCand, Any]]] = [[] for _ in range(num_shifts)]
     op_work_vars: dict[tuple[str, int], list[Any]] = {}
     op_drain_terms: dict[tuple[str, int], list[tuple[float, Any]]] = {}
+    cid_op_map: dict[str, OwnedOperator] = {}
     all_var_cids: set[str] = set()
+
+    if regimes_by_t is not None:
+        for reg_t in regimes_by_t:
+            for op in reg_t.cc_ops:
+                cid_op_map.setdefault(op.char_id, op)
+            for pops in reg_t.power_assignments.values():
+                for op in pops:
+                    cid_op_map.setdefault(op.char_id, op)
+            for op in reg_t.office_ops:
+                cid_op_map.setdefault(op.char_id, op)
+            for op in reg_t.reception_ops:
+                cid_op_map.setdefault(op.char_id, op)
 
     for t in range(num_shifts):
         rvars: dict[str, list[tuple[TeamCandidate, Any]]] = {}
@@ -1532,6 +1546,7 @@ def _solve_cyclic_milp_model(
                 for op, d_val in zip(tc.operators, op_drains):
                     cid = op.char_id
                     all_var_cids.add(cid)
+                    cid_op_map.setdefault(cid, op)
                     op_work_vars.setdefault((cid, t), []).append(v)
                     op_drain_terms.setdefault((cid, t), []).append((d_val * shift_hours, v))
             solver.Add(solver.Sum([v for _, v in rlist]) == tpl.required_count)
@@ -1546,6 +1561,7 @@ def _solve_cyclic_milp_model(
                 p_list.append((pc, vp))
                 cid = pc.op.char_id
                 all_var_cids.add(cid)
+                cid_op_map.setdefault(cid, pc.op)
                 op_work_vars.setdefault((cid, t), []).append(vp)
                 op_drain_terms.setdefault((cid, t), []).append((pc.drain_per_hour * shift_hours, vp))
             solver.Add(solver.Sum([vp for _, vp in p_list]) <= len(free_power_slots_by_t[t]))
@@ -1559,6 +1575,7 @@ def _solve_cyclic_milp_model(
                 o_list.append((oc, vo))
                 cid = oc.op.char_id
                 all_var_cids.add(cid)
+                cid_op_map.setdefault(cid, oc.op)
                 op_work_vars.setdefault((cid, t), []).append(vo)
                 op_drain_terms.setdefault((cid, t), []).append((oc.drain_per_hour * shift_hours, vo))
             solver.Add(solver.Sum([vo for _, vo in o_list]) <= 1)
@@ -1573,6 +1590,7 @@ def _solve_cyclic_milp_model(
                 for op, d_val in zip(rc.ops, rc.drains_per_hour):
                     cid = op.char_id
                     all_var_cids.add(cid)
+                    cid_op_map.setdefault(cid, op)
                     op_work_vars.setdefault((cid, t), []).append(vr)
                     op_drain_terms.setdefault((cid, t), []).append((d_val * shift_hours, vr))
             solver.Add(solver.Sum([vr for _, vr in rc_list]) <= 1)
@@ -1583,64 +1601,109 @@ def _solve_cyclic_milp_model(
 
     rest_vars: dict[tuple[str, int], Any] = {}
     dorm_usage_by_t: list[list[Any]] = [[] for _ in range(num_shifts)]
+    active_cids: list[str] = []
 
+    # Pass 1: create rest variables for all active operators so Gladiia & Dorm-faction coupling see the full set
     for cid in all_cids:
         # Skip fixed 0-drain support ops (e.g., immortal R6 CC)
         fixed_drain_total = sum(support_drains_by_t[t].get(cid, 0.0) * shift_hours for t in range(num_shifts))
         has_prod = any((cid, t) in op_work_vars for t in range(num_shifts))
         if not has_prod and fixed_drain_total <= 1e-9:
             continue
-
-        total_burn_terms: list[Any] = []
-        total_rec_terms: list[Any] = []
+        active_cids.append(cid)
         for t in range(num_shifts):
-            is_fixed = cid in support_drains_by_t[t]
             w_vars = op_work_vars.get((cid, t), [])
-            if is_fixed:
+            if cid in support_drains_by_t[t]:
                 # Fixed support op works in period t (cannot also rest or work in TP/Fac)
                 if w_vars:
                     return None
-                d_fix = support_drains_by_t[t][cid] * shift_hours
-                if d_fix > 0:
-                    total_burn_terms.append(d_fix)
-                # Dynamic Gladiia morale burn: +0.5/hr per MILP-assigned non-Alter Abyssal Hunter in non-Dorm rooms
-                if regimes_by_t is not None and t < len(regimes_by_t):
-                    reg_t = regimes_by_t[t]
-                    is_gladiia = any(
-                        op.char_id == cid
-                        and any(sk.buff_id == "control_mp_aegir1[000]" for sk in op.skills_for_room("CONTROL"))
-                        for op in reg_t.cc_ops
-                    )
-                    if is_gladiia:
-                        ah_burn = 0.5 * shift_hours
-                        for pairs_t in vars_by_t[t].values():
-                            for tc, v in pairs_t:
-                                c_ah = sum(
-                                    1
-                                    for op in tc.operators
-                                    if op.group_id == "abyssal" and not is_alter_operator(op.char_id)
-                                )
-                                if c_ah > 0:
-                                    total_burn_terms.append((ah_burn * c_ah) * v)
-                        for pc, vp in pwr_vars_by_t[t]:
-                            if pc.abyssal_count > 0:
-                                total_burn_terms.append((ah_burn * pc.abyssal_count) * vp)
-                        for oc, vo in off_vars_by_t[t]:
-                            if oc.abyssal_count > 0:
-                                total_burn_terms.append((ah_burn * oc.abyssal_count) * vo)
-                        for rc, vr in rec_vars_by_t[t]:
-                            if rc.abyssal_count > 0:
-                                total_burn_terms.append((ah_burn * rc.abyssal_count) * vr)
             else:
                 r_var = solver.BoolVar(f"r_{cid}_{t}")
                 rest_vars[(cid, t)] = r_var
                 dorm_usage_by_t[t].append(r_var)
-                total_rec_terms.append(dorm_gain_per_period * r_var)
                 if w_vars:
                     solver.Add(solver.Sum(w_vars) + r_var <= 1)
-                    for d_coeff, xv in op_drain_terms.get((cid, t), []):
-                        if d_coeff > 0:
-                            total_burn_terms.append(d_coeff * xv)
+
+    ah_cids = [
+        cid
+        for cid, op in cid_op_map.items()
+        if op.group_id == "abyssal" and not is_alter_operator(op.char_id)
+    ]
+
+    # Pass 2: build cycle morale balance, Dorm-AH Gladiia offset, and valid LP strengthening cuts
+    for cid in active_cids:
+        total_burn_terms: list[Any] = []
+        total_rec_terms: list[Any] = []
+        gladiia_burn_by_t: dict[int, Any] = {}
+        for t in range(num_shifts):
+            is_fixed = cid in support_drains_by_t[t]
+            if is_fixed:
+                d_fix = support_drains_by_t[t][cid] * shift_hours
+                is_gladiia = (
+                    regimes_by_t is not None
+                    and t < len(regimes_by_t)
+                    and any(
+                        op.char_id == cid
+                        and any(sk.buff_id == "control_mp_aegir1[000]" for sk in op.skills_for_room("CONTROL"))
+                        for op in regimes_by_t[t].cc_ops
+                    )
+                )
+                if is_gladiia:
+                    ah_burn = 0.5 * shift_hours
+                    raw_g_terms: list[Any] = []
+                    if d_fix > 0:
+                        raw_g_terms.append(d_fix)
+                    for pairs_t in vars_by_t[t].values():
+                        for tc, v in pairs_t:
+                            c_ah = sum(
+                                1
+                                for op in tc.operators
+                                if op.group_id == "abyssal" and not is_alter_operator(op.char_id)
+                            )
+                            if c_ah > 0:
+                                raw_g_terms.append((ah_burn * c_ah) * v)
+                    for pc, vp in pwr_vars_by_t[t]:
+                        if pc.abyssal_count > 0:
+                            raw_g_terms.append((ah_burn * pc.abyssal_count) * vp)
+                    for oc, vo in off_vars_by_t[t]:
+                        if oc.abyssal_count > 0:
+                            raw_g_terms.append((ah_burn * oc.abyssal_count) * vo)
+                    for rc, vr in rec_vars_by_t[t]:
+                        if rc.abyssal_count > 0:
+                            raw_g_terms.append((ah_burn * rc.abyssal_count) * vr)
+
+                    reg_dorm_ids = {
+                        op.char_id
+                        for ops in regimes_by_t[t].dorm_token_ops.values()
+                        for op in ops
+                    }
+                    for ah_cid in ah_cids:
+                        if ah_cid == cid or ah_cid in reg_dorm_ids or (ah_cid, t) not in rest_vars:
+                            continue
+                        r_ah = rest_vars[(ah_cid, t)]
+                        raw_g_terms.append(-ah_burn * r_ah)
+                        if not any(support_drains_by_t[t2].get(ah_cid, 0.0) > 1e-9 for t2 in range(num_shifts)):
+                            full_ah = solver.NumVar(0.0, 1.0, f"g_full_{t}_{ah_cid}")
+                            solver.Add(full_ah <= r_ah)
+                            for t2 in range(num_shifts):
+                                w_t2 = op_work_vars.get((ah_cid, t2), [])
+                                if w_t2:
+                                    solver.Add(full_ah + solver.Sum(w_t2) <= 1)
+                            raw_g_terms.append(-ah_burn * full_ah)
+
+                    g_burn_t = solver.NumVar(0.0, max_morale, f"g_burn_{t}")
+                    if raw_g_terms:
+                        solver.Add(g_burn_t >= solver.Sum(raw_g_terms))
+                    total_burn_terms.append(g_burn_t)
+                    gladiia_burn_by_t[t] = g_burn_t
+                elif d_fix > 0:
+                    total_burn_terms.append(d_fix)
+            else:
+                r_var = rest_vars[(cid, t)]
+                total_rec_terms.append(dorm_gain_per_period * r_var)
+                for d_coeff, xv in op_drain_terms.get((cid, t), []):
+                    if d_coeff > 0:
+                        total_burn_terms.append(d_coeff * xv)
 
         if total_burn_terms:
             burn_expr = solver.Sum(total_burn_terms)
@@ -1654,7 +1717,10 @@ def _solve_cyclic_milp_model(
                         for t2 in range(num_shifts)
                         if t2 != t_w and (cid, t2) in rest_vars
                     ]
-                    if cid in support_drains_by_t[t_w]:
+                    if t_w in gladiia_burn_by_t:
+                        if other_r and max_morale > 1e-9:
+                            solver.Add(solver.Sum(other_r) >= gladiia_burn_by_t[t_w] / max_morale)
+                    elif cid in support_drains_by_t[t_w]:
                         if support_drains_by_t[t_w][cid] > 1e-9 and other_r:
                             solver.Add(solver.Sum(other_r) >= 1)
                     else:
@@ -1684,17 +1750,22 @@ def _solve_cyclic_milp_model(
     w_office = 0.005
     w_rec = 0.005
 
+    dorm_rest_by_t: list[list[tuple[OwnedOperator, Any]]] = [[] for _ in range(num_shifts)]
+    for (cid, t_r), r_var in rest_vars.items():
+        if cid in cid_op_map:
+            dorm_rest_by_t[t_r].append((cid_op_map[cid], r_var))
+
     for t in range(num_shifts):
         rvars = vars_by_t[t]
         for pairs in rvars.values():
             for tc, v in pairs:
-                if tc.lmd_per_hour > 0 or tc.gold_cons_per_hour > 0:
+                if tc.lmd_per_hour > 1e-9 or tc.gold_cons_per_hour > 1e-9:
                     gold_acc.add_stream(v, sw * tc.lmd_per_hour, sw * tc.gold_cons_per_hour)
-                if tc.gold_prod_per_hour > 0:
+                if tc.gold_prod_per_hour > 1e-9:
                     gold_prod_terms.append((sw * tc.gold_prod_per_hour) * v)
-                if tc.gold_lmd_equiv_per_hour > 0:
+                if tc.gold_lmd_equiv_per_hour > 1e-9:
                     gold_lmd_eq_terms.append((sw * tc.gold_lmd_equiv_per_hour) * v)
-                if tc.exp_per_hour > 0:
+                if tc.exp_per_hour > 1e-9:
                     exp_terms.append((sw * tc.exp_per_hour) * v)
 
         reg_t_cur = regimes_by_t[t] if (regimes_by_t is not None and t < len(regimes_by_t)) else None
@@ -1718,6 +1789,7 @@ def _solve_cyclic_milp_model(
                 cap_window_hours=shift_hours,
                 gold_acc=gold_acc,
                 extra_drone_rate_terms=extra_drone_terms if drone_lmd_value > 0.0 else None,
+                dorm_rest_vars=dorm_rest_by_t[t],
             )
             gold_prod_terms.extend(sf_gp)
             gold_lmd_eq_terms.extend(sf_gl)
@@ -1998,13 +2070,31 @@ def _build_cyclic_milp_cache_key(
             for op in rc.ops:
                 all_var_cids.add(op.char_id)
 
+    sup_op_by_cid: dict[str, OwnedOperator] = {}
+    for reg_t in triple:
+        for op in reg_t.cc_ops:
+            sup_op_by_cid.setdefault(op.char_id, op)
+        for pops in reg_t.power_assignments.values():
+            for op in pops:
+                sup_op_by_cid.setdefault(op.char_id, op)
+        for op in reg_t.office_ops:
+            sup_op_by_cid.setdefault(op.char_id, op)
+        for op in reg_t.reception_ops:
+            sup_op_by_cid.setdefault(op.char_id, op)
+
     gladiia_cids = {
         op.char_id
         for reg_t in triple
         for op in reg_t.cc_ops
         if any(sk.buff_id == "control_mp_aegir1[000]" for sk in op.skills_for_room("CONTROL"))
     }
-    shared_cids = all_var_cids | gladiia_cids
+    faction_sup_cids = {
+        cid
+        for cid, op in sup_op_by_cid.items()
+        if (op.group_id in ("rhine", "blacksteel", "abyssal") and not is_alter_operator(op.char_id))
+        or op.name in DURIN_OPERATOR_NAMES
+    }
+    shared_cids = all_var_cids | gladiia_cids | faction_sup_cids
 
     period_fp: list[tuple[Any, ...]] = []
     for t in range(3):

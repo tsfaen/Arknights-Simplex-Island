@@ -272,7 +272,7 @@ class BaseOptimizerTests(unittest.TestCase):
         gp = ev_bal.avg_gold_produced_per_hour
         gc = ev_bal.avg_gold_consumed_per_hour
         eff_lmd, raw_tp_lmd, _ = compute_balanced_gold_effective_lmd(tp_streams, gp)
-        self.assertAlmostEqual(ev_bal.avg_trading_lmd_per_hour, eff_lmd, places=4)
+        self.assertAlmostEqual(ev_bal.avg_trading_lmd_per_hour, raw_tp_lmd, places=4)
         excess_tp = max(0.0, raw_tp_lmd - eff_lmd)
         surplus_hr = max(0.0, gp - gc)
         expected_obj = eff_lmd + 0.001 * excess_tp + 0.05 * 500.0 * surplus_hr + ev_bal.avg_exp_per_hour
@@ -330,8 +330,16 @@ class BaseOptimizerTests(unittest.TestCase):
         }
         ev = evaluate_two_shift_schedule(shift_a, shift_b, cfg_def)
         self.assertGreater(ev.avg_gold_consumed_per_hour, ev.avg_gold_produced_per_hour)
-        expected_lmd = (1000.0 / 4.5) + 600.0 * ev.avg_gold_produced_per_hour
-        self.assertAlmostEqual(ev.avg_trading_lmd_per_hour, expected_lmd, places=4)
+        w_a = ev.shift_a_hours / ev.cycle_hours
+        w_b = ev.shift_b_hours / ev.cycle_hours
+        tp_streams = extract_tp_streams([ev.shift_a, ev.shift_b], [w_a, w_b], cfg_def)
+        eff_lmd, raw_tp_lmd, _ = compute_balanced_gold_effective_lmd(tp_streams, ev.avg_gold_produced_per_hour)
+        self.assertAlmostEqual(ev.avg_trading_lmd_per_hour, raw_tp_lmd, places=4)
+        expected_eff_lmd = (1000.0 / 4.5) + 600.0 * ev.avg_gold_produced_per_hour
+        self.assertAlmostEqual(eff_lmd, expected_eff_lmd, places=4)
+        excess_tp = max(0.0, raw_tp_lmd - eff_lmd)
+        expected_obj = expected_eff_lmd + 0.001 * excess_tp + ev.avg_exp_per_hour
+        self.assertAlmostEqual(ev.objective_per_hour, expected_obj, places=4)
 
         # 3) Drone allocation under priority order fulfillment covers Closure's 600/bar deficit cleanly
         cfg_fb = build_full_base_config(

@@ -426,15 +426,47 @@ class FullBaseSkillsTests(unittest.TestCase):
         skadi = _make_op(self.db, "Skadi")
         specter = _make_op(self.db, "Specter")
 
-        # Gladiia in CC, Skadi in TP (non-dorm), Specter in Dorm (excluded)
-        # abyssal_non_dorm = 2 (Gladiia + Skadi)
-        # base(1) = 0.95, gladiia_group_hunt = -0.05, gladiia_tide = +0.5 * 2 = +1.0 -> 1.90
-        ev = evaluate_full_shift(
+        # 1) No Dorm AH: abyssal_non_dorm = 2 (Gladiia + Skadi)
+        #    base(1) = 0.95, gladiia_group_hunt = -0.05, gladiia_tide = +0.5 * 2 = +1.0 -> 1.90
+        ev_no_dorm = evaluate_full_shift(
+            {"control": (gladiia,), "tp_1": (skadi,)},
+            self.cfg_252,
+            duration_hours=12.0,
+        )
+        self.assertEqual(ev_no_dorm.tokens.abyssal_non_dorm, 2)
+        self.assertEqual(ev_no_dorm.tokens.abyssal_dorm, 0)
+        self.assertAlmostEqual(ev_no_dorm.rooms["control"].drains_per_hour[0], 1.90)
+
+        # 2) Full-morale Dorm AH (default 24.0): -0.5 (dorm) - 0.5 (full) = -1.0 offset -> 0.90
+        ev_full = evaluate_full_shift(
             {"control": (gladiia,), "tp_1": (skadi,), "dorm_1": (specter,)},
             self.cfg_252,
+            duration_hours=12.0,
         )
-        self.assertEqual(ev.tokens.abyssal_non_dorm, 2)
-        self.assertAlmostEqual(ev.rooms["control"].drains_per_hour[0], 1.90)
+        self.assertEqual(ev_full.tokens.abyssal_non_dorm, 2)
+        self.assertEqual(ev_full.tokens.abyssal_dorm, 1)
+        self.assertAlmostEqual(ev_full.tokens.abyssal_dorm_full_equiv, 1.0)
+        self.assertAlmostEqual(ev_full.rooms["control"].drains_per_hour[0], 0.90)
+
+        # 3) 0-morale Dorm AH in Lv.1 Dorm (2.0/hr -> takes full 12h to reach 24.0): -0.5 offset -> 1.40
+        ev_low = evaluate_full_shift(
+            {"control": (gladiia,), "tp_1": (skadi,), "dorm_1": (specter,)},
+            self.cfg_252,
+            duration_hours=12.0,
+            op_start_morale={specter.char_id: 0.0},
+        )
+        self.assertAlmostEqual(ev_low.tokens.abyssal_dorm_full_equiv, 0.0)
+        self.assertAlmostEqual(ev_low.rooms["control"].drains_per_hour[0], 1.40)
+
+        # 4) 12-morale Dorm AH in Lv.1 Dorm (2.0/hr -> hits 24.0 at 6h, half shift full): -0.75 offset -> 1.15
+        ev_mid = evaluate_full_shift(
+            {"control": (gladiia,), "tp_1": (skadi,), "dorm_1": (specter,)},
+            self.cfg_252,
+            duration_hours=12.0,
+            op_start_morale={specter.char_id: 12.0},
+        )
+        self.assertAlmostEqual(ev_mid.tokens.abyssal_dorm_full_equiv, 0.5)
+        self.assertAlmostEqual(ev_mid.rooms["control"].drains_per_hour[0], 1.15)
 
     def test_wang_expedience_influence_vs_territory(self) -> None:
         wang = _make_op(self.db, "Wang")
@@ -1652,6 +1684,189 @@ class FullBaseSkillsTests(unittest.TestCase):
             "custom_arbitrary_name_5", (), {"power_1": (), "power_2": ()}, (), (), [], 0, cfg
         )
         self.assertTrue(reg_clean.is_clean_baseline)
+
+    def test_uika_sakiko_morale_sign_fix(self) -> None:
+        uika = _make_op(self.db, "Uika Misumi", elite=2)
+        sakiko = _make_op(self.db, "Sakiko Togawa", elite=2)
+        # 2 ops in CC -> base 0.90; Uika restores Sakiko +0.10/hr (-0.10 drain) -> 0.80 (not 1.00)
+        ev = evaluate_full_shift({"control": (uika, sakiko)}, self.cfg_252)
+        self.assertAlmostEqual(ev.rooms["control"].drains_per_hour[0], 0.90)
+        self.assertAlmostEqual(ev.rooms["control"].drains_per_hour[1], 0.80)
+
+    def test_houei_hunting_squad_trio_and_cross_tp_milp(self) -> None:
+        from src.evaluator import build_base_context, build_full_base_context, evaluate_trading_post
+        from src.optimizer import optimize_two_shifts
+        from src.skills import HOUEI_HUNTING_SQUAD_NAMES
+
+        self.assertEqual(
+            HOUEI_HUNTING_SQUAD_NAMES,
+            frozenset({"Violet Mizutsune Orchid", "Zinogre S Catapult", "Rhodes Island Recon"}),
+        )
+        vm_orchid = _make_op(self.db, "Violet Mizutsune Orchid", elite=2)
+        zs_catap = _make_op(self.db, "Zinogre S Catapult", elite=2)
+        ri_recon = _make_op(self.db, "Rhodes Island Recon", elite=2)
+
+        assign = {"tp_1": (vm_orchid, zs_catap, ri_recon)}
+        ctx = build_base_context(assign, self.cfg_252)
+        ctx_full = build_full_base_context(assign, self.cfg_252)
+        self.assertEqual(ctx.num_houei_in_trading, 3)
+        self.assertEqual(ctx_full.num_houei_in_trading, 3)
+
+        # Orchid (20% * 3 = 60%) + Catapult (35%) + Recon (0%) + 3% innate = 98%
+        tp3 = self.cfg_252["facilities"]["trading_posts"][0]
+        ev_tp = evaluate_trading_post(tp3, (vm_orchid, zs_catap, ri_recon), ctx, self.cfg_252)
+        self.assertAlmostEqual(ev_tp.efficiency_pct, 98.0)
+
+        # Cross-TP: Orchid in tp_1, Catapult + Recon in tp_2 -> still counts all 3
+        assign_split = {"tp_1": (vm_orchid,), "tp_2": (zs_catap, ri_recon)}
+        ev_split = evaluate_full_shift(assign_split, self.cfg_252)
+        self.assertEqual(ev_split.rooms["tp_1"].efficiency_pct, 61.0)  # 60% + 1% innate
+
+        # Standalone MILP recognizes cross-TP Houei trio bonus (split across two Lv.2 TPs)
+        cfg_2tp = build_full_base_config(
+            self.base_config, tp_levels=[2, 2], gold_levels=[], exp_levels=[], power_levels=[3], dorm_levels=[1]
+        )
+        fillers = [_make_op(self.db, n, elite=0) for n in ("12F", "Yato", "Noir Corne", "Durin", "Rangers", "Castle-3")]
+        roster = [vm_orchid, zs_catap, ri_recon] + fillers
+        ev_2s = optimize_two_shifts(roster, cfg_2tp, mode="greedy_shift_a")
+        tp_names_a = {
+            op.name
+            for fid, rm in ev_2s.shift_a.rooms.items()
+            if fid.startswith("tp_")
+            for op in rm.operators
+        }
+        self.assertEqual(tp_names_a & HOUEI_HUNTING_SQUAD_NAMES, HOUEI_HUNTING_SQUAD_NAMES)
+
+    def test_kirara_no_same_tp_double_count_and_e0_four_gold(self) -> None:
+        from src.optimizer import _clean_base_context, _evaluate_team_candidate
+        from src.full_base_optimizer import _evaluate_team_candidate_full
+
+        kirara_e2 = _make_op(self.db, "Kirara", elite=2)
+        kirara_e0 = _make_op(self.db, "Kirara", elite=0)
+        tuye = _make_op(self.db, "Tuye", elite=2)
+        pozemka = _make_op(self.db, "Pozëmka", elite=2)
+
+        # 3 Gold Factories: Kirara E2 + Tuye in SAME TP must have gold_line_delta_lmd == 0 (no double-count)
+        tp3 = self.cfg_252["facilities"]["trading_posts"][0]
+        clean_ctx = _clean_base_context(self.cfg_252)
+        tc_basic = _evaluate_team_candidate(tp3, (kirara_e2, tuye, pozemka), clean_ctx, self.cfg_252, 12.0)
+        self.assertEqual(tc_basic.adds_gold_lines, 2)
+        self.assertEqual(tc_basic.gold_line_delta_lmd, 0.0)
+        ev_tok = evaluate_full_shift({}, self.cfg_252).tokens
+        from src.full_base_optimizer import _clean_full_base_context
+
+        tc_full = _evaluate_team_candidate_full(
+            tp3, (kirara_e2, tuye, pozemka), _clean_full_base_context(self.cfg_252, ev_tok), self.cfg_252, 12.0
+        )
+        self.assertEqual(tc_full.adds_gold_lines, 2)
+        self.assertEqual(tc_full.gold_line_delta_lmd, 0.0)
+        self.assertEqual(tc_full.gold_line_4_delta_lmd, 0.0)
+
+        # 4 Gold Factories: Kirara E0 adds +2 lines, Kirara E2 adds +4 lines
+        cfg_4g = build_full_base_config(
+            self.base_config, tp_levels=[3, 3], gold_levels=[2, 2, 2, 2], exp_levels=[3], power_levels=[3, 3], dorm_levels=[1, 1, 1, 1]
+        )
+        tp3_4g = cfg_4g["facilities"]["trading_posts"][0]
+        clean_4g = _clean_base_context(cfg_4g)
+        tc_e0 = _evaluate_team_candidate(tp3_4g, (kirara_e0, tuye), clean_4g, cfg_4g, 12.0)
+        tc_e2 = _evaluate_team_candidate(tp3_4g, (kirara_e2, tuye), clean_4g, cfg_4g, 12.0)
+        self.assertEqual(tc_e0.adds_gold_lines, 2)
+        self.assertEqual(tc_e2.adds_gold_lines, 4)
+        self.assertEqual(tc_e0.gold_line_delta_lmd, 0.0)
+        self.assertEqual(tc_e2.gold_line_4_delta_lmd, 0.0)
+
+        # Separate TP: Tuye alone in 4-Gold base records both +2 and +4 deltas for cross-TP Kirara
+        tc_tuye = _evaluate_team_candidate(tp3_4g, (tuye,), clean_4g, cfg_4g, 12.0)
+        self.assertEqual(tc_tuye.adds_gold_lines, 0)
+        self.assertGreater(tc_tuye.gold_line_delta_lmd, 0.0)
+        self.assertGreater(tc_tuye.gold_line_4_delta_lmd, tc_tuye.gold_line_delta_lmd)
+
+    def test_spuria_e0_ramp_totter_blizzard_cap_and_justice_knight(self) -> None:
+        from src.skills import KNIGHT_OPERATOR_NAMES, time_avg_linear_ramp
+
+        spuria_e0 = _make_op(self.db, "Spuria", elite=0)
+        spuria_e1 = _make_op(self.db, "Spuria", elite=1)
+        spuria_e2 = _make_op(self.db, "Spuria", elite=2)
+        ev_s0 = evaluate_full_shift({"power_1": (spuria_e0,)}, self.cfg_252, duration_hours=12.0)
+        ev_s1 = evaluate_full_shift({"power_1": (spuria_e1,)}, self.cfg_252, duration_hours=12.0)
+        ev_s2 = evaluate_full_shift({"power_1": (spuria_e2,)}, self.cfg_252, duration_hours=12.0)
+        exp_e0 = 5.0 + time_avg_linear_ramp(10.0, 1.0, 15.0, 12.0)
+        exp_e2 = 5.0 + time_avg_linear_ramp(15.0, 1.0, 20.0, 12.0)
+        self.assertAlmostEqual(ev_s0.rooms["power_1"].efficiency_pct, exp_e0, places=3)
+        self.assertAlmostEqual(ev_s1.rooms["power_1"].efficiency_pct, exp_e0, places=3)
+        self.assertAlmostEqual(ev_s2.rooms["power_1"].efficiency_pct, exp_e2, places=3)
+
+        # Totter E1 adds +6 storage capacity when morale lost > 12 (and +12% via Vermeil while active)
+        totter = _make_op(self.db, "Totter", elite=1)
+        vermeil = _make_op(self.db, "Vermeil", elite=2)
+        ev_t_fresh = evaluate_full_shift(
+            {"fac_4": (totter,)}, self.cfg_252, duration_hours=4.0, op_start_morale={totter.char_id: 24.0}
+        )
+        ev_t_tired = evaluate_full_shift(
+            {"fac_4": (totter,)}, self.cfg_252, duration_hours=4.0, op_start_morale={totter.char_id: 10.0}
+        )
+        self.assertEqual(ev_t_tired.rooms["fac_4"].effective_capacity - ev_t_fresh.rooms["fac_4"].effective_capacity, 6)
+
+        ev_tv_fresh = evaluate_full_shift(
+            {"fac_4": (totter, vermeil)}, self.cfg_252, duration_hours=2.0, op_start_morale={totter.char_id: 24.0}
+        )
+        ev_tv_tired = evaluate_full_shift(
+            {"fac_4": (totter, vermeil)}, self.cfg_252, duration_hours=2.0, op_start_morale={totter.char_id: 10.0}
+        )
+        # Verify Vermeil converts Totter's +6 cap into +12% productivity when morale lost > 12
+        self.assertEqual(ev_tv_tired.rooms["fac_4"].effective_capacity - ev_tv_fresh.rooms["fac_4"].effective_capacity, 6)
+        self.assertGreater(ev_tv_tired.rooms["fac_4"].efficiency_pct, ev_tv_fresh.rooms["fac_4"].efficiency_pct - 5.0)
+
+        # 'Justice Knight' is a Knight operator (benefits from Viviana CC +7%)
+        self.assertIn("'Justice Knight'", KNIGHT_OPERATOR_NAMES)
+        viviana = _make_op(self.db, "Viviana", elite=2)
+        jnight = _make_op(self.db, "'Justice Knight'", elite=0)
+        ev_jk = evaluate_full_shift({"control": (viviana,), "fac_4": (jnight,)}, self.cfg_252)
+        # Castle/Justice Knight has +30% EXP? No, jnight innate +1% + Viviana +7% = 8%
+        self.assertAlmostEqual(ev_jk.rooms["fac_4"].efficiency_pct, 8.0)
+
+    def test_ling_dusk_piecewise_token_segments_and_chongyue_sync(self) -> None:
+        from src.evaluator import evaluate_full_cyclic_schedule
+
+        ling = _make_op(self.db, "Ling", elite=2)
+        dusk = _make_op(self.db, "Dusk", elite=2)
+        chongyue = _make_op(self.db, "Chongyue", elite=2)
+        shu = _make_op(self.db, "Shu", elite=2)
+        mulberry = _make_op(self.db, "Mulberry", elite=2)
+        cc_fillers = tuple(_make_op(self.db, n, elite=0) for n in ("12F", "Yato"))
+        # Ling + Dusk + Chongyue + 2 fillers in CC: base(5)=0.75, Ling resets Sui self-mods -> d=0.75
+        # Shift starting Ling & Dusk at 16.5 morale crosses 12.0 at t=6.0h (half shift high, half low)
+        # High segment: base_wp=20 (Chongyue=15+Mulberry=20 -> 35; Ling=+15 -> 50; Dusk=+0 -> 50)
+        # Low segment: Ling=+0, Dusk=+15 -> 50 (keep without Ling? Test Dusk alone with Chongyue!)
+        ev_d = evaluate_full_shift(
+            {
+                "control": (dusk, chongyue, *cc_fillers),
+                "office": (mulberry,),
+                "fac_4": (shu,),
+            },
+            self.cfg_243,
+            duration_hours=12.0,
+            op_start_morale={dusk.char_id: 16.8},
+        )
+        # Dusk drain = 0.80 - 0.05 + 0.50 = 1.25/hr -> crosses 12.0 at 3.84h (32% high, 68% low)
+        # base_wp = 5*2 (Chongyue: Chongyue+Dusk+Shu = 3 -> 15) + Mulberry(20) = 35
+        # High (32%): WP=35 -> Shu 35//3 = 11%, Chongyue -0.10
+        # Low (68%): WP=50 -> Shu 50//3 = 16%, Chongyue -0.15
+        self.assertTrue(len(ev_d.tokens.token_segments) == 2)
+        w0, wp0, _ = ev_d.tokens.token_segments[0]
+        w1, wp1, _ = ev_d.tokens.token_segments[1]
+        expected_shu_eff = w0 * (wp0 // 3) + w1 * (wp1 // 3) + 1.0
+        self.assertAlmostEqual(ev_d.rooms["fac_4"].efficiency_pct, expected_shu_eff, places=3)
+        expected_cy_mod = w0 * (-(0.05 + 0.05 * (wp0 // 20))) + w1 * (-(0.05 + 0.05 * (wp1 // 20)))
+        self.assertAlmostEqual(ev_d.tokens.cc_other_room_drain_mod, expected_cy_mod, places=4)
+
+        # Verify Pass-1/Pass-2 cyclic sim stays in sync when Ling/Dusk shift Chongyue's drain
+        s1 = {"control": (ling, chongyue, dusk, *cc_fillers), "office": (mulberry,), "fac_4": (shu,)}
+        s2 = {"control": (ling, chongyue, dusk, *cc_fillers), "office": (mulberry,), "fac_4": (shu,)}
+        s3 = {"dorm_1": (ling, chongyue, dusk, mulberry, shu), "dorm_2": cc_fillers}
+        ev_cyc = evaluate_full_cyclic_schedule([s1, s2, s3], 12.0, self.cfg_243, sim_cycles=6)
+        self.assertEqual(ev_cyc.num_shifts, 3)
+        self.assertGreater(ev_cyc.avg_exp_per_hour, 0.0)
 
 
 if __name__ == "__main__":

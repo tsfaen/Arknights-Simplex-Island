@@ -924,6 +924,83 @@ class CyclicOptimizerTests(unittest.TestCase):
         self.assertGreater(ev.drone_bonus_per_hour, 0.0)
         self.assertGreater(ev.objective_per_hour, 0.0)
 
+    def test_gladiia_three_ah_factory_cyclic_feasibility(self) -> None:
+        from src.evaluator import evaluate_full_cyclic_schedule
+
+        gladiia = _make_op(self.db, "Gladiia", elite=2)
+        skadi = _make_op(self.db, "Skadi", elite=2)
+        ulpianus = _make_op(self.db, "Ulpianus", elite=2)
+        specter = _make_op(self.db, "Specter", elite=2)
+        andreana = _make_op(self.db, "Andreana", elite=2)
+        cc_fillers = tuple(_make_op(self.db, n, elite=0) for n in ("12F", "Yato", "Noir Corne", "Durin"))
+
+        # Gladiia in CC (3×12h), 3 AH in Factory (fac_4), 1 full-morale AH idle in Dorm (andreana)
+        # Drain with Dorm offset: base(5)=0.75 - 0.05 + 0.5*4 - 0.5(dorm) - 0.5(full) = 1.70/hr
+        # 12h burn = 20.4 <= 24.0; rests Shifts 2 & 3 -> recovers 48.0 -> fully sustainable!
+        s1 = {"control": (gladiia, *cc_fillers), "fac_4": (skadi, ulpianus, specter), "dorm_1": (andreana,)}
+        s2 = {"dorm_1": (gladiia, skadi, ulpianus, specter, *cc_fillers[:1]), "dorm_2": (*cc_fillers[1:], andreana)}
+        s3 = {"dorm_1": (gladiia, skadi, ulpianus, specter, *cc_fillers[:1]), "dorm_2": (*cc_fillers[1:], andreana)}
+        ev = evaluate_full_cyclic_schedule([s1, s2, s3], 12.0, self.cfg_252, sim_cycles=6)
+        self.assertTrue(ev.steady_state_feasible, f"Violations: {ev.morale_violations}")
+        self.assertAlmostEqual(ev.shifts[0].rooms["control"].drains_per_hour[0], 1.70, places=3)
+        self.assertAlmostEqual(ev.shifts[0].rooms["fac_4"].efficiency_pct, 93.0, places=2)
+
+    def test_cyclic_dorm_rhine_coupling_for_nasti(self) -> None:
+        from src.cyclic_optimizer import _solve_cyclic_milp_model
+        from src.full_base_optimizer import _clean_full_base_context, _evaluate_stage2_regime, _evaluate_team_candidate_full
+        from src.optimizer import _group_room_templates
+
+        cfg_small = build_full_base_config(
+            self.base_config,
+            tp_levels=[],
+            gold_levels=[2],
+            exp_levels=[],
+            power_levels=[],
+            dorm_levels=[1],
+        )
+        nasti = _make_op(self.db, "Nasti", elite=2)
+        saria = _make_op(self.db, "Saria", elite=2)
+        f1 = _make_op(self.db, "12F", elite=0)
+        f2 = _make_op(self.db, "Yato", elite=0)
+        f3 = _make_op(self.db, "Noir Corne", elite=0)
+        fac = cfg_small["facilities"]["factories"][0]
+        templates = _group_room_templates([fac])
+        reg = _evaluate_stage2_regime("clean", (), {}, (), (), [], 0, cfg_small)
+        clean_ctx = _clean_full_base_context(cfg_small, reg.tokens)
+
+        tc_nasti = _evaluate_team_candidate_full(fac, (nasti, f1), clean_ctx, cfg_small, 12.0)
+        tc_saria = _evaluate_team_candidate_full(fac, (saria, f2), clean_ctx, cfg_small, 12.0)
+        tc_fill = _evaluate_team_candidate_full(fac, (f2, f3), clean_ctx, cfg_small, 12.0)
+
+        # Force Saria to rest on Shift 0 (with Nasti working) and work on Shift 1, OR work with Nasti?
+        # Here Saria is only available in Shift 1's candidate pool (tc_saria) and Shift 2's filler.
+        # Dorm-Rhine coupling awards Nasti +3% Gold on Shift 0 because Saria rests in Dorm on Shift 0!
+        teams_by_t = [
+            {templates[0].key: [tc_nasti]},
+            {templates[0].key: [tc_saria]},
+            {templates[0].key: [tc_fill]},
+        ]
+        op_drains_by_t = [
+            {templates[0].key: {tc_nasti.op_ids: (0.95, 0.95)}},
+            {templates[0].key: {tc_saria.op_ids: (0.95, 0.95)}},
+            {templates[0].key: {tc_fill.op_ids: (0.95, 0.95)}},
+        ]
+        solved = _solve_cyclic_milp_model(
+            shift_hours=12.0,
+            templates=templates,
+            teams_by_t=teams_by_t,
+            extras_by_t=[{} for _ in range(3)],
+            op_drains_by_t=op_drains_by_t,
+            support_drains_by_t=[{} for _ in range(3)],
+            dorm_free_cap_by_t=[5, 5, 5],
+            config=cfg_small,
+            regimes_by_t=[reg, reg, reg],
+        )
+        self.assertIsNotNone(solved)
+        _prod, rest_by_t, _sup = solved
+        # Saria MUST be placed in Dorm on Shift 0 (not left unassigned) to trigger Nasti's +3% Rhine Gold bonus
+        self.assertIn(saria.char_id, rest_by_t[0])
+
 
 if __name__ == "__main__":
     unittest.main()

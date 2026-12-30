@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,6 +13,7 @@ from src.skills import (
     DORM_RECOVERY_BY_LEVEL,
     DURIN_OPERATOR_NAMES,
     FACTORY_CAPACITY_MODS,
+    HOUEI_HUNTING_SQUAD_NAMES,
     KNIGHT_OPERATOR_NAMES,
     METALWORK_BUFF_IDS,
     OPERATION_PLATFORM_NAMES,
@@ -46,6 +47,13 @@ from src.skills import (
 FACTORY_GOLD_ITEM_WEIGHT: int = 2
 FACTORY_EXP_ITEM_WEIGHT: dict[int, int] = {1: 2, 2: 3, 3: 5}
 FACTORY_EXP_ITEM_VALUE: dict[int, float] = {1: 200.0, 2: 400.0, 3: 1000.0}
+
+
+def _avg_token_fn(tok: BaseTokens, fn: Callable[[int, int], float]) -> float:
+    """Evaluate a (worldly_plight, perception_info) function time-averaged across Ling/Dusk crossings."""
+    if not tok.token_segments:
+        return fn(tok.worldly_plight, tok.perception_info)
+    return sum(w * fn(wp, pi) for w, wp, pi in tok.token_segments)
 
 
 @dataclass(frozen=True)
@@ -240,9 +248,9 @@ def compute_room_drains(
                 if bid == "manu_formula_spd&cost_bd[000]" and product == "F_GOLD":
                     self_mod_by_idx[idx] -= 0.15 * min(3, tok.blacksteel_in_base)
                 elif bid == "trade_cost&bd2[000]":
-                    room_mod_by_idx[idx] -= 0.01 * (tok.worldly_plight // 10)
+                    room_mod_by_idx[idx] -= _avg_token_fn(tok, lambda wp, _pi: 0.01 * (wp // 10))
                 elif bid == "trade_cost&bd2[001]":
-                    room_mod_by_idx[idx] -= 0.02 * (tok.worldly_plight // 10)
+                    room_mod_by_idx[idx] -= _avg_token_fn(tok, lambda wp, _pi: 0.02 * (wp // 10))
 
     total_room_mod = sum(room_mod_by_idx)
     global_drain_mod = (tok.cc_innate_drain_mod + tok.cc_other_room_drain_mod) if tok is not None else 0.0
@@ -284,7 +292,7 @@ def build_base_context(
                 has_elite = True
             if op.group_id == "sui":
                 has_sui = True
-            if any(sk.buff_id == "trade_ord_spd&limit_tag[000]" for sk in op.trading_skills):
+            if op.name in HOUEI_HUNTING_SQUAD_NAMES:
                 num_houei_tp += 1
         if has_elite:
             num_elite_fac += 1
@@ -342,6 +350,8 @@ def _compute_cc_drains_internal(
     passion: int,
     abyssal_non_dorm: int,
     config: dict[str, Any],
+    abyssal_dorm: int = 0,
+    abyssal_dorm_full_equiv: float = 0.0,
 ) -> tuple[tuple[float, ...], float]:
     """Compute exact per-operator Control Center morale drain rates (clamped at 0.0)."""
     n = len(cc_ops)
@@ -402,10 +412,7 @@ def _compute_cc_drains_internal(
                     if other.name == "Amiya":
                         self_mods[j] -= rec
             elif tag == "gladiia_tide":
-                if abyssal_non_dorm > 0:
-                    self_mods[idx] += 0.5 * abyssal_non_dorm
-                else:
-                    self_mods[idx] -= 0.5
+                self_mods[idx] += 0.5 * abyssal_non_dorm - 0.5 * abyssal_dorm - 0.5 * abyssal_dorm_full_equiv
             elif tag == "mutsumi_passion_tp":
                 has_self_reset = has_sakiko and any(
                     s.buff_id == "control_mp_cost_reset[000]" for s in op.skills_for_room("CONTROL")
@@ -421,7 +428,7 @@ def _compute_cc_drains_internal(
             elif tag == "uika_dorm_rec" and has_sakiko:
                 for j, other in enumerate(cc_ops):
                     if other.name == "Sakiko Togawa":
-                        self_mods[j] += 0.10
+                        self_mods[j] -= 0.10
             elif info.self_drain_mod != 0.0:
                 if has_ling_reset and op.group_id == "sui" and info.self_drain_mod > 0:
                     continue
@@ -474,6 +481,9 @@ def _compute_power_room_drone_pct(
                 drone_pct += 5.0
             elif tag == "philae_dorm_drone":
                 drone_pct += 0.5 * total_dorm_levels
+            elif tag == "spuria_drone_ramp_e0":
+                prior_h = op_prior_room_hours.get(op.char_id, 0.0) if op_prior_room_hours else 0.0
+                drone_pct += time_avg_linear_ramp(10.0, 1.0, 15.0, duration_hours, prior_hours=prior_h)
             elif tag == "spuria_drone_ramp":
                 prior_h = op_prior_room_hours.get(op.char_id, 0.0) if op_prior_room_hours else 0.0
                 drone_pct += time_avg_linear_ramp(15.0, 1.0, 20.0, duration_hours, prior_hours=prior_h)
@@ -524,7 +534,7 @@ def build_full_base_context(
                 has_elite = True
             if op.group_id == "sui":
                 has_sui = True
-            if any(sk.buff_id == "trade_ord_spd&limit_tag[000]" for sk in op.trading_skills):
+            if op.name in HOUEI_HUNTING_SQUAD_NAMES:
                 num_houei_tp += 1
         if has_elite:
             num_elite_fac += 1
@@ -574,12 +584,16 @@ def build_full_base_context(
 
     # Dormitories
     total_dorm_levels = sum(int(d["level"]) for d in dorm_list)
+    max_morale_cfg = float(config.get("morale", {}).get("max_morale", 24.0))
+    dorm_rec_cfg = float(config.get("morale", {}).get("dorm_recovery_per_hour", 2.0))
     dorm_operators_count = 0
     perception_info = 0
     soundless_resonance = 0
     worldly_plight = 0
     monster_meal = 0
     fiammetta_in_dorm = False
+    abyssal_dorm = 0
+    abyssal_dorm_full_equiv = 0.0
     all_assigned_ops: list[OwnedOperator] = list(non_dorm_ops)
 
     for d_def in dorm_list:
@@ -590,6 +604,14 @@ def build_full_base_context(
         for op in d_ops:
             if op.name == "Fiammetta":
                 fiammetta_in_dorm = True
+            if op.group_id == "abyssal" and not is_alter_operator(op.char_id):
+                abyssal_dorm += 1
+                m0_ah = op_start_morale.get(op.char_id, max_morale_cfg) if op_start_morale is not None else max_morale_cfg
+                if m0_ah >= max_morale_cfg - 1e-6:
+                    abyssal_dorm_full_equiv += 1.0
+                elif duration_hours > 0.0 and dorm_rec_cfg > 1e-9:
+                    t_full = (max_morale_cfg - m0_ah) / dorm_rec_cfg
+                    abyssal_dorm_full_equiv += max(0.0, (duration_hours - t_full) / duration_hours)
             for sk in op.skills_for_room("DORMITORY"):
                 if sk.buff_id == "dorm_rec_bd_n1[000]":
                     perception_info += d_lv
@@ -720,8 +742,19 @@ def build_full_base_context(
             elif bid == "control_mp_cost&bd_up[000]":
                 worldly_plight += 5 * min(5, sui_non_dorm)
 
-    # Ling / Dusk morale-threshold tokens (exact fraction of shift above vs below 12 morale)
-    cc_drains, _ = _compute_cc_drains_internal(cc_ops, passion, abyssal_non_dorm, config)
+    # Ling / Dusk morale-threshold tokens (exact fraction & piecewise segments across 12-morale crossings)
+    cc_drains, _ = _compute_cc_drains_internal(
+        cc_ops,
+        passion,
+        abyssal_non_dorm,
+        config,
+        abyssal_dorm=abyssal_dorm,
+        abyssal_dorm_full_equiv=abyssal_dorm_full_equiv,
+    )
+    base_wp = worldly_plight
+    base_pi = perception_info
+    ld_entries: list[tuple[str, float, float]] = []
+    ld_crossings: set[float] = set()
     for idx, op in enumerate(cc_ops):
         d = cc_drains[idx]
         m0 = op_start_morale.get(op.char_id, 24.0) if op_start_morale else 24.0
@@ -731,16 +764,49 @@ def build_full_base_context(
         else:
             frac_high = 1.0 if m0 > 12.0 else 0.0
         for sk in op.skills_for_room("CONTROL"):
-            if sk.buff_id == "control_costToBD[000]":
+            bid = sk.buff_id
+            if bid in ("control_costToBD[000]", "control_mp_cost&bd1[000]", "control_mp_cost&bd2[000]"):
+                ld_entries.append((bid, m0, d))
+                if duration_hours > 0 and d > 1e-9:
+                    t_cross = (m0 - 12.0) / d
+                    if 1e-9 < t_cross < duration_hours - 1e-9:
+                        ld_crossings.add(t_cross)
+            if bid == "control_costToBD[000]":
                 # Ling: >12 -> WP +15; <12 -> PI +10
                 worldly_plight += int(round(15 * frac_high))
                 perception_info += int(round(10 * (1.0 - frac_high)))
-            elif sk.buff_id == "control_mp_cost&bd1[000]":
+            elif bid == "control_mp_cost&bd1[000]":
                 # Dusk: <12 -> WP +15
                 worldly_plight += int(round(15 * (1.0 - frac_high)))
-            elif sk.buff_id == "control_mp_cost&bd2[000]":
+            elif bid == "control_mp_cost&bd2[000]":
                 # Dusk: >12 -> PI +10
                 perception_info += int(round(10 * frac_high))
+
+    token_segments: tuple[tuple[float, int, int], ...] = ()
+    if ld_crossings and duration_hours > 0:
+        bps = sorted({0.0, duration_hours, *ld_crossings})
+        segs: list[tuple[float, int, int]] = []
+        for a, b in zip(bps, bps[1:]):
+            if b - a <= 1e-9:
+                continue
+            t_mid = 0.5 * (a + b)
+            wp_seg = base_wp
+            pi_seg = base_pi
+            for bid, m0, d in ld_entries:
+                is_high = (m0 - d * t_mid) > 12.0
+                if bid == "control_costToBD[000]":
+                    if is_high:
+                        wp_seg += 15
+                    else:
+                        pi_seg += 10
+                elif bid == "control_mp_cost&bd1[000]":
+                    if not is_high:
+                        wp_seg += 15
+                elif bid == "control_mp_cost&bd2[000]":
+                    if is_high:
+                        pi_seg += 10
+            segs.append(((b - a) / duration_hours, wp_seg, pi_seg))
+        token_segments = tuple(segs)
 
     # Effective Power Plant count (Eunectes + Lancet-2, Greyy the Lightningbearer)
     effective_power_plants = len(power_list)
@@ -802,6 +868,8 @@ def build_full_base_context(
     cc_innate_drain_mod = -0.05 * len(cc_ops)
     cc_other_room_drain_mod = 0.0
     cc_support_room_drain_mod = 0.0
+    non_chongyue_other_drain = 0.0
+    non_chongyue_support_drain = 0.0
     has_chongyue_solitary = False
     cc_dorm_all_rec = 0.0
     cc_dorm_elite_rec = 0.0
@@ -853,16 +921,19 @@ def build_full_base_context(
                 cc_ines_clue_speed_pct = max(cc_ines_clue_speed_pct, 5.0)
             elif tag == "wisadel_babel":
                 val = -0.20 if "Civilight Eterna" in cc_names else -0.10
+                non_chongyue_other_drain = min(non_chongyue_other_drain, val)
+                non_chongyue_support_drain = min(non_chongyue_support_drain, val)
                 cc_other_room_drain_mod = min(cc_other_room_drain_mod, val)
                 cc_support_room_drain_mod = min(cc_support_room_drain_mod, val)
             elif tag == "mlynar_business":
-                cc_other_room_drain_mod = min(cc_other_room_drain_mod, -0.05 * cc_smiley_count)
-                cc_support_room_drain_mod = min(cc_support_room_drain_mod, -(0.10 + 0.05 * cc_smiley_count))
+                o_val = -0.05 * cc_smiley_count
+                s_val = -(0.10 + 0.05 * cc_smiley_count)
+                non_chongyue_other_drain = min(non_chongyue_other_drain, o_val)
+                non_chongyue_support_drain = min(non_chongyue_support_drain, s_val)
+                cc_other_room_drain_mod = min(cc_other_room_drain_mod, o_val)
+                cc_support_room_drain_mod = min(cc_support_room_drain_mod, s_val)
             elif tag == "chongyue_solitary":
                 has_chongyue_solitary = True
-                val = -(0.05 + 0.05 * (worldly_plight // 20))
-                cc_other_room_drain_mod = min(cc_other_room_drain_mod, val)
-                cc_support_room_drain_mod = min(cc_support_room_drain_mod, val)
             elif tag == "flametail_pinus":
                 cc_pinus_exp_eff = 10.0
                 cc_pinus_gold_eff = -10.0
@@ -899,6 +970,20 @@ def build_full_base_context(
             elif tag == "nyamu_sakiko_drain" and "Sakiko Togawa" in cc_names:
                 nyamu_clue_pct += 5.0
     cc_clue_speed_strongest = max(cc_clue_speed_strongest, nyamu_clue_pct)
+    if has_chongyue_solitary:
+        if token_segments:
+            cc_other_room_drain_mod = sum(
+                w * min(non_chongyue_other_drain, -(0.05 + 0.05 * (wp // 20)))
+                for w, wp, _ in token_segments
+            )
+            cc_support_room_drain_mod = sum(
+                w * min(non_chongyue_support_drain, -(0.05 + 0.05 * (wp // 20)))
+                for w, wp, _ in token_segments
+            )
+        else:
+            val = -(0.05 + 0.05 * (worldly_plight // 20))
+            cc_other_room_drain_mod = min(cc_other_room_drain_mod, val)
+            cc_support_room_drain_mod = min(cc_support_room_drain_mod, val)
 
     # Order Flow Visualization (Pure Gold lines)
     # Kirara (trade_ord_line_gold) counts only actual Gold Factories, not Pozëmka's Durin lines
@@ -961,7 +1046,10 @@ def build_full_base_context(
         sui_non_dorm=sui_non_dorm,
         abyssal_in_base=abyssal_in_base,
         abyssal_non_dorm=abyssal_non_dorm,
+        abyssal_dorm=abyssal_dorm,
+        abyssal_dorm_full_equiv=abyssal_dorm_full_equiv,
         abyssal_in_facs=abyssal_in_facs,
+        token_segments=token_segments,
         total_dorm_levels=total_dorm_levels,
         dorm_operators_count=dorm_operators_count,
         reception_level=reception_level,
@@ -1160,13 +1248,13 @@ def evaluate_trading_post(
                     # Base +25% (Vigil) / +15% (Mitm) is already in sk.base_efficiency
                     static_eff[idx] += min(15.0, 5.0 * tok.reception_level)
                 elif bid == "trade_ord_spd_bd[000]":
-                    total_sr = tok.perception_info + tok.soundless_resonance
-                    static_eff[idx] += float(total_sr // 4)
+                    sr = tok.soundless_resonance
+                    static_eff[idx] += _avg_token_fn(tok, lambda _wp, pi, _sr=sr: float((pi + _sr) // 4))
                 elif bid == "trade_ord_spd_bd[010]":
-                    total_sr = tok.perception_info + tok.soundless_resonance
-                    static_eff[idx] += float(total_sr // 2)
+                    sr = tok.soundless_resonance
+                    static_eff[idx] += _avg_token_fn(tok, lambda _wp, pi, _sr=sr: float((pi + _sr) // 2))
                 elif bid == "trade_ord_spd_bd_n2[000]":
-                    wp_eff = float(tok.worldly_plight)
+                    wp_eff = _avg_token_fn(tok, lambda wp, _pi: float(wp))
                     static_eff[idx] += wp_eff
                     snowsant_excluded_eff[idx] += wp_eff
                 elif bid == "trade_ord_spd&limit&bd[000]":
@@ -1425,6 +1513,7 @@ def evaluate_factory(
     waai_fu_excluded_by_idx = [0.0] * n  # CC faction buffs excluded from Waai Fu (Flametail, Viviana)
     time_avg_op_prod_by_idx = [0.0] * n  # Time-averaged ramp/decay productivity per operator
     time_varying_specs: list[tuple[int, str, tuple[Any, ...]]] = []
+    totter_blizzard_caps: list[tuple[int, float, bool]] = []
     facility_prod_bonus = 0.0   # Facility-count productivity (exempt from zero-out)
 
     tag_count_skills: list[tuple[int, str]] = []
@@ -1515,10 +1604,20 @@ def evaluate_factory(
                 has_blizzard = any(s.buff_id == "manu_prod_spd_addition&cost[000]" for s in op.factory_skills)
                 m0 = op_start_morale.get(op.char_id, 24.0) if op_start_morale else 24.0
                 start_lost = max(0.0, 24.0 - m0)
+                if has_blizzard:
+                    end_lost = start_lost + drains[idx] * duration_hours
+                    if start_lost > 12.0:
+                        bliz_frac = 1.0
+                    elif end_lost <= 12.0 or duration_hours <= 0.0 or drains[idx] <= 1e-9:
+                        bliz_frac = 0.0
+                    else:
+                        bliz_frac = max(0.0, (duration_hours - (12.0 - start_lost) / drains[idx]) / duration_hours)
+                    bliz_cap_active_end = start_lost > 12.0 or (duration_hours > 0.0 and end_lost > 12.0)
+                    totter_blizzard_caps.append((idx, bliz_frac, bliz_cap_active_end))
                 time_avg_op_prod_by_idx[idx] += time_avg_totter_efficiency(
                     drains[idx], duration_hours, has_blizzard, start_morale_lost=start_lost
                 )
-                time_varying_specs.append((idx, "totter", (drains[idx], has_blizzard, start_lost)))
+                time_varying_specs.append((idx, "totter", (drains[idx], has_blizzard, start_lost, 0.0)))
                 continue
             elif bid == "manu_prod_cost_min[001]":
                 prior_h = op_prior_room_hours.get(op.char_id, 0.0) if op_prior_room_hours else 0.0
@@ -1557,15 +1656,15 @@ def evaluate_factory(
                 elif bid == "manu_formula_spd&dorm&lv[000]":
                     static_op_prod_by_idx[idx] += 1.0 * tok.total_dorm_levels
                 elif bid == "manu_prod_spd_bd[000]":
-                    static_op_prod_by_idx[idx] += float(tok.perception_info // 2)
+                    static_op_prod_by_idx[idx] += _avg_token_fn(tok, lambda _wp, pi: float(pi // 2))
                 elif bid == "manu_prod_spd_bd[010]":
-                    static_op_prod_by_idx[idx] += float(tok.perception_info)
+                    static_op_prod_by_idx[idx] += _avg_token_fn(tok, lambda _wp, pi: float(pi))
                 elif bid == "manu_prod_spd_bd[300]":
-                    static_op_prod_by_idx[idx] += float(tok.worldly_plight // 3)
+                    static_op_prod_by_idx[idx] += _avg_token_fn(tok, lambda wp, _pi: float(wp // 3))
                 elif bid == "manu_prod_spd_bd[200]":
-                    static_op_prod_by_idx[idx] += float(tok.worldly_plight // 5)
+                    static_op_prod_by_idx[idx] += _avg_token_fn(tok, lambda wp, _pi: float(wp // 5))
                 elif bid == "manu_prod_spd_bd[201]":
-                    static_op_prod_by_idx[idx] += float((tok.worldly_plight // 5) * 2)
+                    static_op_prod_by_idx[idx] += _avg_token_fn(tok, lambda wp, _pi: float((wp // 5) * 2))
                 elif bid == "manu_prod_spd_bd[100]":
                     eng_robots = min(64, tok.total_building_levels)
                     static_op_prod_by_idx[idx] += 5.0 * (eng_robots // 16)
@@ -1614,6 +1713,23 @@ def evaluate_factory(
             if cap_add > 0:
                 static_op_prod_by_idx[idx] += cap_add * 2.0
 
+    # Totter E1 (Blizzard Outside) adds +6 storage capacity when morale lost > 12
+    for t_idx, bliz_frac, _active_end in totter_blizzard_caps:
+        if bliz_frac > 0.0:
+            if has_bubble:
+                cap_conv_rate = 3.0 if (cap_mod_by_idx[t_idx] + 6) > 16 else 1.0
+            elif has_vermeil:
+                cap_conv_rate = 2.0
+            else:
+                cap_conv_rate = 0.0
+            if cap_conv_rate > 0.0:
+                time_avg_op_prod_by_idx[t_idx] += 6.0 * cap_conv_rate * bliz_frac
+                for s_i, (spec_idx, kind, params) in enumerate(time_varying_specs):
+                    if spec_idx == t_idx and kind == "totter":
+                        d_rate, has_bliz, start_lost, _old_rate = params
+                        time_varying_specs[s_i] = (spec_idx, kind, (d_rate, has_bliz, start_lost, cap_conv_rate))
+                        break
+
     # Zero-out rules (Automation / Scientific Restructuring / Workflow Optimization)
     if has_zero_others:
         if tok is not None and power_automation_rate_per_pp > 0.0:
@@ -1648,7 +1764,7 @@ def evaluate_factory(
                             if 0.0 < threshold_h < duration_hours:
                                 bps.add(threshold_h)
                         elif kind == "totter":
-                            d_rate, _has_bliz, start_lost = params
+                            d_rate, _has_bliz, start_lost, _cap_conv_rate = params
                             if d_rate > 1e-9:
                                 for m in (4.0, 8.0, 12.0, 16.0, 20.0, 24.0):
                                     t_cross = (m - start_lost) / d_rate
@@ -1676,11 +1792,11 @@ def evaluate_factory(
                                 if t_mid >= threshold_h:
                                     other_inst += bonus_val
                             elif kind == "totter":
-                                d_rate, has_bliz, start_lost = params
+                                d_rate, has_bliz, start_lost, cap_conv_rate = params
                                 m_lost = start_lost + t_mid * d_rate
                                 t_eff = 30.0 - 5.0 * int(m_lost // 4.0)
                                 if has_bliz and m_lost > 12.0:
-                                    t_eff += 10.0
+                                    t_eff += 10.0 + 6.0 * cap_conv_rate
                                 other_inst += t_eff
                         wf_inst = min(40.0, float(int(max(0.0, other_inst) // 5.0)) * 5.0)
                         weighted_wf += (b - a) * wf_inst
@@ -1703,7 +1819,10 @@ def evaluate_factory(
         total_efficiency += tok.cc_global_fac_eff
         if product == "F_GOLD" and not has_zero_others:
             total_efficiency += tok.cc_global_gold_eff
-    effective_capacity = max(1, base_cap + sum(cap_mod_by_idx))
+    effective_capacity = max(
+        1,
+        base_cap + sum(cap_mod_by_idx) + sum(6 for _, _, active_end in totter_blizzard_caps if active_end),
+    )
     mult = max(0.1, 1.0 + total_efficiency / 100.0)
 
     econ = config["economics"]
@@ -1818,7 +1937,14 @@ def evaluate_control_center(
 ) -> RoomEvaluation:
     """Evaluate Control Center drains (can reach 0.0/hr for immortal teams like R6)."""
     tok = base_ctx.tokens
-    drains, max_drain = _compute_cc_drains_internal(operators, tok.passion, tok.abyssal_non_dorm, config)
+    drains, max_drain = _compute_cc_drains_internal(
+        operators,
+        tok.passion,
+        tok.abyssal_non_dorm,
+        config,
+        abyssal_dorm=tok.abyssal_dorm,
+        abyssal_dorm_full_equiv=tok.abyssal_dorm_full_equiv,
+    )
     return RoomEvaluation(
         facility_id=facility["id"],
         room_type="CONTROL",
@@ -1957,7 +2083,7 @@ def evaluate_reception(
             elif tag == "laios_monster_meal":
                 clue_pct += 2.0 * tok.monster_meal
             elif tag == "chen_alter_wp":
-                clue_pct += float(tok.worldly_plight // 10)
+                clue_pct += _avg_token_fn(tok, lambda wp, _pi: float(wp // 10))
             elif tag == "surfer_blacksteel" and sum(
                 1 for o in operators if o.group_id == "blacksteel" and not is_alter_operator(o.char_id)
             ) >= 2:
@@ -2036,8 +2162,11 @@ def evaluate_dormitory(
             if tag == "yu_sui_dorm":
                 best_all = max(best_all, 0.06 * min(4, tok.sui_non_dorm))
             elif tag == "virtuosa_wordless_anthem":
-                total_sr = tok.soundless_resonance + (tok.perception_info if tok.ebenholz_converts_pi else 0)
-                best_all = max(best_all, 0.2 + 0.01 * (total_sr // 5))
+                sr = tok.soundless_resonance
+                if tok.ebenholz_converts_pi:
+                    best_all = max(best_all, _avg_token_fn(tok, lambda _wp, pi, _sr=sr: 0.2 + 0.01 * ((_sr + pi) // 5)))
+                else:
+                    best_all = max(best_all, 0.2 + 0.01 * (sr // 5))
             elif tag == "arene_akkord_self":
                 s_rec += 0.7 + 0.05 * max(0, n - 1)
                 continue
@@ -2574,6 +2703,36 @@ def evaluate_full_cyclic_schedule(
         work_drain.append(wd_t)
         dorm_set.append(ds_t)
 
+    # Identify shifts whose morale drains depend on live starting morale (Ling/Dusk -> Chongyue/Wind Chimes, or Gladiia + Dorm AH)
+    morale_dep_shifts: list[bool] = []
+    for t, s_assign in enumerate(shifts):
+        cc_ops_t = s_assign.get(cc_def["id"], ()) if cc_def else ()
+        has_ld = any(
+            sk.buff_id in ("control_costToBD[000]", "control_mp_cost&bd1[000]", "control_mp_cost&bd2[000]")
+            for op in cc_ops_t
+            for sk in op.skills_for_room("CONTROL")
+        )
+        has_cy = any(
+            sk.buff_id == "control_mp_bd_cost_expand[000]"
+            for op in cc_ops_t
+            for sk in op.skills_for_room("CONTROL")
+        )
+        has_wc = any(
+            sk.buff_id in ("trade_cost&bd2[000]", "trade_cost&bd2[001]")
+            for tp_def in facs["trading_posts"]
+            for op in s_assign.get(tp_def["id"], ())
+            for sk in op.trading_skills
+        )
+        has_gladiia_dorm = (
+            evals[t].tokens.abyssal_dorm > 0
+            and any(
+                sk.buff_id == "control_mp_aegir1[000]"
+                for op in cc_ops_t
+                for sk in op.skills_for_room("CONTROL")
+            )
+        )
+        morale_dep_shifts.append((has_ld and (has_cy or has_wc)) or has_gladiia_dorm)
+
     # Forward multi-cycle morale simulation across every working operator
     morale: dict[str, float] = {cid: max_morale for wd in work_drain for cid in wd}
     min_morale_seen = max_morale
@@ -2586,7 +2745,21 @@ def evaluate_full_cyclic_schedule(
         for t in range(num_shifts):
             if cycle == sim_cycles - 1:
                 steady_start_morale[t] = dict(morale)
-            wd_t = work_drain[t]
+            if morale_dep_shifts[t]:
+                ev_dyn = evaluate_full_shift(
+                    shifts[t],
+                    config,
+                    duration_hours=shift_hours,
+                    op_start_morale=morale,
+                    cap_window_hours=shift_hours,
+                )
+                wd_t = {
+                    op.char_id: d
+                    for fid in active_ids
+                    for op, d in zip(ev_dyn.rooms[fid].operators, ev_dyn.rooms[fid].drains_per_hour)
+                }
+            else:
+                wd_t = work_drain[t]
             ds_t = dorm_set[t]
             for cid in morale:
                 if cid in wd_t:
@@ -2762,7 +2935,7 @@ def evaluate_two_shift_schedule(
         bottleneck_operators_a=tuple(bottlenecks),
         steady_state_feasible=steady_feasible,
         max_shift_b_morale_used=max_b_morale_used,
-        avg_trading_lmd_per_hour=effective_tp_lmd,
+        avg_trading_lmd_per_hour=avg_tp_lmd,
         avg_gold_produced_per_hour=avg_gold_prod,
         avg_gold_consumed_per_hour=avg_gold_cons,
         avg_net_gold_per_hour=avg_net_gold,
