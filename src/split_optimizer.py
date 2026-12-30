@@ -34,12 +34,15 @@ from src.full_base_optimizer import (
     _compute_stage2_team_extras,
     _merge_stage2_assignment,
     _solve_milp_model_stage2,
+    _token_signature,
     generate_room_teams_full,
     generate_stage2_regimes,
     optimize_two_shifts_stage2,
 )
 from src.layout import (
+    FAC_CAPACITY,
     enumerate_factory_splits,
+    enumerate_power_neutral_tp_variants,
     extract_layout_levels,
     rebuild_config_with_factory_split,
 )
@@ -66,6 +69,9 @@ class AutoSplitResult:
     full_solved_splits: int
     initial_split: tuple[tuple[int, ...], tuple[int, ...]]
     chosen_split: tuple[tuple[int, ...], tuple[int, ...]]
+    initial_tp_levels: tuple[int, ...] = ()
+    chosen_tp_levels: tuple[int, ...] = ()
+    explore_lv2_tp_variants: bool = False
 
 
 def _split_key(gold_levels: list[int], exp_levels: list[int]) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -98,15 +104,44 @@ def _score_production(
     )
 
 
-def _select_screen_regimes(regimes: list[CCPowerRegime]) -> list[CCPowerRegime]:
-    """Select the top-ranked regime plus at most 1 highest-token regime for fast unbiased screening."""
-    if not regimes:
+def _format_layout_choice(
+    tp_levels: tuple[int, ...] | list[int],
+    split: tuple[tuple[int, ...], tuple[int, ...]],
+    include_tp: bool,
+) -> str:
+    base = _format_split(split)
+    if not include_tp:
+        return base
+    tp_s = ",".join(str(x) for x in tp_levels) if tp_levels else "none"
+    return f"TP [{tp_s}] | {base}"
+
+
+def _select_screen_regimes(
+    regimes: list[CCPowerRegime],
+    max_selected: int = 4,
+) -> list[CCPowerRegime]:
+    """Select up to max_selected diverse BaseTokens archetypes for unbiased split screening."""
+    if not regimes or max_selected <= 0:
         return []
     selected: list[CCPowerRegime] = [regimes[0]]
+    selected_ids: set[int] = {id(regimes[0])}
+    selected_sigs: set[tuple[Any, ...]] = {_token_signature(regimes[0])}
 
-    def _token_sum(reg: CCPowerRegime) -> int:
+    def _try_add(score_fn: Callable[[CCPowerRegime], float]) -> None:
+        if len(selected) >= max_selected:
+            return
+        candidates = [(score_fn(r), r) for r in regimes if id(r) not in selected_ids]
+        if not candidates:
+            return
+        best_sc, best_r = max(candidates, key=lambda item: item[0])
+        if best_sc > 1e-9:
+            selected.append(best_r)
+            selected_ids.add(id(best_r))
+            selected_sigs.add(_token_signature(best_r))
+
+    def _token_sum(reg: CCPowerRegime) -> float:
         tok = reg.tokens
-        return (
+        return float(
             tok.perception_info
             + tok.worldly_plight
             + tok.soundless_resonance
@@ -115,9 +150,51 @@ def _select_screen_regimes(regimes: list[CCPowerRegime]) -> list[CCPowerRegime]:
             + tok.ursus_beverage
         )
 
-    best_tok = max(regimes, key=_token_sum)
-    if _token_sum(best_tok) > 0 and id(best_tok) != id(selected[0]):
-        selected.append(best_tok)
+    min_eff_pp = min(r.tokens.effective_power_plants for r in regimes)
+
+    def _auto_score(reg: CCPowerRegime) -> float:
+        tok = reg.tokens
+        return (
+            (tok.effective_power_plants - min_eff_pp) * 15.0
+            + tok.power_operation_platforms * 8.0
+            + tok.wild_mane_fac_eff
+        )
+
+    def _fac_faction_score(reg: CCPowerRegime) -> float:
+        tok = reg.tokens
+        return (
+            max(0.0, tok.cc_pinus_exp_eff)
+            + max(0.0, tok.cc_pinus_gold_eff)
+            + tok.cc_blacksteel_fac_eff
+            + tok.cc_knight_fac_eff
+            + tok.gladiia_cc_rate * 2.0
+        )
+
+    def _tp_faction_score(reg: CCPowerRegime) -> float:
+        tok = reg.tokens
+        return (
+            tok.cc_kjerag_tp_limit * 3.0
+            + tok.cc_kjerag_3op_tp_eff
+            + tok.cc_glasgow_tp_eff
+            + tok.cc_siracusa_tp_eff
+            + tok.cc_hoederer_tp_limit * 3.0
+        )
+
+    _try_add(_token_sum)
+    _try_add(_auto_score)
+    _try_add(_fac_faction_score)
+    _try_add(_tp_faction_score)
+
+    target_min = min(3, max_selected, len(regimes))
+    if len(selected) < target_min:
+        for r in regimes:
+            if len(selected) >= target_min:
+                break
+            rsig = _token_signature(r)
+            if id(r) not in selected_ids and rsig not in selected_sigs:
+                selected.append(r)
+                selected_ids.add(id(r))
+                selected_sigs.add(rsig)
     return selected
 
 
@@ -298,14 +375,34 @@ def optimize_with_auto_factory_split(
     max_full_solves: int | None = None,
     progress_cb: Callable[[str], None] | None = None,
     max_workers: int | None = None,
+    explore_lv2_tp_variants: bool = False,
 ) -> AutoSplitResult:
-    """Find the optimal Gold/EXP partition of configured Factory levels for the active objective."""
-    _tp_lvs, init_gold, init_exp = extract_layout_levels(config)
+    """Find the optimal Gold/EXP Factory partition (and optional power-neutral Lv.2 TP variants)."""
+    init_tp, init_gold, init_exp = extract_layout_levels(config)
+    init_tp_key = tuple(sorted(init_tp, reverse=True))
     init_key = _split_key(init_gold, init_exp)
-    all_fac_levels = sorted(init_gold + init_exp, reverse=True)
-    splits = enumerate_factory_splits(all_fac_levels)
+    init_full_key = (init_tp_key, init_key[0], init_key[1])
 
-    limit = max_full_solves if max_full_solves is not None else (6 if scope == "tp_factory" else 3)
+    candidates: list[tuple[list[int], list[int], list[int]]] = []
+    seen_candidates: set[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = set()
+    if explore_lv2_tp_variants:
+        for tp_lvs, fac_lvs in enumerate_power_neutral_tp_variants(config):
+            tp_tup = tuple(sorted(tp_lvs, reverse=True))
+            for g_lvs, e_lvs in enumerate_factory_splits(fac_lvs):
+                fkey = (tp_tup, tuple(g_lvs), tuple(e_lvs))
+                if fkey not in seen_candidates:
+                    seen_candidates.add(fkey)
+                    candidates.append((list(tp_tup), g_lvs, e_lvs))
+    else:
+        all_fac_levels = sorted(init_gold + init_exp, reverse=True)
+        for g_lvs, e_lvs in enumerate_factory_splits(all_fac_levels):
+            fkey = (init_tp_key, tuple(g_lvs), tuple(e_lvs))
+            if fkey not in seen_candidates:
+                seen_candidates.add(fkey)
+                candidates.append((list(init_tp), g_lvs, e_lvs))
+
+    default_limit = 6 if scope == "tp_factory" else (4 if explore_lv2_tp_variants else 3)
+    limit = max_full_solves if max_full_solves is not None else default_limit
     limit = max(1, int(limit))
     avail_cores = max(1, (os.cpu_count() or 1) - 1)
     total_workers = (
@@ -315,25 +412,71 @@ def optimize_with_auto_factory_split(
     )
     shared_eval_cache: dict[tuple[Any, ...], Any] = {}
 
-    if len(splits) <= limit:
-        finalists = list(splits)
+    if len(candidates) <= limit:
+        finalists = list(candidates)
     else:
         screen_shift_hours = 8.0 if schedule == "3x8h" else 12.0
         screen_regimes: list[CCPowerRegime] = []
         if scope == "full_base":
             if progress_cb is not None:
-                progress_cb("Preparing regimes to screen Factory splits...")
+                label = "layouts" if explore_lv2_tp_variants else "Factory splits"
+                progress_cb(f"Preparing regimes to screen {label}...")
             screen_regimes = _select_screen_regimes(generate_stage2_regimes(owned_ops, config))
 
-        scored_splits: list[tuple[float, int, int, tuple[list[int], list[int]]]] = []
-        if total_workers > 1 and len(splits) > 1:
+        # Pre-warm unique Factory templates on the main thread so parallel workers share cached evaluations
+        if scope == "full_base" and total_workers > 1 and len(candidates) > 1 and screen_regimes:
+            warm_cfg = apply_focus_weights(config, focus)
+            warm_partner_reqs = collect_roster_partner_requirements(owned_ops)
+            unique_fac_tpls = sorted(
+                {
+                    (int(lv), prod)
+                    for _tp_lvs, g_lvs, e_lvs in candidates
+                    for prod, lvs in (("F_GOLD", g_lvs), ("F_EXP", e_lvs))
+                    for lv in lvs
+                }
+            )
+            for lv, prod in unique_fac_tpls:
+                fac_rep = {
+                    "id": f"warm_{prod}_{lv}",
+                    "name": f"Warm {prod} Lv{lv}",
+                    "room_type": "MANUFACTURE",
+                    "level": lv,
+                    "max_operators": lv,
+                    "output_capacity": FAC_CAPACITY[lv],
+                    "product": prod,
+                }
+                for reg in screen_regimes:
+                    generate_room_teams_full(
+                        owned_ops,
+                        fac_rep,
+                        reg.tokens,
+                        warm_cfg,
+                        partner_reqs=warm_partner_reqs,
+                        excluded_ids=reg.reserved_ids,
+                        duration_hours=screen_shift_hours,
+                        regime_elite_facs=reg.regime_elite_facs,
+                        regime_sui_facs=reg.regime_sui_facs,
+                        cap_window_hours=screen_shift_hours,
+                        eval_cache=shared_eval_cache,
+                    )
+
+        scored_splits: list[tuple[float, int, int, tuple[list[int], list[int], list[int]]]] = []
+        if total_workers > 1 and len(candidates) > 1:
             cache_seed = dict(shared_eval_cache)
 
             def _screen_one(
-                idx: int, g_lvs: list[int], e_lvs: list[int]
-            ) -> tuple[int, float, tuple[tuple[int, ...], tuple[int, ...]], tuple[list[int], list[int]], dict[tuple[Any, ...], Any]]:
-                ckey = _split_key(g_lvs, e_lvs)
-                cand_cfg = rebuild_config_with_factory_split(config, g_lvs, e_lvs)
+                idx: int, tp_lvs: list[int], g_lvs: list[int], e_lvs: list[int]
+            ) -> tuple[
+                int,
+                float,
+                tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]],
+                tuple[list[int], list[int], list[int]],
+                dict[tuple[Any, ...], Any],
+            ]:
+                tp_tup = tuple(sorted(tp_lvs, reverse=True))
+                sp_key = _split_key(g_lvs, e_lvs)
+                fkey = (tp_tup, sp_key[0], sp_key[1])
+                cand_cfg = rebuild_config_with_factory_split(config, g_lvs, e_lvs, tp_levels=tp_lvs)
                 local_cache = dict(cache_seed)
                 if scope == "tp_factory":
                     sc = _screen_split_tp_factory(owned_ops, cand_cfg, focus=focus)
@@ -348,27 +491,37 @@ def optimize_with_auto_factory_split(
                         drone_val=d_val,
                         eval_cache=local_cache,
                     )
-                return idx, sc, ckey, (g_lvs, e_lvs), local_cache
+                return idx, sc, fkey, (tp_lvs, g_lvs, e_lvs), local_cache
 
-            scr_workers = min(total_workers, len(splits))
+            scr_workers = min(total_workers, len(candidates))
             if progress_cb is not None:
-                progress_cb(f"Screening {len(splits)} Factory splits in parallel...")
+                label = "layouts" if explore_lv2_tp_variants else "Factory splits"
+                progress_cb(f"Screening {len(candidates)} {label} in parallel...")
             with ThreadPoolExecutor(max_workers=scr_workers) as ex:
-                futs = [ex.submit(_screen_one, idx, g_lvs, e_lvs) for idx, (g_lvs, e_lvs) in enumerate(splits)]
+                futs = [
+                    ex.submit(_screen_one, idx, tp_lvs, g_lvs, e_lvs)
+                    for idx, (tp_lvs, g_lvs, e_lvs) in enumerate(candidates)
+                ]
                 done = 0
                 for fut in as_completed(futs):
-                    idx, sc, ckey, sp_pair, local_cache = fut.result()
+                    idx, sc, fkey, sp_tup, local_cache = fut.result()
                     shared_eval_cache.update(local_cache)
-                    scored_splits.append((sc, 1 if ckey == init_key else 0, -idx, sp_pair))
+                    scored_splits.append((sc, 1 if fkey == init_full_key else 0, -idx, sp_tup))
                     done += 1
                     if progress_cb is not None:
-                        progress_cb(f"Screening Factory splits ({done}/{len(splits)} complete)...")
+                        label = "layouts" if explore_lv2_tp_variants else "Factory splits"
+                        progress_cb(f"Screening {label} ({done}/{len(candidates)} complete)...")
         else:
-            for idx, (g_lvs, e_lvs) in enumerate(splits):
-                ckey = _split_key(g_lvs, e_lvs)
+            for idx, (tp_lvs, g_lvs, e_lvs) in enumerate(candidates):
+                tp_tup = tuple(sorted(tp_lvs, reverse=True))
+                sp_key = _split_key(g_lvs, e_lvs)
+                fkey = (tp_tup, sp_key[0], sp_key[1])
                 if progress_cb is not None:
-                    progress_cb(f"Screening split {idx + 1}/{len(splits)}: {_format_split(ckey)}...")
-                cand_cfg = rebuild_config_with_factory_split(config, g_lvs, e_lvs)
+                    progress_cb(
+                        f"Screening {idx + 1}/{len(candidates)}: "
+                        f"{_format_layout_choice(tp_tup, sp_key, explore_lv2_tp_variants)}..."
+                    )
+                cand_cfg = rebuild_config_with_factory_split(config, g_lvs, e_lvs, tp_levels=tp_lvs)
                 if scope == "tp_factory":
                     sc = _screen_split_tp_factory(owned_ops, cand_cfg, focus=focus)
                 else:
@@ -382,29 +535,34 @@ def optimize_with_auto_factory_split(
                         drone_val=d_val,
                         eval_cache=shared_eval_cache,
                     )
-                scored_splits.append((sc, 1 if ckey == init_key else 0, -idx, (g_lvs, e_lvs)))
+                scored_splits.append((sc, 1 if fkey == init_full_key else 0, -idx, (tp_lvs, g_lvs, e_lvs)))
 
         scored_splits.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
         finalists = [item[3] for item in scored_splits[:limit]]
-        finalist_keys = {_split_key(g, e) for g, e in finalists}
-        if init_key not in finalist_keys:
-            finalists.append((list(init_key[0]), list(init_key[1])))
+        finalist_keys = {
+            (tuple(sorted(tp, reverse=True)), _split_key(g, e)[0], _split_key(g, e)[1])
+            for tp, g, e in finalists
+        }
+        if init_full_key not in finalist_keys:
+            finalists.append((list(init_tp), list(init_gold), list(init_exp)))
 
     fin_workers = min(len(finalists), total_workers)
     inner_workers = max(1, total_workers // fin_workers)
     eval_cache_seed = dict(shared_eval_cache)
 
     def _solve_finalist(
-        idx: int, g_lvs: list[int], e_lvs: list[int]
+        idx: int, tp_lvs: list[int], g_lvs: list[int], e_lvs: list[int]
     ) -> tuple[
         int,
+        tuple[int, ...],
         tuple[tuple[int, ...], tuple[int, ...]],
         dict[str, Any],
         float,
         TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation,
     ]:
+        tp_tup = tuple(sorted(tp_lvs, reverse=True))
         ckey = _split_key(g_lvs, e_lvs)
-        cand_cfg = rebuild_config_with_factory_split(config, g_lvs, e_lvs)
+        cand_cfg = rebuild_config_with_factory_split(config, g_lvs, e_lvs, tp_levels=tp_lvs)
         drone_val = (
             compute_drone_value(cand_cfg, focus=focus)
             if (scope == "full_base" and value_drones)
@@ -434,11 +592,12 @@ def optimize_with_auto_factory_split(
                 eval_cache=local_cache,
                 max_workers=inner_workers,
             )
-        return idx, ckey, cand_cfg, drone_val, ev
+        return idx, tp_tup, ckey, cand_cfg, drone_val, ev
 
     solved_finalists: list[
         tuple[
             int,
+            tuple[int, ...],
             tuple[tuple[int, ...], tuple[int, ...]],
             dict[str, Any],
             float,
@@ -449,7 +608,10 @@ def optimize_with_auto_factory_split(
         if progress_cb is not None:
             progress_cb(f"Solving {len(finalists)} finalists in parallel...")
         with ThreadPoolExecutor(max_workers=fin_workers) as ex:
-            futs = [ex.submit(_solve_finalist, idx, g_lvs, e_lvs) for idx, (g_lvs, e_lvs) in enumerate(finalists)]
+            futs = [
+                ex.submit(_solve_finalist, idx, tp_lvs, g_lvs, e_lvs)
+                for idx, (tp_lvs, g_lvs, e_lvs) in enumerate(finalists)
+            ]
             done = 0
             for fut in as_completed(futs):
                 solved_finalists.append(fut.result())
@@ -458,30 +620,37 @@ def optimize_with_auto_factory_split(
                     progress_cb(f"Solving finalists in parallel ({done}/{len(finalists)} complete)...")
         solved_finalists.sort(key=lambda item: item[0])
     else:
-        for idx, (g_lvs, e_lvs) in enumerate(finalists):
+        for idx, (tp_lvs, g_lvs, e_lvs) in enumerate(finalists):
+            tp_tup = tuple(sorted(tp_lvs, reverse=True))
             ckey = _split_key(g_lvs, e_lvs)
             if progress_cb is not None:
-                progress_cb(f"Solving finalist {idx + 1}/{len(finalists)}: {_format_split(ckey)}...")
-            solved_finalists.append(_solve_finalist(idx, g_lvs, e_lvs))
+                progress_cb(
+                    f"Solving finalist {idx + 1}/{len(finalists)}: "
+                    f"{_format_layout_choice(tp_tup, ckey, explore_lv2_tp_variants)}..."
+                )
+            solved_finalists.append(_solve_finalist(idx, tp_lvs, g_lvs, e_lvs))
 
     best_rank: tuple[int, float, int] | None = None
     best_ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation | None = None
     best_cfg: dict[str, Any] = config
     best_drone_val = 0.0
+    best_tp_key = init_tp_key
     best_key = init_key
 
-    for _idx, ckey, cand_cfg, drone_val, ev in solved_finalists:
+    for _idx, tp_tup, ckey, cand_cfg, drone_val, ev in solved_finalists:
         feasible = (
             ev.fully_sustainable
             if isinstance(ev, FullTwoShiftEvaluation)
             else ev.steady_state_feasible
         )
-        rank = (1 if feasible else 0, round(ev.objective_per_hour, 6), 1 if ckey == init_key else 0)
+        is_init = 1 if (tp_tup, ckey[0], ckey[1]) == init_full_key else 0
+        rank = (1 if feasible else 0, round(ev.objective_per_hour, 6), is_init)
         if best_rank is None or rank > best_rank:
             best_rank = rank
             best_ev = ev
             best_cfg = cand_cfg
             best_drone_val = drone_val
+            best_tp_key = tp_tup
             best_key = ckey
 
     assert best_ev is not None
@@ -489,8 +658,11 @@ def optimize_with_auto_factory_split(
         evaluation=best_ev,
         config=best_cfg,
         drone_lmd_value=best_drone_val,
-        tested_splits=len(splits),
+        tested_splits=len(candidates),
         full_solved_splits=len(finalists),
         initial_split=init_key,
         chosen_split=best_key,
+        initial_tp_levels=init_tp_key,
+        chosen_tp_levels=best_tp_key,
+        explore_lv2_tp_variants=explore_lv2_tp_variants,
     )

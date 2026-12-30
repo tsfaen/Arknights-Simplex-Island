@@ -372,6 +372,55 @@ class CliAndGuiHelperTests(unittest.TestCase):
         self.assertNotIn(f"{regular_op.name} [E{regular_op.elite}] [PINNED:", formatted)
         self.assertEqual(gui_app._format_dorm_ops_report(()), "(empty)")
 
+    def test_cli_and_report_explore_lv2_tp_variants(self) -> None:
+        out_lv2 = self.tmp_path / "as_lv2.json"
+        rc_ok = optimize_base.main(
+            [
+                "--roster",
+                str(self.roster_csv),
+                "--scope",
+                "tp_factory",
+                "--tp-levels",
+                "3,3",
+                "--gold-levels",
+                "2",
+                "--exp-levels",
+                "2",
+                "--auto-factory-split",
+                "--explore-lv2-tp-variants",
+                "--output",
+                str(out_lv2),
+            ]
+        )
+        self.assertEqual(rc_ok, 0)
+        data = json.loads(out_lv2.read_text(encoding="utf-8"))
+        self.assertTrue(data["auto_factory_split"])
+        self.assertTrue(data["explore_lv2_tp_variants"])
+
+        with self.assertRaises(SystemExit) as cm:
+            optimize_base.main(
+                [
+                    "--roster",
+                    str(self.roster_csv),
+                    "--explore-lv2-tp-variants",
+                ]
+            )
+        self.assertNotEqual(cm.exception.code, 0)
+
+        cfg_fb = build_full_base_config(
+            self.base_config, [2], [2], [2], power_levels=[3], dorm_levels=[1, 1, 1, 1]
+        )
+        ev_c3 = optimize_cyclic_three_shifts(self.owned_ops, cfg_fb, shift_hours=12.0)
+        rep = gui_app.build_cyclic_text_report(
+            "test",
+            len(self.owned_ops),
+            ev_c3,
+            cfg_fb,
+            auto_factory_split=True,
+            explore_lv2_tp_variants=True,
+        )
+        self.assertIn("lv2_tp_variants=on", rep)
+
 
 if __name__ == "__main__":
     unittest.main()

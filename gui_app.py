@@ -204,8 +204,13 @@ def build_text_report(
     mode: str,
     focus: str = "parity",
     auto_factory_split: bool = False,
+    explore_lv2_tp_variants: bool = False,
 ) -> str:
-    split_tag = ", auto_factory_split=on" if auto_factory_split else ""
+    split_tag = (
+        ", auto_factory_split=on, lv2_tp_variants=on"
+        if (auto_factory_split and explore_lv2_tp_variants)
+        else (", auto_factory_split=on" if auto_factory_split else "")
+    )
     lines: list[str] = []
     lines.append(f"Source           : {source_desc} ({owned_count} owned operators)")
     lines.append(f"Base Layout      : {format_layout_summary(config)}")
@@ -262,11 +267,16 @@ def build_full_text_report(
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
     auto_factory_split: bool = False,
+    explore_lv2_tp_variants: bool = False,
 ) -> str:
     pwr = config.get("power") or validate_base_power(config)
     pwr_status = "OK" if pwr["is_valid"] else f"OVER by {-pwr['power_surplus']}"
     drone_tag = f", value_drones=on ({drone_lmd_value:.2f}/drone)" if drone_lmd_value > 0.0 else ""
-    split_tag = ", auto_factory_split=on" if auto_factory_split else ""
+    split_tag = (
+        ", auto_factory_split=on, lv2_tp_variants=on"
+        if (auto_factory_split and explore_lv2_tp_variants)
+        else (", auto_factory_split=on" if auto_factory_split else "")
+    )
     lines: list[str] = []
     lines.append(f"Source           : {source_desc} ({owned_count} owned operators)")
     lines.append(f"Base Layout      : {format_layout_summary(config)}")
@@ -339,12 +349,17 @@ def build_cyclic_text_report(
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
     auto_factory_split: bool = False,
+    explore_lv2_tp_variants: bool = False,
 ) -> str:
     pwr = config.get("power") or validate_base_power(config)
     pwr_status = "OK" if pwr["is_valid"] else f"OVER by {-pwr['power_surplus']}"
     reused_count = _count_reused_prod_ops(ev, config)
     drone_tag = f", value_drones=on ({drone_lmd_value:.2f}/drone)" if drone_lmd_value > 0.0 else ""
-    split_tag = ", auto_factory_split=on" if auto_factory_split else ""
+    split_tag = (
+        ", auto_factory_split=on, lv2_tp_variants=on"
+        if (auto_factory_split and explore_lv2_tp_variants)
+        else (", auto_factory_split=on" if auto_factory_split else "")
+    )
     lines: list[str] = []
     lines.append(f"Source           : {source_desc} ({owned_count} owned operators)")
     lines.append(f"Base Layout      : {format_layout_summary(config)}")
@@ -418,6 +433,7 @@ class BaseConfigDialog(tk.Toplevel):
         workshop_level: int = 3,
         training_level: int = 3,
         auto_factory_split: bool = False,
+        explore_lv2_tp_variants: bool = False,
     ) -> None:
         super().__init__(parent)
         self.title("Configure Base Layout & Facility Levels")
@@ -433,7 +449,7 @@ class BaseConfigDialog(tk.Toplevel):
         self.grab_set()
 
         self.result: (
-            tuple[list[int], list[int], list[int], list[int], list[int], int, int, int, int, bool] | None
+            tuple[list[int], list[int], list[int], list[int], list[int], int, int, int, int, bool, bool] | None
         ) = None
         self._tp_levels = list(tp_levels)
         self._gold_levels = list(gold_levels)
@@ -451,6 +467,7 @@ class BaseConfigDialog(tk.Toplevel):
         self.workshop_var = tk.IntVar(value=workshop_level)
         self.training_var = tk.IntVar(value=training_level)
         self.auto_split_var = tk.BooleanVar(value=auto_factory_split)
+        self.lv2_tp_var = tk.BooleanVar(value=bool(explore_lv2_tp_variants and auto_factory_split))
         self.summary_var = tk.StringVar()
 
         self._tp_level_vars: list[tk.IntVar] = []
@@ -487,11 +504,20 @@ class BaseConfigDialog(tk.Toplevel):
             split_card,
             text="Auto-optimize Gold/EXP Factory Split (tests unique Gold/EXP assignments of configured Factory levels)",
             variable=self.auto_split_var,
+            command=self._sync_split_controls,
             style="Card.TCheckbutton",
         ).pack(anchor="w")
+        self.lv2_tp_chk = ttk.Checkbutton(
+            split_card,
+            text="Also explore Power-Neutral Lv.2 TP Variants (downgrade Lv.3 TP to Lv.2 to upgrade Factories within Power budget)",
+            variable=self.lv2_tp_var,
+            style="Card.TCheckbutton",
+        )
+        self.lv2_tp_chk.pack(anchor="w", padx=(22, 0), pady=(4, 0))
+        self._sync_split_controls()
         ttk.Label(
             split_card,
-            text="Note: Keeps your configured Factory levels unchanged and searches every unique Gold vs. EXP assignment. Enabling this will substantially increase optimization runtime.",
+            text="Note: Searches unique Gold vs. EXP assignments without altering Power Plants or right-side rooms. Enabling this will substantially increase optimization runtime.",
             style="CardSub.TLabel",
             foreground=parent.GOLD,
             wraplength=600,
@@ -695,6 +721,13 @@ class BaseConfigDialog(tk.Toplevel):
             foreground=self.master.GREEN if pinfo["is_valid"] else self.master.RED  # type: ignore[attr-defined]
         )
 
+    def _sync_split_controls(self) -> None:
+        if self.auto_split_var.get():
+            self.lv2_tp_chk.configure(state="normal")
+        else:
+            self.lv2_tp_var.set(False)
+            self.lv2_tp_chk.configure(state="disabled")
+
     def _reset_default(self) -> None:
         _lbl, def_tp, def_gold, def_exp = LAYOUT_PRESETS[DEFAULT_LAYOUT_KEY]
         self._tp_levels = list(def_tp)
@@ -720,6 +753,8 @@ class BaseConfigDialog(tk.Toplevel):
         self.workshop_var.set(3)
         self.training_var.set(3)
         self.auto_split_var.set(False)
+        self.lv2_tp_var.set(False)
+        self._sync_split_controls()
 
         self._rebuild_level_rows()
         self._rebuild_power_rows()
@@ -729,6 +764,7 @@ class BaseConfigDialog(tk.Toplevel):
         if not (tp or gold or exp):
             messagebox.showerror("Invalid Layout", "Configure at least one Trading Post or Factory.", parent=self)
             return
+        auto_sp = bool(self.auto_split_var.get())
         self.result = (
             tp,
             gold,
@@ -739,7 +775,8 @@ class BaseConfigDialog(tk.Toplevel):
             rec_lv,
             wrk_lv,
             trn_lv,
-            bool(self.auto_split_var.get()),
+            auto_sp,
+            bool(auto_sp and self.lv2_tp_var.get()),
         )
         self.destroy()
 
@@ -774,6 +811,7 @@ class OptimizerApp(tk.Tk):
         self._last_focus: str = "parity"
         self._last_drone_lmd_value: float = 0.0
         self._last_auto_factory_split: bool = False
+        self._last_explore_lv2_tp_variants: bool = False
         self._running = False
         self._profile_store = ProfileStore(get_app_paths()[1] / "profiles")
         self._profile_label_to_name: dict[str, str] = {}
@@ -790,6 +828,7 @@ class OptimizerApp(tk.Tk):
         self._workshop_level: int = 3
         self._training_level: int = 3
         self._auto_factory_split: bool = False
+        self._explore_lv2_tp_variants: bool = False
 
         self._configure_styles()
         self._build_layout()
@@ -1220,11 +1259,19 @@ class OptimizerApp(tk.Tk):
         num_tp = len(self._tp_levels)
         num_fac = len(self._gold_levels) + len(self._exp_levels)
         num_pow = len(self._power_levels)
-        split_suffix = "  |  Auto Split" if self._auto_factory_split else ""
+        if self._auto_factory_split and self._explore_lv2_tp_variants:
+            split_suffix = "  |  Auto Split + Lv.2 TP"
+            badge_txt = "Auto Split + Lv.2 TP: ON"
+        elif self._auto_factory_split:
+            split_suffix = "  |  Auto Split"
+            badge_txt = "Auto Gold/EXP Split: ON"
+        else:
+            split_suffix = ""
+            badge_txt = ""
         self.layout_summary_var.set(
             f"  |  {num_tp}-{num_fac}-{num_pow}  (TP [{tp_s}], Gold [{g_s}], EXP [{e_s}]){split_suffix}"
         )
-        self.auto_split_badge_var.set("Auto Gold/EXP Split: ON" if self._auto_factory_split else "")
+        self.auto_split_badge_var.set(badge_txt)
         cfg_tmp = build_full_base_config(
             {},
             self._tp_levels,
@@ -1261,6 +1308,7 @@ class OptimizerApp(tk.Tk):
             workshop_level=self._workshop_level,
             training_level=self._training_level,
             auto_factory_split=self._auto_factory_split,
+            explore_lv2_tp_variants=self._explore_lv2_tp_variants,
         )
         self.wait_window(dlg)
         if dlg.result is not None:
@@ -1275,6 +1323,7 @@ class OptimizerApp(tk.Tk):
                 self._workshop_level,
                 self._training_level,
                 self._auto_factory_split,
+                self._explore_lv2_tp_variants,
             ) = dlg.result
             # Auto-update Dorm Recovery if the user hadn't customized it away from the previous layout's average
             try:
@@ -1445,6 +1494,7 @@ class OptimizerApp(tk.Tk):
         focus = LABEL_TO_FOCUS.get(self.focus_var.get(), "parity")
         value_drones = bool(self.value_drones_var.get()) and scope == "full_base"
         auto_factory_split = self._auto_factory_split
+        explore_lv2_tp_variants = bool(auto_factory_split and self._explore_lv2_tp_variants)
         selected_profile = self._selected_profile_name()
         layout_params = (
             list(self._tp_levels),
@@ -1477,6 +1527,7 @@ class OptimizerApp(tk.Tk):
                 focus,
                 value_drones,
                 auto_factory_split,
+                explore_lv2_tp_variants,
                 layout_params,
             ),
             daemon=True,
@@ -1495,6 +1546,7 @@ class OptimizerApp(tk.Tk):
         focus: str,
         value_drones: bool,
         auto_factory_split: bool,
+        explore_lv2_tp_variants: bool,
         layout_params: tuple[list[int], list[int], list[int], list[int], list[int], int, int, int, int],
     ) -> None:
         try:
@@ -1567,6 +1619,7 @@ class OptimizerApp(tk.Tk):
                     mode=mode,
                     focus=focus,
                     value_drones=value_drones,
+                    explore_lv2_tp_variants=explore_lv2_tp_variants,
                     progress_cb=lambda msg: self._result_queue.put(("status", msg)),
                 )
                 ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation = split_res.evaluation
@@ -1581,6 +1634,7 @@ class OptimizerApp(tk.Tk):
                         mode,
                         focus=focus,
                         auto_factory_split=True,
+                        explore_lv2_tp_variants=explore_lv2_tp_variants,
                     )
                 elif schedule == "2shift":
                     report = build_full_text_report(
@@ -1592,6 +1646,7 @@ class OptimizerApp(tk.Tk):
                         focus=focus,
                         drone_lmd_value=drone_val,
                         auto_factory_split=True,
+                        explore_lv2_tp_variants=explore_lv2_tp_variants,
                     )
                 else:
                     report = build_cyclic_text_report(
@@ -1602,6 +1657,7 @@ class OptimizerApp(tk.Tk):
                         focus=focus,
                         drone_lmd_value=drone_val,
                         auto_factory_split=True,
+                        explore_lv2_tp_variants=explore_lv2_tp_variants,
                     )
             else:
                 drone_val = (
@@ -1634,7 +1690,21 @@ class OptimizerApp(tk.Tk):
                     )
 
             self._result_queue.put(
-                ("ok", (source, len(owned_ops), ev, config, report, focus, drone_val, auto_factory_split, active_profile_name))
+                (
+                    "ok",
+                    (
+                        source,
+                        len(owned_ops),
+                        ev,
+                        config,
+                        report,
+                        focus,
+                        drone_val,
+                        auto_factory_split,
+                        explore_lv2_tp_variants,
+                        active_profile_name,
+                    ),
+                )
             )
         except Exception as exc:  # noqa: BLE001
             self._result_queue.put(("err", str(exc)))
@@ -1676,12 +1746,24 @@ class OptimizerApp(tk.Tk):
                 messagebox.showerror("Optimization Failed", payload)
                 return
 
-            source, owned_count, ev, config, report, focus, drone_val, auto_factory_split, active_profile_name = payload
+            (
+                source,
+                owned_count,
+                ev,
+                config,
+                report,
+                focus,
+                drone_val,
+                auto_factory_split,
+                explore_lv2_tp_variants,
+                active_profile_name,
+            ) = payload
             self._last_eval = ev
             self._last_config = config
             self._last_focus = focus
             self._last_drone_lmd_value = drone_val
             self._last_auto_factory_split = auto_factory_split
+            self._last_explore_lv2_tp_variants = explore_lv2_tp_variants
             self.export_btn.configure(state="normal")
             self._refresh_profile_dropdown(select_name=active_profile_name)
             self._populate_results(source, owned_count, ev, config, report)
@@ -1940,6 +2022,7 @@ class OptimizerApp(tk.Tk):
                         focus=self._last_focus,
                         drone_lmd_value=self._last_drone_lmd_value,
                         auto_factory_split=self._last_auto_factory_split,
+                        explore_lv2_tp_variants=self._last_explore_lv2_tp_variants,
                     ),
                     f,
                     indent=2,

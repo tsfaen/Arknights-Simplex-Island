@@ -189,6 +189,7 @@ def _eval_to_dict(
     config: dict[str, Any],
     focus: str = "parity",
     auto_factory_split: bool = False,
+    explore_lv2_tp_variants: bool = False,
 ) -> dict[str, Any]:
     all_facs = list(config["facilities"]["trading_posts"]) + list(config["facilities"]["factories"])
 
@@ -208,6 +209,7 @@ def _eval_to_dict(
         "layout": format_layout_summary(config),
         "focus": focus,
         "auto_factory_split": bool(auto_factory_split),
+        "explore_lv2_tp_variants": bool(explore_lv2_tp_variants),
         "timing": {
             "shift_a_hours": round(ev.shift_a_hours, 3),
             "shift_b_hours": round(ev.shift_b_hours, 3),
@@ -261,6 +263,7 @@ def _full_eval_to_dict(
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
     auto_factory_split: bool = False,
+    explore_lv2_tp_variants: bool = False,
 ) -> dict[str, Any]:
     all_facs = _ordered_full_facilities(config)
     return {
@@ -270,6 +273,7 @@ def _full_eval_to_dict(
         "power": config.get("power"),
         "focus": focus,
         "auto_factory_split": bool(auto_factory_split),
+        "explore_lv2_tp_variants": bool(explore_lv2_tp_variants),
         "value_drones": drone_lmd_value > 0.0,
         "drone_lmd_value": round(drone_lmd_value, 3),
         "timing": {
@@ -310,6 +314,7 @@ def _cyclic_eval_to_dict(
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
     auto_factory_split: bool = False,
+    explore_lv2_tp_variants: bool = False,
 ) -> dict[str, Any]:
     all_facs = _ordered_full_facilities(config)
     return {
@@ -319,6 +324,7 @@ def _cyclic_eval_to_dict(
         "power": config.get("power"),
         "focus": focus,
         "auto_factory_split": bool(auto_factory_split),
+        "explore_lv2_tp_variants": bool(explore_lv2_tp_variants),
         "value_drones": drone_lmd_value > 0.0,
         "drone_lmd_value": round(drone_lmd_value, 3),
         "timing": {
@@ -354,16 +360,33 @@ def _serialize_any_eval(
     focus: str = "parity",
     drone_lmd_value: float = 0.0,
     auto_factory_split: bool = False,
+    explore_lv2_tp_variants: bool = False,
 ) -> dict[str, Any]:
     if isinstance(ev, FullCyclicEvaluation):
         return _cyclic_eval_to_dict(
-            ev, config, focus=focus, drone_lmd_value=drone_lmd_value, auto_factory_split=auto_factory_split
+            ev,
+            config,
+            focus=focus,
+            drone_lmd_value=drone_lmd_value,
+            auto_factory_split=auto_factory_split,
+            explore_lv2_tp_variants=explore_lv2_tp_variants,
         )
     if isinstance(ev, FullTwoShiftEvaluation):
         return _full_eval_to_dict(
-            ev, config, focus=focus, drone_lmd_value=drone_lmd_value, auto_factory_split=auto_factory_split
+            ev,
+            config,
+            focus=focus,
+            drone_lmd_value=drone_lmd_value,
+            auto_factory_split=auto_factory_split,
+            explore_lv2_tp_variants=explore_lv2_tp_variants,
         )
-    return _eval_to_dict(ev, config, focus=focus, auto_factory_split=auto_factory_split)
+    return _eval_to_dict(
+        ev,
+        config,
+        focus=focus,
+        auto_factory_split=auto_factory_split,
+        explore_lv2_tp_variants=explore_lv2_tp_variants,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -428,6 +451,12 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         help="Search all unique Gold/EXP assignments of your configured Factory levels to maximize the active objective (off by default).",
     )
+    parser.add_argument(
+        "--explore-lv2-tp-variants",
+        action="store_true",
+        default=False,
+        help="Requires --auto-factory-split. Also test power-neutral variants that downgrade Lv.3 Trading Posts to Lv.2 to upgrade Factories without altering Power Plants or right-side rooms.",
+    )
     parser.add_argument("--dorm-recovery", type=float, help="Override dorm recovery rate (morale/hr).")
     parser.add_argument("--output", type=Path, help="Optional JSON path to save full optimization output.")
     parser.add_argument("--generate-template", type=Path, help="Generate a roster CSV template at the given path and exit.")
@@ -452,6 +481,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.scope == "tp_factory" and args.schedule != "2shift":
         parser.error("Cyclic schedules ('3x12h', '3x8h') require --scope full_base.")
+
+    if args.explore_lv2_tp_variants and not args.auto_factory_split:
+        parser.error("--explore-lv2-tp-variants requires --auto-factory-split.")
 
     if args.krooster_url:
         target_csv = args.roster or (PROJECT_ROOT / "config" / "my_roster.csv")
@@ -529,6 +561,7 @@ def main(argv: list[str] | None = None) -> int:
             mode=args.mode,
             focus=args.focus,
             value_drones=args.value_drones,
+            explore_lv2_tp_variants=args.explore_lv2_tp_variants,
         )
         ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation = split_res.evaluation
         config = split_res.config
@@ -541,13 +574,23 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     drone_tag = f", value_drones=on ({drone_val:.2f}/drone)" if drone_val > 0.0 else ""
-    split_tag = ", auto_factory_split=on" if args.auto_factory_split else ""
+    split_tag = (
+        ", auto_factory_split=on, lv2_tp_variants=on"
+        if (args.auto_factory_split and args.explore_lv2_tp_variants)
+        else (", auto_factory_split=on" if args.auto_factory_split else "")
+    )
 
     def _split_line() -> str:
         if split_res is None:
             return ""
         g_s = ",".join(str(x) for x in split_res.chosen_split[0]) if split_res.chosen_split[0] else "none"
         e_s = ",".join(str(x) for x in split_res.chosen_split[1]) if split_res.chosen_split[1] else "none"
+        if split_res.explore_lv2_tp_variants:
+            tp_s = ",".join(str(x) for x in split_res.chosen_tp_levels) if split_res.chosen_tp_levels else "none"
+            return (
+                f"  Auto Factory Split: TP [{tp_s}] | Gold [{g_s}] | EXP [{e_s}] "
+                f"(best of {split_res.tested_splits} unique layouts)\n"
+            )
         return f"  Auto Factory Split: Gold [{g_s}] | EXP [{e_s}] (best of {split_res.tested_splits} unique splits)\n"
 
     if args.scope == "tp_factory":
@@ -672,6 +715,7 @@ def main(argv: list[str] | None = None) -> int:
                     focus=args.focus,
                     drone_lmd_value=drone_val,
                     auto_factory_split=args.auto_factory_split,
+                    explore_lv2_tp_variants=args.explore_lv2_tp_variants,
                 ),
                 f,
                 indent=2,

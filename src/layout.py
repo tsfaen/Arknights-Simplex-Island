@@ -321,14 +321,87 @@ def enumerate_factory_splits(factory_levels: list[int]) -> list[tuple[list[int],
     return splits
 
 
+def enumerate_power_neutral_tp_variants(
+    config: dict[str, Any],
+) -> list[tuple[list[int], list[int]]]:
+    """Return Pareto-maximal (tp_levels, factory_levels) variants reachable by downgrading Lv.3 TPs to Lv.2.
+
+    Power Plants, Dormitories, and right-side rooms are never modified. Only strictly higher total
+    factory levels within the available Power budget (pre-existing surplus + freed TP Power) are added.
+    """
+    orig_tp, orig_gold, orig_exp = extract_layout_levels(config)
+    orig_tp_sorted = sorted(orig_tp, reverse=True)
+    orig_fac_sorted = sorted(orig_gold + orig_exp, reverse=True)
+    variants: list[tuple[list[int], list[int]]] = [(orig_tp_sorted, orig_fac_sorted)]
+    seen: set[tuple[tuple[int, ...], tuple[int, ...]]] = {
+        (tuple(orig_tp_sorted), tuple(orig_fac_sorted))
+    }
+
+    lv3_tp_count = sum(1 for lv in orig_tp_sorted if lv == 3)
+    if lv3_tp_count == 0 or not orig_fac_sorted:
+        return variants
+
+    base_surplus = (
+        max(0, int(validate_base_power(config)["power_surplus"]))
+        if config["facilities"].get("control_center")
+        else 0
+    )
+    tp_downgrade_gain = STANDARD_ROOM_ELECTRICITY[3] - STANDARD_ROOM_ELECTRICITY[2]
+    cost_1_to_2 = STANDARD_ROOM_ELECTRICITY[2] - STANDARD_ROOM_ELECTRICITY[1]
+    cost_2_to_3 = STANDARD_ROOM_ELECTRICITY[3] - STANDARD_ROOM_ELECTRICITY[2]
+    orig_fac_sum = sum(orig_fac_sorted)
+    lower_tp = [lv for lv in orig_tp_sorted if lv < 3]
+
+    for k in range(1, lv3_tp_count + 1):
+        cand_tp = sorted([2] * k + [3] * (lv3_tp_count - k) + lower_tp, reverse=True)
+        extra_budget = base_surplus + k * tp_downgrade_gain
+        found_facs: set[tuple[int, ...]] = set()
+        visited_states: set[tuple[int, tuple[int, ...], int]] = set()
+
+        def _dfs(idx: int, chosen: list[int], spent: int) -> None:
+            if idx == len(orig_fac_sorted):
+                if sum(chosen) <= orig_fac_sum:
+                    return
+                rem = extra_budget - spent
+                if (1 in chosen and rem >= cost_1_to_2) or (2 in chosen and rem >= cost_2_to_3):
+                    return
+                found_facs.add(tuple(sorted(chosen, reverse=True)))
+                return
+            state = (idx, tuple(sorted(chosen, reverse=True)), spent)
+            if state in visited_states:
+                return
+            visited_states.add(state)
+            cur_lv = orig_fac_sorted[idx]
+            for new_lv in range(cur_lv, 4):
+                inc = STANDARD_ROOM_ELECTRICITY[new_lv] - STANDARD_ROOM_ELECTRICITY[cur_lv]
+                if spent + inc <= extra_budget:
+                    chosen.append(new_lv)
+                    _dfs(idx + 1, chosen, spent + inc)
+                    chosen.pop()
+
+        _dfs(0, [], 0)
+        for fac_tup in sorted(found_facs, key=lambda t: (-sum(t), tuple(-x for x in t))):
+            key = (tuple(cand_tp), fac_tup)
+            if key not in seen:
+                seen.add(key)
+                variants.append((list(cand_tp), list(fac_tup)))
+
+    return variants
+
+
 def rebuild_config_with_factory_split(
     config: dict[str, Any],
     gold_levels: list[int],
     exp_levels: list[int],
+    tp_levels: list[int] | None = None,
 ) -> dict[str, Any]:
     """Rebuild config with a new (gold_levels, exp_levels) partition, preserving all other rooms and settings."""
     facs = config["facilities"]
-    tp_levels = [int(tp["level"]) for tp in facs.get("trading_posts", [])]
+    active_tp_levels = (
+        [int(lv) for lv in tp_levels]
+        if tp_levels is not None
+        else [int(tp["level"]) for tp in facs.get("trading_posts", [])]
+    )
     layout_name = config.get("layout_name")
     morale = dict(config.get("morale", {}))
     ignore_ext = config.get("ignore_external_facility_buffs", False)
@@ -343,7 +416,7 @@ def rebuild_config_with_factory_split(
         control_level = int(facs["control_center"]["level"])
         new_cfg = build_full_base_config(
             config,
-            tp_levels,
+            active_tp_levels,
             list(gold_levels),
             list(exp_levels),
             power_levels=power_levels,
@@ -358,7 +431,7 @@ def rebuild_config_with_factory_split(
     else:
         new_cfg = build_layout_config(
             config,
-            tp_levels,
+            active_tp_levels,
             list(gold_levels),
             list(exp_levels),
             layout_name=layout_name,
