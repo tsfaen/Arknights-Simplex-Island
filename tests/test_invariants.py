@@ -655,6 +655,37 @@ class FullBaseInvariantTests(unittest.TestCase):
         self.assertAlmostEqual(ev_cached.objective_per_hour, ev_uncached.objective_per_hour, places=4)
         self.assertLessEqual(calls_cached[0], calls_uncached[0])
 
+    def test_cyclic_parallel_matches_sequential_exactly(self) -> None:
+        import src.cyclic_optimizer as cyc
+        from src.layout import build_full_base_config
+
+        cfg_small = build_full_base_config(
+            self.cfg_243,
+            tp_levels=[2],
+            gold_levels=[2],
+            exp_levels=[2],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        names = [
+            "Jessica the Liberated", "Ascalon", "Mon3tr", "Raidian", "Heavyrain",
+            "Dobermann", "Scavenger", "Kestrel", "Amiya", "Civilight Eterna",
+            "Kroos the Keen Glint", "Goldenglow", "Greyy", "Lucilla", "Aciddrop",
+            "Ines", "Ch'en the Dawnstreak", "Saria", "Proviso", "Quartz",
+            "Exusiai", "Lemuen", "Closure", "Texas", "Lappland",
+            "Purestream", "Gravel", "Nasti", "Spot", "Haze",
+            "Vermeil", "Beanstalk", "Cuora", "Popukar", "Perfumer",
+            "Steward", "Vanilla", "Jessica", "Vigna", "Noir Corne",
+        ]
+        roster = [self.by_name[n] for n in names if n in self.by_name]
+
+        ev_seq = cyc.optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, max_regimes=4, max_workers=1)
+        ev_par = cyc.optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, max_regimes=4, max_workers=4)
+
+        self.assertTrue(ev_seq.steady_state_feasible)
+        self.assertTrue(ev_par.steady_state_feasible)
+        self.assertAlmostEqual(ev_par.objective_per_hour, ev_seq.objective_per_hour, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

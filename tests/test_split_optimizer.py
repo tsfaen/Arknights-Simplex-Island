@@ -294,7 +294,7 @@ class SplitOptimizerTests(unittest.TestCase):
         )
         self.assertEqual(res_screen.tested_splits, 12)
         self.assertIn(res_screen.full_solved_splits, (2, 3))
-        self.assertTrue(any("Screening split" in msg for msg in progress_msgs))
+        self.assertTrue(any("Screening" in msg for msg in progress_msgs))
         self.assertGreaterEqual(
             res_screen.evaluation.objective_per_hour, base_scr_ev.objective_per_hour - 1e-6
         )

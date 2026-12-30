@@ -9,7 +9,9 @@ plus the user's initial split so auto-split can never score worse than manual in
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+import os
 from typing import Any
 
 from src.cyclic_optimizer import optimize_cyclic_three_shifts
@@ -315,6 +317,7 @@ def optimize_with_auto_factory_split(
     value_drones: bool = True,
     max_full_solves: int | None = None,
     progress_cb: Callable[[str], None] | None = None,
+    max_workers: int | None = None,
 ) -> AutoSplitResult:
     """Find the optimal Gold/EXP partition of configured Factory levels for the active objective."""
     _tp_lvs, init_gold, init_exp = extract_layout_levels(config)
@@ -324,6 +327,12 @@ def optimize_with_auto_factory_split(
 
     limit = max_full_solves if max_full_solves is not None else (6 if scope == "tp_factory" else 3)
     limit = max(1, int(limit))
+    avail_cores = max(1, (os.cpu_count() or 1) - 1)
+    total_workers = (
+        max(1, int(max_workers))
+        if max_workers is not None
+        else max(1, min(12, avail_cores))
+    )
     shared_eval_cache: dict[tuple[Any, ...], Any] = {}
 
     if len(splits) <= limit:
@@ -336,54 +345,92 @@ def optimize_with_auto_factory_split(
                 progress_cb("Preparing regimes to screen Factory splits...")
             screen_regimes = _select_screen_regimes(generate_stage2_regimes(owned_ops, config))
 
-        scored_splits: list[tuple[float, int, tuple[list[int], list[int]]]] = []
-        for idx, (g_lvs, e_lvs) in enumerate(splits, start=1):
-            ckey = _split_key(g_lvs, e_lvs)
-            if progress_cb is not None:
-                progress_cb(f"Screening split {idx}/{len(splits)}: {_format_split(ckey)}...")
-            cand_cfg = rebuild_config_with_factory_split(config, g_lvs, e_lvs)
-            if scope == "tp_factory":
-                sc = _screen_split_tp_factory(owned_ops, cand_cfg, focus=focus)
-            else:
-                d_val = (
-                    compute_drone_value(cand_cfg, focus=focus)
-                    if value_drones
-                    else 0.0
-                )
-                sc = _screen_split_full_base(
-                    owned_ops,
-                    cand_cfg,
-                    screen_regimes,
-                    shift_hours=screen_shift_hours,
-                    focus=focus,
-                    drone_val=d_val,
-                    eval_cache=shared_eval_cache,
-                )
-            scored_splits.append((sc, 1 if ckey == init_key else 0, (g_lvs, e_lvs)))
+        scored_splits: list[tuple[float, int, int, tuple[list[int], list[int]]]] = []
+        if total_workers > 1 and len(splits) > 1:
+            cache_seed = dict(shared_eval_cache)
 
-        scored_splits.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        finalists = [item[2] for item in scored_splits[:limit]]
+            def _screen_one(
+                idx: int, g_lvs: list[int], e_lvs: list[int]
+            ) -> tuple[int, float, tuple[tuple[int, ...], tuple[int, ...]], tuple[list[int], list[int]], dict[tuple[Any, ...], Any]]:
+                ckey = _split_key(g_lvs, e_lvs)
+                cand_cfg = rebuild_config_with_factory_split(config, g_lvs, e_lvs)
+                local_cache = dict(cache_seed)
+                if scope == "tp_factory":
+                    sc = _screen_split_tp_factory(owned_ops, cand_cfg, focus=focus)
+                else:
+                    d_val = compute_drone_value(cand_cfg, focus=focus) if value_drones else 0.0
+                    sc = _screen_split_full_base(
+                        owned_ops,
+                        cand_cfg,
+                        screen_regimes,
+                        shift_hours=screen_shift_hours,
+                        focus=focus,
+                        drone_val=d_val,
+                        eval_cache=local_cache,
+                    )
+                return idx, sc, ckey, (g_lvs, e_lvs), local_cache
+
+            scr_workers = min(total_workers, len(splits))
+            if progress_cb is not None:
+                progress_cb(f"Screening {len(splits)} Factory splits in parallel...")
+            with ThreadPoolExecutor(max_workers=scr_workers) as ex:
+                futs = [ex.submit(_screen_one, idx, g_lvs, e_lvs) for idx, (g_lvs, e_lvs) in enumerate(splits)]
+                done = 0
+                for fut in as_completed(futs):
+                    idx, sc, ckey, sp_pair, local_cache = fut.result()
+                    shared_eval_cache.update(local_cache)
+                    scored_splits.append((sc, 1 if ckey == init_key else 0, -idx, sp_pair))
+                    done += 1
+                    if progress_cb is not None:
+                        progress_cb(f"Screening Factory splits ({done}/{len(splits)} complete)...")
+        else:
+            for idx, (g_lvs, e_lvs) in enumerate(splits):
+                ckey = _split_key(g_lvs, e_lvs)
+                if progress_cb is not None:
+                    progress_cb(f"Screening split {idx + 1}/{len(splits)}: {_format_split(ckey)}...")
+                cand_cfg = rebuild_config_with_factory_split(config, g_lvs, e_lvs)
+                if scope == "tp_factory":
+                    sc = _screen_split_tp_factory(owned_ops, cand_cfg, focus=focus)
+                else:
+                    d_val = compute_drone_value(cand_cfg, focus=focus) if value_drones else 0.0
+                    sc = _screen_split_full_base(
+                        owned_ops,
+                        cand_cfg,
+                        screen_regimes,
+                        shift_hours=screen_shift_hours,
+                        focus=focus,
+                        drone_val=d_val,
+                        eval_cache=shared_eval_cache,
+                    )
+                scored_splits.append((sc, 1 if ckey == init_key else 0, -idx, (g_lvs, e_lvs)))
+
+        scored_splits.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        finalists = [item[3] for item in scored_splits[:limit]]
         finalist_keys = {_split_key(g, e) for g, e in finalists}
         if init_key not in finalist_keys:
             finalists.append((list(init_key[0]), list(init_key[1])))
 
-    best_rank: tuple[int, float, int] | None = None
-    best_ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation | None = None
-    best_cfg: dict[str, Any] = config
-    best_drone_val = 0.0
-    best_key = init_key
+    fin_workers = min(len(finalists), total_workers)
+    inner_workers = max(1, total_workers // fin_workers)
+    eval_cache_seed = dict(shared_eval_cache)
 
-    for idx, (g_lvs, e_lvs) in enumerate(finalists, start=1):
+    def _solve_finalist(
+        idx: int, g_lvs: list[int], e_lvs: list[int]
+    ) -> tuple[
+        int,
+        tuple[tuple[int, ...], tuple[int, ...]],
+        dict[str, Any],
+        float,
+        TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation,
+    ]:
         ckey = _split_key(g_lvs, e_lvs)
-        if progress_cb is not None:
-            progress_cb(f"Solving finalist {idx}/{len(finalists)}: {_format_split(ckey)}...")
         cand_cfg = rebuild_config_with_factory_split(config, g_lvs, e_lvs)
         drone_val = (
             compute_drone_value(cand_cfg, focus=focus)
             if (scope == "full_base" and value_drones)
             else 0.0
         )
-
+        local_cache = dict(eval_cache_seed)
         ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation
         if scope == "tp_factory":
             ev = optimize_two_shifts(owned_ops, cand_cfg, mode=mode, focus=focus)
@@ -394,7 +441,7 @@ def optimize_with_auto_factory_split(
                 mode=mode,
                 focus=focus,
                 drone_lmd_value=drone_val,
-                eval_cache=shared_eval_cache,
+                eval_cache=local_cache,
             )
         else:
             shift_hours = 12.0 if schedule == "3x12h" else 8.0
@@ -404,9 +451,46 @@ def optimize_with_auto_factory_split(
                 shift_hours=shift_hours,
                 focus=focus,
                 drone_lmd_value=drone_val,
-                eval_cache=shared_eval_cache,
+                eval_cache=local_cache,
+                max_workers=inner_workers,
             )
+        return idx, ckey, cand_cfg, drone_val, ev
 
+    solved_finalists: list[
+        tuple[
+            int,
+            tuple[tuple[int, ...], tuple[int, ...]],
+            dict[str, Any],
+            float,
+            TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation,
+        ]
+    ] = []
+    if fin_workers > 1:
+        if progress_cb is not None:
+            progress_cb(f"Solving {len(finalists)} finalists in parallel...")
+        with ThreadPoolExecutor(max_workers=fin_workers) as ex:
+            futs = [ex.submit(_solve_finalist, idx, g_lvs, e_lvs) for idx, (g_lvs, e_lvs) in enumerate(finalists)]
+            done = 0
+            for fut in as_completed(futs):
+                solved_finalists.append(fut.result())
+                done += 1
+                if progress_cb is not None:
+                    progress_cb(f"Solving finalists in parallel ({done}/{len(finalists)} complete)...")
+        solved_finalists.sort(key=lambda item: item[0])
+    else:
+        for idx, (g_lvs, e_lvs) in enumerate(finalists):
+            ckey = _split_key(g_lvs, e_lvs)
+            if progress_cb is not None:
+                progress_cb(f"Solving finalist {idx + 1}/{len(finalists)}: {_format_split(ckey)}...")
+            solved_finalists.append(_solve_finalist(idx, g_lvs, e_lvs))
+
+    best_rank: tuple[int, float, int] | None = None
+    best_ev: TwoShiftEvaluation | FullTwoShiftEvaluation | FullCyclicEvaluation | None = None
+    best_cfg: dict[str, Any] = config
+    best_drone_val = 0.0
+    best_key = init_key
+
+    for _idx, ckey, cand_cfg, drone_val, ev in solved_finalists:
         feasible = (
             ev.fully_sustainable
             if isinstance(ev, FullTwoShiftEvaluation)
