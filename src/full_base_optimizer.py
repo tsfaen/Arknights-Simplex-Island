@@ -4399,6 +4399,7 @@ def optimize_two_shifts_stage2(
     drone_lmd_value: float = 0.0,
     allow_immortal_cc_reuse: bool = True,
     max_regimes: int | None = None,
+    eval_cache: dict[tuple[Any, ...], TeamCandidate] | None = None,
 ) -> FullTwoShiftEvaluation:
     """Jointly optimize two rotating shifts across CC, Power, Office, Reception, Dorms, TP, and Factories."""
     if mode not in ("cycle_avg", "greedy_shift_a"):
@@ -4426,7 +4427,8 @@ def optimize_two_shifts_stage2(
     t_b = max_morale / dorm_rec
 
     # Phase 1: score all distinct full-base CC+Power archetypes via 24h MILP and shortlist top 4 (+ immortal R6)
-    eval_cache: dict[tuple[Any, ...], TeamCandidate] = {}
+    if eval_cache is None:
+        eval_cache = {}
     regimes_a = generate_stage2_regimes(owned_ops, effective_config, max_regimes=max_regimes)
     scored_regimes: list[tuple[float, CCPowerRegime]] = []
     for reg in regimes_a:

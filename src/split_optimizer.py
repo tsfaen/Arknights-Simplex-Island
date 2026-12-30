@@ -176,6 +176,7 @@ def _screen_split_full_base(
     shift_hours: float,
     focus: str,
     drone_val: float,
+    eval_cache: dict[tuple[Any, ...], Any] | None = None,
 ) -> float:
     effective_config = apply_focus_weights(cand_cfg, focus)
     partner_reqs = collect_roster_partner_requirements(owned_ops)
@@ -187,7 +188,8 @@ def _screen_split_full_base(
         return 0.0
 
     best_score = -1e18
-    eval_cache: dict[tuple[Any, ...], Any] = {}
+    if eval_cache is None:
+        eval_cache = {}
     for reg in screen_regimes:
         teams_by_tpl = {
             tpl.key: generate_room_teams_full(
@@ -322,6 +324,7 @@ def optimize_with_auto_factory_split(
 
     limit = max_full_solves if max_full_solves is not None else (6 if scope == "tp_factory" else 3)
     limit = max(1, int(limit))
+    shared_eval_cache: dict[tuple[Any, ...], Any] = {}
 
     if len(splits) <= limit:
         finalists = list(splits)
@@ -354,6 +357,7 @@ def optimize_with_auto_factory_split(
                     shift_hours=screen_shift_hours,
                     focus=focus,
                     drone_val=d_val,
+                    eval_cache=shared_eval_cache,
                 )
             scored_splits.append((sc, 1 if ckey == init_key else 0, (g_lvs, e_lvs)))
 
@@ -390,6 +394,7 @@ def optimize_with_auto_factory_split(
                 mode=mode,
                 focus=focus,
                 drone_lmd_value=drone_val,
+                eval_cache=shared_eval_cache,
             )
         else:
             shift_hours = 12.0 if schedule == "3x12h" else 8.0
@@ -399,6 +404,7 @@ def optimize_with_auto_factory_split(
                 shift_hours=shift_hours,
                 focus=focus,
                 drone_lmd_value=drone_val,
+                eval_cache=shared_eval_cache,
             )
 
         feasible = (

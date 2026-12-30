@@ -602,6 +602,59 @@ class FullBaseInvariantTests(unittest.TestCase):
                     self.assertEqual(u.exp_per_hour, c.exp_per_hour)
                     self.assertEqual(u.max_drain, c.max_drain)
 
+    def test_cyclic_milp_dedup_cache_is_exact(self) -> None:
+        from unittest.mock import patch
+        import src.cyclic_optimizer as cyc
+        from src.layout import build_full_base_config
+
+        cfg_small = build_full_base_config(
+            self.cfg_243,
+            tp_levels=[2],
+            gold_levels=[2],
+            exp_levels=[2],
+            power_levels=[3],
+            dorm_levels=[1, 1, 1, 1],
+        )
+        names = [
+            "Jessica the Liberated", "Ascalon", "Mon3tr", "Raidian", "Heavyrain",
+            "Dobermann", "Scavenger", "Kestrel", "Amiya", "Civilight Eterna",
+            "Kroos the Keen Glint", "Goldenglow", "Greyy", "Lucilla", "Aciddrop",
+            "Ines", "Ch'en the Dawnstreak", "Saria", "Proviso", "Quartz",
+            "Exusiai", "Lemuen", "Closure", "Texas", "Lappland",
+            "Purestream", "Gravel", "Nasti", "Spot", "Haze",
+            "Vermeil", "Beanstalk", "Cuora", "Popukar", "Perfumer",
+            "Steward", "Vanilla", "Jessica", "Vigna", "Noir Corne",
+        ]
+        roster = [self.by_name[n] for n in names if n in self.by_name]
+
+        calls_cached = [0]
+        orig_solve = cyc._solve_cyclic_milp_model
+
+        def _counting_solve(*args, **kwargs):
+            calls_cached[0] += 1
+            return orig_solve(*args, **kwargs)
+
+        with patch.object(cyc, "_solve_cyclic_milp_model", side_effect=_counting_solve):
+            ev_cached = cyc.optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, max_regimes=4)
+
+        self.assertTrue(ev_cached.steady_state_feasible)
+        self.assertLessEqual(ev_cached.max_dorm_used, ev_cached.dorm_capacity)
+
+        # Verify against uncached MILP calls by forcing cache miss via monkeypatched key helper
+        calls_uncached = [0]
+        orig_key = cyc._build_cyclic_milp_cache_key
+
+        def _unique_key(*args, **kwargs):
+            key, perm, shared, pure = orig_key(*args, **kwargs)
+            calls_uncached[0] += 1
+            return (calls_uncached[0], key), perm, shared, pure
+
+        with patch.object(cyc, "_build_cyclic_milp_cache_key", side_effect=_unique_key):
+            ev_uncached = cyc.optimize_cyclic_three_shifts(roster, cfg_small, shift_hours=12.0, max_regimes=4)
+
+        self.assertAlmostEqual(ev_cached.objective_per_hour, ev_uncached.objective_per_hour, places=4)
+        self.assertLessEqual(calls_cached[0], calls_uncached[0])
+
 
 if __name__ == "__main__":
     unittest.main()
