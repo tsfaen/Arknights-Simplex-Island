@@ -1698,6 +1698,32 @@ def _solve_cyclic_milp_model(
                     exp_terms.append((sw * tc.exp_per_hour) * v)
 
         reg_t_cur = regimes_by_t[t] if (regimes_by_t is not None and t < len(regimes_by_t)) else None
+        extra_drone_terms: list[Any] = []
+        if reg_t_cur is not None:
+            n_fp = len(free_power_slots_by_t[t]) if (free_power_slots_by_t and t < len(free_power_slots_by_t)) else 0
+            _, sf_gp, sf_gl, _, sf_exp, sf_sec = _add_support_faction_terms(
+                solver=solver,
+                shift_tag=f"c{t}",
+                rvars=rvars,
+                tpl_by_key=tpl_by_key,
+                pwr_vars=pwr_vars_by_t[t],
+                off_vars=off_vars_by_t[t],
+                rec_vars=rec_vars_by_t[t],
+                reg_t=reg_t_cur,
+                config=config,
+                shift_hours=shift_hours,
+                sw=sw,
+                n_free_power_slots=n_fp,
+                w_drone=w_drone,
+                cap_window_hours=shift_hours,
+                gold_acc=gold_acc,
+                extra_drone_rate_terms=extra_drone_terms if drone_lmd_value > 0.0 else None,
+            )
+            gold_prod_terms.extend(sf_gp)
+            gold_lmd_eq_terms.extend(sf_gl)
+            exp_terms.extend(sf_exp)
+            sec_terms.extend(sf_sec)
+
         if drone_lmd_value > 0.0 and reg_t_cur is not None:
             _, dgp_t, _, de_t, dv_t = _add_milp_drone_valuation_terms(
                 solver,
@@ -1710,6 +1736,8 @@ def _solve_cyclic_milp_model(
                 sw,
                 drone_lmd_value,
                 gold_acc=gold_acc,
+                extra_drone_rate_terms=extra_drone_terms,
+                extra_drone_rate_ub=1.5 * len(extra_drone_terms) if extra_drone_terms else 0.0,
             )
             gold_prod_terms.extend(dgp_t)
             exp_terms.extend(de_t)
@@ -1730,11 +1758,7 @@ def _solve_cyclic_milp_model(
         for rc, vr in rec_vars_by_t[t]:
             for op in rc.ops:
                 extra_st_vars.setdefault(op.name, []).append(vr)
-        locked_st = (
-            _collect_locked_stationed_names(regimes_by_t[t])
-            if (regimes_by_t is not None and t < len(regimes_by_t))
-            else frozenset()
-        )
+        locked_st = _collect_locked_stationed_names(reg_t_cur) if reg_t_cur is not None else frozenset()
 
         _, _, x_exp = _add_shift_cross_room_terms(
             solver,
@@ -1754,30 +1778,6 @@ def _solve_cyclic_milp_model(
         gold_prod_terms.extend(s2_gp)
         gold_lmd_eq_terms.extend(s2_gl)
         exp_terms.extend(s2_exp)
-
-        if regimes_by_t is not None and t < len(regimes_by_t):
-            n_fp = len(free_power_slots_by_t[t]) if (free_power_slots_by_t and t < len(free_power_slots_by_t)) else 0
-            _, sf_gp, sf_gl, _, sf_exp, sf_sec = _add_support_faction_terms(
-                solver=solver,
-                shift_tag=f"c{t}",
-                rvars=rvars,
-                tpl_by_key=tpl_by_key,
-                pwr_vars=pwr_vars_by_t[t],
-                off_vars=off_vars_by_t[t],
-                rec_vars=rec_vars_by_t[t],
-                reg_t=regimes_by_t[t],
-                config=config,
-                shift_hours=shift_hours,
-                sw=sw,
-                n_free_power_slots=n_fp,
-                w_drone=w_drone,
-                cap_window_hours=shift_hours,
-                gold_acc=gold_acc,
-            )
-            gold_prod_terms.extend(sf_gp)
-            gold_lmd_eq_terms.extend(sf_gl)
-            exp_terms.extend(sf_exp)
-            sec_terms.extend(sf_sec)
 
     g_prod_expr = solver.Sum(gold_prod_terms) if gold_prod_terms else 0.0
     g_lmd_eq_expr = solver.Sum(gold_lmd_eq_terms) if gold_lmd_eq_terms else 0.0

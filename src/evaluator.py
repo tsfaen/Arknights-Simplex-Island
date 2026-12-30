@@ -2827,123 +2827,114 @@ def evaluate_optimal_drone_allocation(
             return total_bonus, next(iter(unique_tgts))
         return total_bonus, "; ".join(f"{lbl}: {tgt}" for lbl, tgt in per_shift_targets)
 
-    # Balanced Gold mode: piecewise priority-order allocation across Gold deficit, Gold surplus, and self-funded Gold+TP
+    # Balanced Gold mode: exact cross-shift priority-order GLOP LP
     base_streams = extract_tp_streams(shifts, shift_weights, config)
     base_g_prod = sum(wt * sh.gold_produced_per_hour for sh, wt in zip(shifts, shift_weights))
     base_g_cons = sum(wt * sh.gold_consumed_per_hour for sh, wt in zip(shifts, shift_weights))
     base_exp = sum(wt * sh.exp_per_hour for sh, wt in zip(shifts, shift_weights))
     base_obj = score_balanced_gold_objective(base_streams, base_g_prod, base_exp, config)
 
-    cur_streams = list(base_streams)
-    cur_gp, cur_gc, cur_exp = base_g_prod, base_g_cons, base_exp
-    rem_d = [wt * sh.drone_rate_per_hour for sh, wt in zip(shifts, shift_weights)]
-    total_drones = sum(rem_d)
+    d_budget = [wt * sh.drone_rate_per_hour for sh, wt in zip(shifts, shift_weights)]
+    total_drones = sum(d_budget)
     if total_drones <= 1e-12:
         return 0.0, ""
 
-    best_tp_by_t: list[tuple[float, float, str]] = []
-    for sh in shifts:
-        best_tp = (0.0, 0.0, "")
-        best_score = -1e18
+    from ortools.linear_solver import pywraplp
+
+    solver = pywraplp.Solver.CreateSolver("GLOP") or pywraplp.Solver.CreateSolver("SCIP")
+    if solver is None:
+        raise RuntimeError("No OR-Tools LP solver backend (GLOP, SCIP) is available.")
+
+    d_gold_vars: list[Any] = []
+    d_exp_vars: list[Any] = []
+    d_tp_entries: list[tuple[Any, float, float, str]] = []
+    for t, (sh, budget) in enumerate(zip(shifts, d_budget)):
+        if budget <= 1e-12:
+            continue
+        shift_alloc: list[Any] = []
+        if has_gold_fac:
+            dg = solver.NumVar(0.0, budget, f"dg_{t}")
+            d_gold_vars.append(dg)
+            shift_alloc.append(dg)
+        if best_exp_fac is not None:
+            de = solver.NumVar(0.0, budget, f"de_{t}")
+            d_exp_vars.append(de)
+            shift_alloc.append(de)
         for tp in tp_list:
             tid = tp["id"]
             if tid in sh.rooms:
                 r = sh.rooms[tid]
-                if r.drone_lmd_per_drone > 0.0:
-                    sc = r.drone_lmd_per_drone - 0.05 * lmd_per_gold * r.drone_gold_per_drone
-                    if sc > best_score:
-                        best_score = sc
-                        best_tp = (r.drone_lmd_per_drone, r.drone_gold_per_drone, tp_name_by_id[tid])
-        best_tp_by_t.append(best_tp)
+                if r.drone_lmd_per_drone > 1e-9:
+                    dtp = solver.NumVar(0.0, budget, f"dtp_{t}_{tid}")
+                    d_tp_entries.append((dtp, r.drone_lmd_per_drone, r.drone_gold_per_drone, tp_name_by_id[tid]))
+                    shift_alloc.append(dtp)
+        if shift_alloc:
+            solver.Add(solver.Sum(shift_alloc) <= budget)
 
-    alloc_gold = 0.0
-    alloc_exp = 0.0
+    g_prod_expr = base_g_prod + (gold_pd * solver.Sum(d_gold_vars) if d_gold_vars else 0.0)
+    g_cons_expr = base_g_cons + (
+        solver.Sum([g_pd * v for v, _, g_pd, _ in d_tp_entries]) if d_tp_entries else 0.0
+    )
+    gold_sold = solver.NumVar(0.0, solver.infinity(), "gold_sold")
+    solver.Add(gold_sold <= g_prod_expr)
+    solver.Add(gold_sold <= g_cons_expr)
+
+    base_free_lmd = sum(lmd for lmd, g in base_streams if g <= 1e-12)
+    base_total_lmd = sum(lmd for lmd, _ in base_streams)
+    total_lmd_expr = base_total_lmd + (
+        solver.Sum([l_pd * v for v, l_pd, _, _ in d_tp_entries]) if d_tp_entries else 0.0
+    )
+
+    prem_gold_terms: list[Any] = []
+    prem_lmd_terms: list[Any] = []
+    for idx, (lmd, g) in enumerate(base_streams):
+        if g > 1e-12 and (lmd - lmd_per_gold * g) > 1e-9:
+            u = solver.NumVar(0.0, 1.0, f"ub_{idx}")
+            prem_gold_terms.append(g * u)
+            prem_lmd_terms.append((lmd - lmd_per_gold * g) * u)
+    for idx, (v, l_pd, g_pd, _nm) in enumerate(d_tp_entries):
+        if g_pd > 1e-12 and (l_pd - lmd_per_gold * g_pd) > 1e-9:
+            u = solver.NumVar(0.0, v.ub(), f"ud_{idx}")
+            solver.Add(u <= v)
+            prem_gold_terms.append(g_pd * u)
+            prem_lmd_terms.append((l_pd - lmd_per_gold * g_pd) * u)
+    if prem_gold_terms:
+        solver.Add(solver.Sum(prem_gold_terms) <= gold_sold)
+
+    eff_lmd_expr = (
+        base_free_lmd
+        + lmd_per_gold * gold_sold
+        + (solver.Sum(prem_lmd_terms) if prem_lmd_terms else 0.0)
+    )
+    surplus_gold_expr = g_prod_expr - gold_sold
+    exp_expr = base_exp + (exp_pd * solver.Sum(d_exp_vars) if d_exp_vars else 0.0)
+    solver.Maximize(
+        w_gold
+        * (
+            (1.0 - EXCESS_TP_LMD_TIEBREAK) * eff_lmd_expr
+            + EXCESS_TP_LMD_TIEBREAK * total_lmd_expr
+            + 0.05 * lmd_per_gold * surplus_gold_expr
+        )
+        + w_exp * exp_expr
+    )
+
+    status = solver.Solve()
+    if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
+        return 0.0, ""
+
+    alloc_gold = sum(v.solution_value() for v in d_gold_vars)
+    alloc_exp = sum(v.solution_value() for v in d_exp_vars)
     alloc_tp_by_name: dict[str, float] = {}
-    exp_marginal = w_exp * exp_pd
+    final_streams = list(base_streams)
+    for v, l_pd, g_pd, tp_nm in d_tp_entries:
+        val = v.solution_value()
+        if val > 1e-9:
+            alloc_tp_by_name[tp_nm] = alloc_tp_by_name.get(tp_nm, 0.0) + val
+            final_streams.append((val * l_pd, val * g_pd))
 
-    # Phase 1: cover unfulfilled Gold-consuming TP streams in descending LMD/bar priority order
-    if cur_gp < cur_gc - 1e-9 and has_gold_fac and cur_gc > 1e-9:
-        gold_streams = sorted(
-            ((lmd / g, g) for lmd, g in base_streams if g > 1e-12),
-            key=lambda x: -x[0],
-        )
-        unfulfilled_segs: list[tuple[float, float]] = []
-        skip_g = cur_gp
-        for ratio, g_req in gold_streams:
-            if skip_g >= g_req - 1e-12:
-                skip_g -= g_req
-                continue
-            rem_seg = g_req - skip_g
-            skip_g = 0.0
-            if rem_seg > 1e-12:
-                unfulfilled_segs.append((ratio, rem_seg))
-        for seg_ratio, seg_gold in unfulfilled_segs:
-            gold_marginal = w_gold * (1.0 - EXCESS_TP_LMD_TIEBREAK) * seg_ratio * gold_pd
-            if gold_marginal < exp_marginal - 1e-9:
-                break
-            needed = seg_gold / gold_pd
-            for t in sorted(range(len(shifts)), key=lambda i: best_tp_by_t[i][0]):
-                if needed <= 1e-9:
-                    break
-                used = min(rem_d[t], needed)
-                if used > 0:
-                    rem_d[t] -= used
-                    needed -= used
-                    cur_gp += used * gold_pd
-                    alloc_gold += used
-
-    # Phase 2: consume existing Gold surplus using shifts with highest net TP drone yield first
-    if cur_gp > cur_gc + 1e-9:
-        for t in sorted(
-            range(len(shifts)),
-            key=lambda i: -(best_tp_by_t[i][0] - 0.05 * lmd_per_gold * best_tp_by_t[i][1]),
-        ):
-            lmd_pd, g_pd_tp, tp_nm = best_tp_by_t[t]
-            if g_pd_tp <= 1e-9 or rem_d[t] <= 1e-9 or cur_gp <= cur_gc + 1e-9:
-                continue
-            marginal = w_gold * (lmd_pd - 0.05 * lmd_per_gold * g_pd_tp)
-            if marginal >= exp_marginal - 1e-9:
-                used = min(rem_d[t], (cur_gp - cur_gc) / g_pd_tp)
-                rem_d[t] -= used
-                cur_streams.append((used * lmd_pd, used * g_pd_tp))
-                cur_gc += used * g_pd_tp
-                alloc_tp_by_name[tp_nm] = alloc_tp_by_name.get(tp_nm, 0.0) + used
-
-    # Phase 3: remaining drones go to self-funded Gold+TP co-allocation, EXP Factory, or surplus Gold
-    surplus_marginal = (w_gold * 0.05 * lmd_per_gold * gold_pd) if has_gold_fac else 0.0
-    for t in sorted(
-        range(len(shifts)),
-        key=lambda i: -(
-            (w_gold * best_tp_by_t[i][0] / (1.0 + best_tp_by_t[i][1] / gold_pd))
-            if (has_gold_fac and best_tp_by_t[i][1] > 1e-9)
-            else 0.0
-        ),
-    ):
-        if rem_d[t] <= 1e-9:
-            continue
-        lmd_pd, g_pd_tp, tp_nm = best_tp_by_t[t]
-        co_val = (
-            (w_gold * lmd_pd / (1.0 + g_pd_tp / gold_pd))
-            if (has_gold_fac and g_pd_tp > 1e-9)
-            else 0.0
-        )
-        if co_val > max(exp_marginal, surplus_marginal) + 1e-9:
-            d_tp = rem_d[t] / (1.0 + g_pd_tp / gold_pd)
-            d_g = rem_d[t] - d_tp
-            cur_streams.append((d_tp * lmd_pd, d_tp * g_pd_tp))
-            cur_gc += d_tp * g_pd_tp
-            cur_gp += d_g * gold_pd
-            alloc_gold += d_g
-            alloc_tp_by_name[tp_nm] = alloc_tp_by_name.get(tp_nm, 0.0) + d_tp
-        elif exp_marginal >= surplus_marginal and best_exp_fac is not None:
-            cur_exp += rem_d[t] * exp_pd
-            alloc_exp += rem_d[t]
-        elif has_gold_fac:
-            cur_gp += rem_d[t] * gold_pd
-            alloc_gold += rem_d[t]
-        rem_d[t] = 0.0
-
-    bonus = max(0.0, score_balanced_gold_objective(cur_streams, cur_gp, cur_exp, config) - base_obj)
+    final_gp = base_g_prod + gold_pd * alloc_gold
+    final_exp = base_exp + exp_pd * alloc_exp
+    bonus = max(0.0, score_balanced_gold_objective(final_streams, final_gp, final_exp, config) - base_obj)
     parts: list[tuple[float, str]] = []
     if alloc_gold / total_drones > 0.01:
         parts.append((alloc_gold, f"Gold Factory ({100.0 * alloc_gold / total_drones:.0f}%)"))

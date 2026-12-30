@@ -1892,6 +1892,8 @@ def _add_milp_drone_valuation_terms(
     sw: float,
     drone_lmd_value: float,
     gold_acc: BalancedGoldAccumulator | None = None,
+    extra_drone_rate_terms: list[Any] | None = None,
+    extra_drone_rate_ub: float = 0.0,
 ) -> tuple[list[Any], list[Any], list[Any], list[Any], list[Any]]:
     """Couple Power Plant drone output to actual staffed TP/Factory drone yields inside MILP."""
     lmd_terms: list[Any] = []
@@ -1919,12 +1921,19 @@ def _add_milp_drone_valuation_terms(
         if exp_facs
         else 0.0
     )
-    tp_list = facs.get("trading_posts", [])
 
-    d_expr = reg_t.drone_rate_per_hour + (
-        solver.Sum([pc.drone_delta * vp for pc, vp in pwr_vars]) if pwr_vars else 0.0
+    d_expr = (
+        reg_t.drone_rate_per_hour
+        + (solver.Sum([pc.drone_delta * vp for pc, vp in pwr_vars]) if pwr_vars else 0.0)
+        + (solver.Sum(extra_drone_rate_terms) if extra_drone_rate_terms else 0.0)
     )
-    d_max = max(reg_t.drone_rate_per_hour + 50.0, 10.0 * len(power_list) * 1.6)
+    n_free_pp = sum(1 for p in power_list if not reg_t.power_assignments.get(p["id"]))
+    max_free_pwr = (
+        sum(sorted((pc.drone_delta for pc, _ in pwr_vars), reverse=True)[:n_free_pp])
+        if (pwr_vars and n_free_pp > 0)
+        else 0.0
+    )
+    d_max = max(1.0, reg_t.drone_rate_per_hour + max_free_pwr + max(0.0, extra_drone_rate_ub))
 
     if not uses_balanced_gold(config):
         base_cands: list[float] = []
@@ -1932,16 +1941,9 @@ def _add_milp_drone_valuation_terms(
             base_cands.append(w_gold * gold_pd * lmd_per_gold)
         if exp_facs:
             base_cands.append(w_exp * exp_pd)
-        for tp in tp_list:
-            tp_cfg = econ["trading_post_base"][str(int(tp["level"]))]
-            probs = tp_cfg["order_probs"]
-            hrs = tp_cfg["base_hours"]
-            e_lmd = sum(float(p) * int(b) * lmd_per_gold for b, p in probs.items())
-            e_hr = sum(float(p) * float(hrs[b]) for b, p in probs.items())
-            if e_hr > 0:
-                base_cands.append(w_tr * 0.05 * (e_lmd / e_hr))
         v_base = max(base_cands, default=0.0)
-        drone_val_terms.append((sw * v_base) * d_expr)
+        if v_base > 0.0:
+            drone_val_terms.append((sw * v_base) * d_expr)
 
         tiers: dict[float, list[Any]] = {}
         for k, pairs in rvars.items():
@@ -1966,7 +1968,7 @@ def _add_milp_drone_valuation_terms(
             solver.Add(solver.Sum(d_tiers) <= d_expr)
         return lmd_terms, gold_prod_terms, gold_cons_terms, exp_terms, drone_val_terms
 
-    # Balanced Gold mode: route shift drones across Gold Fac, EXP Fac, vanilla TP, and boosted TP tiers
+    # Balanced Gold mode: route shift drones strictly to actual staffed Factory & TP drone tiers
     alloc_vars: list[Any] = []
     if has_gold_fac:
         d_gold = solver.NumVar(0.0, d_max, f"{shift_tag}_dr_bg")
@@ -1977,27 +1979,6 @@ def _add_milp_drone_valuation_terms(
         alloc_vars.append(d_exp)
         exp_terms.append((sw * exp_pd) * d_exp)
 
-    best_van_lmd_pd = 0.0
-    best_van_gold_pd = 0.0
-    for tp in tp_list:
-        tp_cfg = econ["trading_post_base"][str(int(tp["level"]))]
-        probs = tp_cfg["order_probs"]
-        hrs = tp_cfg["base_hours"]
-        e_lmd = sum(float(p) * int(b) * lmd_per_gold for b, p in probs.items())
-        e_gold = sum(float(p) * int(b) for b, p in probs.items())
-        e_hr = sum(float(p) * float(hrs[b]) for b, p in probs.items())
-        if e_hr > 0 and 0.05 * (e_lmd / e_hr) > best_van_lmd_pd:
-            best_van_lmd_pd = 0.05 * (e_lmd / e_hr)
-            best_van_gold_pd = 0.05 * (e_gold / e_hr)
-    if tp_list and best_van_lmd_pd > 0.0:
-        d_tp_base = solver.NumVar(0.0, d_max, f"{shift_tag}_dr_btp0")
-        alloc_vars.append(d_tp_base)
-        if gold_acc is not None:
-            gold_acc.add_stream(d_tp_base, sw * best_van_lmd_pd, sw * best_van_gold_pd)
-        else:
-            lmd_terms.append((sw * best_van_lmd_pd) * d_tp_base)
-            gold_cons_terms.append((sw * best_van_gold_pd) * d_tp_base)
-
     tp_tiers: dict[tuple[float, float], list[Any]] = {}
     for k, pairs in rvars.items():
         if tpl_by_key[k].representative["room_type"] != "TRADING":
@@ -2005,7 +1986,7 @@ def _add_milp_drone_valuation_terms(
         for tc, x in pairs:
             lq = round(tc.drone_lmd_per_drone, 2)
             gq = round(tc.drone_gold_per_drone, 4)
-            if lq > best_van_lmd_pd + 0.01:
+            if lq > 1e-6:
                 tp_tiers.setdefault((lq, gq), []).append(x)
     for t_idx, ((lq, gq), t_vars) in enumerate(sorted(tp_tiers.items(), reverse=True)):
         d_t = solver.NumVar(0.0, d_max, f"{shift_tag}_dr_btp_{t_idx}")
@@ -3194,6 +3175,7 @@ def _add_support_faction_terms(
     w_drone: float = 0.05,
     cap_window_hours: float | None = None,
     gold_acc: BalancedGoldAccumulator | None = None,
+    extra_drone_rate_terms: list[Any] | None = None,
 ) -> tuple[list[Any], list[Any], list[Any], list[Any], list[Any], list[Any]]:
     """Couple cross-room faction tags, Durin/Pozëmka/Tuye lines, Muelsyse Rhine, and Gladiia AH across rooms."""
     lmd_terms: list[Any] = []
@@ -3380,7 +3362,10 @@ def _add_support_faction_terms(
                 z = solver.NumVar(0.0, float(rem_rh_pp), f"{shift_tag}_sf_mly_rh_{z_idx}")
                 solver.Add(z <= float(rem_rh_pp) * vp)
                 solver.Add(z <= s_rh - float(pc.rhine_count) * vp)
-                sec_terms.append((sw * w_drone * 0.30) * z)
+                if extra_drone_rate_terms is not None:
+                    extra_drone_rate_terms.append(0.30 * z)
+                else:
+                    sec_terms.append((sw * w_drone * 0.30) * z)
 
     for k, pairs in rvars.items():
         facility = tpl_by_key[k].representative
@@ -3980,9 +3965,45 @@ def _solve_milp_model_stage2(
                 if t.exp_per_hour > 0:
                     exp_terms.append((sw * t.exp_per_hour) * v)
 
+        extra_drone_terms: list[Any] = []
+        if reg_t is not None:
+            _, sf_gp, sf_gl, _, sf_exp, sf_sec = _add_support_faction_terms(
+                solver=solver,
+                shift_tag=shift_tag,
+                rvars=rvars,
+                tpl_by_key=tpl_by_key,
+                pwr_vars=pv,
+                off_vars=ov,
+                rec_vars=rv,
+                reg_t=reg_t,
+                config=config,
+                shift_hours=dur_t,
+                sw=sw,
+                n_free_power_slots=len(fp_slots) if fp_slots else 0,
+                w_drone=w_drone,
+                cap_window_hours=min(dur_t, 12.0),
+                gold_acc=gold_acc,
+                extra_drone_rate_terms=extra_drone_terms if drone_lmd_value > 0.0 else None,
+            )
+            gold_prod_terms.extend(sf_gp)
+            gold_lmd_eq_terms.extend(sf_gl)
+            exp_terms.extend(sf_exp)
+            sec_terms.extend(sf_sec)
+
         if drone_lmd_value > 0.0 and reg_t is not None:
             _, dgp_t, _, de_t, dv_t = _add_milp_drone_valuation_terms(
-                solver, shift_tag, rvars, tpl_by_key, pv, reg_t, config, sw, drone_lmd_value, gold_acc=gold_acc
+                solver,
+                shift_tag,
+                rvars,
+                tpl_by_key,
+                pv,
+                reg_t,
+                config,
+                sw,
+                drone_lmd_value,
+                gold_acc=gold_acc,
+                extra_drone_rate_terms=extra_drone_terms,
+                extra_drone_rate_ub=1.5 * len(extra_drone_terms) if extra_drone_terms else 0.0,
             )
             gold_prod_terms.extend(dgp_t)
             exp_terms.extend(de_t)
@@ -4023,29 +4044,6 @@ def _solve_milp_model_stage2(
         gold_prod_terms.extend(s2_gp)
         gold_lmd_eq_terms.extend(s2_gl)
         exp_terms.extend(s2_exp)
-
-        if reg_t is not None:
-            _, sf_gp, sf_gl, _, sf_exp, sf_sec = _add_support_faction_terms(
-                solver=solver,
-                shift_tag=shift_tag,
-                rvars=rvars,
-                tpl_by_key=tpl_by_key,
-                pwr_vars=pv,
-                off_vars=ov,
-                rec_vars=rv,
-                reg_t=reg_t,
-                config=config,
-                shift_hours=dur_t,
-                sw=sw,
-                n_free_power_slots=len(fp_slots) if fp_slots else 0,
-                w_drone=w_drone,
-                cap_window_hours=min(dur_t, 12.0),
-                gold_acc=gold_acc,
-            )
-            gold_prod_terms.extend(sf_gp)
-            gold_lmd_eq_terms.extend(sf_gl)
-            exp_terms.extend(sf_exp)
-            sec_terms.extend(sf_sec)
 
     g_prod_expr = solver.Sum(gold_prod_terms) if gold_prod_terms else 0.0
     g_lmd_eq_expr = solver.Sum(gold_lmd_eq_terms) if gold_lmd_eq_terms else 0.0
